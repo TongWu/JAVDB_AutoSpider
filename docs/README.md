@@ -8,6 +8,7 @@ Architecture decision records, implementation plans, bug fix records, and archit
 
 - [CONTEXT.md](design/CONTEXT.md) — Domain language glossary
 - [architecture/](design/architecture/) — Module mappings and reorganization plans
+- [2026-09-19 audit reservations](design/architecture/2026-09-19-audit-issue-reservations.md) ([中文](design/architecture/2026-09-19-audit-issue-reservations.zh.md)) — 14 defect issues and five improvement proposals with reserved BFR/ADR numbers
 - [design/](design/) — Design records organized by ADR/BFR folder, with IMPs co-located inside parent ADR folders
 - [_archive/](design/_archive/) — Completed or superseded ADR/BFR folders
 - [_templates/](design/_templates/) — ADR and BFR templates
