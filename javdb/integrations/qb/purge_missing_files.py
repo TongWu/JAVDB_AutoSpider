@@ -26,6 +26,7 @@ swept regardless of how it was added, across all categories of both qBs.
 from __future__ import annotations
 
 import logging
+import math
 import time
 
 from javdb.infra.config import cfg
@@ -50,21 +51,47 @@ def _threshold_bytes() -> float:
 def decide_delete_files(files: list, total_size: float, threshold_bytes: float) -> tuple[bool, float]:
     """Decide whether a torrent's files may be deleted along with its entry.
 
-    Only *selected* files (``priority != 0``) count — QBFileFilter deselects
-    small files so they are never written to disk. Returns
+    Rechecked ``progress`` establishes disk presence independently of download
+    selection priority. Incomplete or malformed per-file evidence is unsafe to
+    treat as absence, so it keeps the torrent. Returns
     ``(delete_files, present_bytes)``.
     """
+    if (
+        not isinstance(files, list)
+        or not files
+        or isinstance(total_size, bool)
+        or not isinstance(total_size, (int, float))
+        or not math.isfinite(total_size)
+        or total_size <= 0
+        or isinstance(threshold_bytes, bool)
+        or not isinstance(threshold_bytes, (int, float))
+        or not math.isfinite(threshold_bytes)
+        or threshold_bytes < 0
+    ):
+        return False, 0.0
+
     present = 0.0
     big_present = False
     for f in files:
-        if (f.get("priority") or 0) == 0:
-            continue  # deselected — never downloaded, so never on disk
-        size = f.get("size") or 0
-        progress = f.get("progress") or 0.0
+        if not isinstance(f, dict):
+            return False, present
+        size = f.get("size")
+        progress = f.get("progress")
+        if (
+            isinstance(size, bool)
+            or not isinstance(size, (int, float))
+            or not math.isfinite(size)
+            or size < 0
+            or isinstance(progress, bool)
+            or not isinstance(progress, (int, float))
+            or not math.isfinite(progress)
+            or not 0 <= progress <= 1
+        ):
+            return False, present
         present += size * progress
         if progress > 0 and size > threshold_bytes:
             big_present = True  # a sizeable file is still (partly) on disk
-    shrank = total_size > 0 and present < _SHRINK_RATIO * total_size
+    shrank = present < _SHRINK_RATIO * total_size
     return (shrank and not big_present), present
 
 
@@ -157,6 +184,15 @@ def purge_instance(
                 logger.info("[%s]   ~ KEEP (file list unavailable) %s %s", label, h, (t.get("name") or "")[:60])
                 continue
             total_size = t.get("total_size") or t.get("size") or 0
+            if (
+                isinstance(total_size, bool)
+                or not isinstance(total_size, (int, float))
+                or not math.isfinite(total_size)
+                or total_size <= 0
+            ):
+                unverified.append(h)
+                logger.info("[%s]   ~ KEEP (total size unavailable) %s %s", label, h, (t.get("name") or "")[:60])
+                continue
             delete_files, present = decide_delete_files(files, total_size, threshold)
             pct = (present / total_size * 100) if total_size else 0
             if delete_files:

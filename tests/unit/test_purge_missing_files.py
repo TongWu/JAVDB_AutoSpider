@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from javdb.integrations.qb.purge_missing_files import (
     _completed_before,
     decide_delete_files,
@@ -52,11 +54,56 @@ def test_large_residue_above_threshold_keeps():
     assert delete is False
 
 
-def test_deselected_large_file_is_ignored():
-    # a priority-0 file is never on disk; it must not count as present
+def test_deselected_absent_large_file_allows_small_residue_delete():
+    # Rechecked progress, rather than selection priority, establishes presence.
     files = [_f(TOTAL, 0.0, priority=0), _f(10 * MB, 1.0)]
     delete, present = decide_delete_files(files, TOTAL, THRESHOLD)
     assert delete is True and present == 10 * MB
+
+
+def test_deselected_fully_present_large_file_keeps():
+    files = [_f(TOTAL, 1.0, priority=0), _f(1 * GB, 0.0)]
+    delete, present = decide_delete_files(files, 8 * GB, THRESHOLD)
+
+    assert delete is False
+    assert present == TOTAL
+
+
+def test_deselected_partly_present_large_file_keeps():
+    files = [_f(TOTAL, 0.5, priority=0), _f(1 * GB, 0.0)]
+    delete, present = decide_delete_files(files, 8 * GB, THRESHOLD)
+
+    assert delete is False
+    assert present == TOTAL / 2
+
+
+def test_deselected_absent_large_file_deletes():
+    files = [_f(TOTAL, 0.0, priority=0), _f(1 * GB, 0.0)]
+    delete, present = decide_delete_files(files, 8 * GB, THRESHOLD)
+
+    assert delete is True
+    assert present == 0
+
+
+def test_missing_priority_does_not_hide_present_file():
+    files = [{"size": TOTAL, "progress": 1.0}]
+    delete, present = decide_delete_files(files, TOTAL, THRESHOLD)
+
+    assert delete is False
+    assert present == TOTAL
+
+
+@pytest.mark.parametrize("files", [
+    [],
+    [{"size": TOTAL, "progress": None, "priority": 0}],
+    [{"progress": 0.0, "priority": 0}],
+    [{"size": TOTAL, "progress": float("nan"), "priority": 0}],
+])
+def test_incomplete_or_malformed_presence_evidence_keeps(files):
+    delete, present = decide_delete_files(files, TOTAL, THRESHOLD)
+
+    assert delete is False
+    assert present == 0
 
 
 def test_unknown_total_size_keeps():
@@ -148,6 +195,24 @@ def test_dry_run_rechecks_but_deletes_nothing():
     assert set(client.rechecked) == {"gone", "present"}
 
 
+def test_purge_keeps_fully_and_partly_present_deselected_files():
+    torrents = [
+        {"hash": "gone", "name": "gone", "state": "missingFiles", "total_size": 8 * GB, "completion_on": _OLD},
+        {"hash": "full", "name": "full", "state": "missingFiles", "total_size": 8 * GB, "completion_on": _OLD},
+        {"hash": "partial", "name": "partial", "state": "missingFiles", "total_size": 8 * GB, "completion_on": _OLD},
+    ]
+    client = FakeClient(torrents, {
+        "gone": [_f(TOTAL, 0.0, priority=0), _f(1 * GB, 0.0)],
+        "full": [_f(TOTAL, 1.0, priority=0), _f(1 * GB, 0.0)],
+        "partial": [_f(TOTAL, 0.5, priority=0), _f(1 * GB, 0.0)],
+    })
+
+    stats = purge_instance(client, label="Primary", dry_run=False, **_FAST)
+
+    assert stats["to_delete"] == 1 and stats["left_present"] == 2
+    assert client.deleted == (["gone"], True)
+
+
 def test_file_list_unavailable_is_kept_not_deleted():
     # get_torrent_files returns None (read failed) -> must NOT be treated as empty
     torrents = [{"hash": "x", "name": "x", "state": "missingFiles", "total_size": TOTAL, "completion_on": _OLD}]
@@ -155,6 +220,16 @@ def test_file_list_unavailable_is_kept_not_deleted():
     stats = purge_instance(client, label="Primary", dry_run=False, **_FAST)
 
     assert stats["missing"] == 1 and stats["unverified"] == 1 and stats["to_delete"] == 0
+    assert client.deleted is None
+
+
+def test_invalid_total_size_is_unverified_not_deleted():
+    torrents = [{"hash": "x", "name": "x", "state": "missingFiles", "total_size": "unknown", "completion_on": _OLD}]
+    client = FakeClient(torrents, {"x": [_f(TOTAL, 0.0)]})
+
+    stats = purge_instance(client, label="Primary", dry_run=False, **_FAST)
+
+    assert stats["unverified"] == 1 and stats["to_delete"] == 0 and stats["left_present"] == 0
     assert client.deleted is None
 
 
@@ -185,7 +260,6 @@ def test_recently_completed_is_skipped_not_rechecked():
 # --- CLI --min-age-hours validation -----------------------------------------
 
 def test_min_age_hours_rejects_negative_and_non_finite():
-    import pytest
     from apps.cli.qb.purge_missing_files import parse_args
 
     assert parse_args(["--min-age-hours", "0"]).min_age_hours == 0
