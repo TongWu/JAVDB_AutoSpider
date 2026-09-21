@@ -1,5 +1,7 @@
 # D1 工作流回滚（Pending 模式）
 
+如需在隔离的一次性 D1 目标中验证备份可恢复性，请参见 [D1 备份恢复演练](d1-rehearsal.md)。
+
 本文档是操作员在 pipeline 运行中途失败后，回滚 Cloudflare D1（及 SQLite）部分写入的参考手册。涵盖内容：
 
 - **pending** 写入路径；这是当前唯一支持的 history 写入模式。

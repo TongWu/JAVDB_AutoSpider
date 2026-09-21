@@ -97,6 +97,11 @@
       "category": "Operations"
     },
     {
+      "source": "docs/handbook/en/ops/d1-rehearsal.md",
+      "wiki_page": "D1-Backup-Restore-Rehearsal",
+      "category": "Operations"
+    },
+    {
       "source": "docs/handbook/en/ops/troubleshooting.md",
       "wiki_page": "Troubleshooting",
       "category": "Operations"

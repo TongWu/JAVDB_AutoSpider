@@ -50,6 +50,7 @@ Rollback procedures, troubleshooting, and daily maintenance.
 | Guide | English | 中文 |
 |-------|---------|------|
 | D1 Rollback | [d1-rollback.md](handbook/en/ops/d1-rollback.md) | [d1-rollback.md](handbook/zh/ops/d1-rollback.md) |
+| D1 Backup Restore Rehearsal | [d1-rehearsal.md](handbook/en/ops/d1-rehearsal.md) | [d1-rehearsal.md](handbook/zh/ops/d1-rehearsal.md) |
 | Troubleshooting | [troubleshooting.md](handbook/en/ops/troubleshooting.md) | [troubleshooting.md](handbook/zh/ops/troubleshooting.md) |
 | Logging | [logging.md](handbook/en/ops/logging.md) | [logging.md](handbook/zh/ops/logging.md) |
 | Migration Scripts | [migration-scripts.md](handbook/en/ops/migration-scripts.md) | [migration-scripts.md](handbook/zh/ops/migration-scripts.md) |
