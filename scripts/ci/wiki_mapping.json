@@ -2,6 +2,11 @@
   "_comment": "Maps docs/handbook/en/ source files to GitHub Wiki page names. Wiki only shows English; Chinese docs linked from a dedicated page.",
   "mappings": [
     {
+      "source": "docs/handbook/en/developer/storage-test-profile.md",
+      "wiki_page": "Storage-Test-Profile",
+      "category": "Developer Guides"
+    },
+    {
       "source": "docs/handbook/en/self-hoster/local-setup.md",
       "wiki_page": "Local-Setup",
       "category": "Self-Hoster Guides"

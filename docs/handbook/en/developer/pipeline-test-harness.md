@@ -299,3 +299,6 @@ from tests.harness import golden_path, load_golden, save_golden
 In-process domain logic only. The subprocess orchestration (`step_runner`
 process management, CLI arg parsing) is **not** exercised here — it is covered
 by separate light smoke tests.
+
+For physically separate databases and D1 request/failure boundaries, use the
+[production storage test profile](storage-test-profile.md).

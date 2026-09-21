@@ -1,0 +1,51 @@
+name: Storage Semantics Profile
+
+on:
+  pull_request:
+    paths:
+      - 'javdb/storage/**'
+      - 'javdb/pipeline/events/**'
+      - 'javdb/migrations/d1/**'
+      - 'tests/storage_profile/**'
+      - 'tests/conftest.py'
+      - 'pytest.ini'
+      - 'requirements.txt'
+      - '.github/workflows/storage-profile.yml'
+      - '.github/actions/setup-python-env/**'
+  push:
+    paths:
+      - 'javdb/storage/**'
+      - 'javdb/pipeline/events/**'
+      - 'javdb/migrations/d1/**'
+      - 'tests/storage_profile/**'
+      - 'tests/conftest.py'
+      - 'pytest.ini'
+      - 'requirements.txt'
+      - '.github/workflows/storage-profile.yml'
+      - '.github/actions/setup-python-env/**'
+  # schedule: # DISABLED FOR PUBLIC REPO
+    # - cron: '41 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  storage-profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          lfs: false
+      - uses: ./.github/actions/setup-python-env
+        with:
+          python-version: '3.11'
+          install-rust: 'false'
+      - name: Fast storage invariants (three-minute test budget)
+        timeout-minutes: 3
+        run: python -m pytest tests/storage_profile -m 'not storage_extended' -ra --durations=10
+      - name: Extended deterministic fault matrix
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        timeout-minutes: 10
+        run: python -m pytest tests/storage_profile -m storage_extended -ra --durations=10
