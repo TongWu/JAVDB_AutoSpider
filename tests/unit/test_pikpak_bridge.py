@@ -253,6 +253,97 @@ class TestPikpakBridgeLogic:
         assert result.dry_run is True
         assert result.exit_code == 0
 
+    def test_run_bridge_reports_failed_git_publication_without_changing_result(
+        self, monkeypatch, caplog,
+    ):
+        """A Git publication failure is observable but does not change bridge output."""
+        import javdb.integrations.pikpak.bridge.service as pikpak_service
+        from javdb.integrations.pikpak.bridge.options import PikPakBridgeOptions
+        from javdb.workflow.git_side_effects import GitCommitResult
+
+        torrent = {
+            "hash": "a" * 40,
+            "name": "Test torrent",
+            "category": "JavDB",
+            "magnet_uri": "magnet:?xt=urn:btih:" + "a" * 40,
+            "added_on": (datetime.now() - timedelta(days=4)).timestamp(),
+        }
+
+        class FakeQBittorrentClient:
+            def get_torrents_multiple_categories(self, _categories):
+                return [torrent]
+
+        async def fake_process_pikpak_batch(*_args, **_kwargs):
+            return [], [(torrent["magnet_uri"], "remote refused")]
+
+        sensitive_git_error = (
+            "push rejected ghp_" + "b" * 35
+            + " https://bob:url-secret@example.invalid/repo.git password=plain-secret"
+        )
+        git_result = GitCommitResult(
+            committed=False,
+            skipped_reason=None,
+            error=sensitive_git_error,
+        )
+        commit_outputs = MagicMock(return_value=git_result)
+        monkeypatch.setattr(
+            pikpak_service, "initialize_proxy_helper", lambda *_args: None,
+        )
+        monkeypatch.setattr(
+            pikpak_service, "should_proxy_module", lambda *_args, **_kwargs: False,
+        )
+        monkeypatch.setattr(
+            pikpak_service,
+            "QBittorrentClient",
+            lambda *_args: FakeQBittorrentClient(),
+        )
+        monkeypatch.setattr(
+            pikpak_service,
+            "remove_completed_torrents_keep_files",
+            lambda *_args, **_kwargs: {},
+        )
+        monkeypatch.setattr(
+            pikpak_service, "_apply_cleanup_completed", lambda _stats: None,
+        )
+        monkeypatch.setattr(
+            pikpak_service, "process_pikpak_batch", fake_process_pikpak_batch,
+        )
+        monkeypatch.setattr(
+            pikpak_service, "save_to_pikpak_history", lambda *_args, **_kwargs: None,
+        )
+        monkeypatch.setattr(pikpak_service, "commit_workflow_outputs", commit_outputs)
+        monkeypatch.setattr(pikpak_service, "GIT_USERNAME", "user")
+        monkeypatch.setattr(pikpak_service, "GIT_PASSWORD", "token")
+        monkeypatch.setattr(pikpak_service, "GIT_REPO_URL", "https://example.invalid/repo.git")
+
+        result = pikpak_service.run_bridge(
+            PikPakBridgeOptions(days=3, dry_run=False),
+        )
+
+        assert result.total_torrents == 1
+        assert result.filtered_old == 1
+        assert result.successful_count == 0
+        assert result.failed_count == 1
+        assert result.uploaded_count == 0
+        assert result.delete_failed_count == 0
+        assert result.exit_code == 0
+        commit_outputs.assert_called_once()
+        assert (
+            "Failed to publish PikPak bridge results to Git: push rejected"
+        ) in caplog.text
+        assert "ghp_***MASKED***" in caplog.text
+        assert "https:***MASKED***@example.invalid/repo.git" in caplog.text
+        assert "bob" not in caplog.text
+        assert "password:***MASKED***" in caplog.text
+        assert "url-secret" not in caplog.text
+        assert "plain-secret" not in caplog.text
+        assert sensitive_git_error not in caplog.text
+        assert not any(
+            "Successfully committed" in record.message
+            or "Successfully published" in record.message
+            for record in caplog.records
+        )
+
     def test_filter_old_torrents(self):
         """Test filtering old torrents by date."""
         days = 3

@@ -88,6 +88,7 @@ def test_run_uploader_success_path_emits_torrent_queued(monkeypatch):
     """run_uploader's success branch must call _emit_event with TorrentQueued."""
     from javdb.integrations.qb.uploader import service as uploader_service
     from javdb.integrations.qb.uploader.options import QbUploaderOptions
+    from javdb.workflow.git_side_effects import GitCommitResult
 
     queued_events = []
     sink = MagicMock()
@@ -114,7 +115,15 @@ def test_run_uploader_success_path_emits_torrent_queued(monkeypatch):
     monkeypatch.setattr(uploader_service, "add_torrent_to_qbittorrent", lambda *a, **kw: True)
     monkeypatch.setattr(uploader_service, "time", MagicMock(sleep=lambda *a, **kw: None))
     monkeypatch.setattr(uploader_service, "save_uploader_stats", lambda *a, **kw: sink)
-    monkeypatch.setattr(uploader_service, "commit_workflow_outputs", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        uploader_service,
+        "commit_workflow_outputs",
+        lambda *a, **kw: GitCommitResult(
+            committed=False,
+            skipped_reason="missing-credentials",
+            error=None,
+        ),
+    )
     monkeypatch.setattr(uploader_service, "_record_acquisition_queued", lambda t, s: None)
     monkeypatch.setattr(
         uploader_service, "_emit_event",

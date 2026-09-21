@@ -53,7 +53,7 @@ PROXY_POOL_MAX_FAILURES = cfg('PROXY_POOL_MAX_FAILURES', 3)
 QB_ALLOW_INSECURE_HTTP = cfg('QB_ALLOW_INSECURE_HTTP', False)
 
 from javdb.infra.logging import setup_logging, get_logger
-from javdb.infra.git_helper import has_git_credentials
+from javdb.infra.git_helper import has_git_credentials, mask_sensitive_info
 from javdb.proxy.policy import (
     describe_proxy_override,
     should_proxy_module,
@@ -847,7 +847,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     if not dry_run and has_git_credentials(GIT_USERNAME, GIT_PASSWORD):
         logger.info("Committing PikPak bridge results...")
         commit_message = f"Auto-commit: PikPak bridge results {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        commit_workflow_outputs(GitCommitRequest(
+        git_result = commit_workflow_outputs(GitCommitRequest(
             files_to_add=['logs/', REPORTS_DIR],
             commit_message=commit_message,
             from_pipeline=from_pipeline,
@@ -856,6 +856,11 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             git_repo_url=GIT_REPO_URL,
             git_branch=GIT_BRANCH,
         ))
+        if not git_result.committed and git_result.error:
+            logger.warning(
+                "Failed to publish PikPak bridge results to Git: %s",
+                mask_sensitive_info(git_result.error),
+            )
     elif not dry_run:
         logger.info("Skipping git commit - no credentials provided (commit will be handled by workflow)")
 

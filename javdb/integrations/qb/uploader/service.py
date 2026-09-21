@@ -134,7 +134,7 @@ from javdb.workflow.git_side_effects import GitCommitRequest, commit_workflow_ou
 
 # ``has_git_credentials`` mirrors the legacy "Committing…/Skipping…" log gate;
 # the actual commit + flush is handled by ``commit_workflow_outputs``.
-from javdb.infra.git_helper import has_git_credentials
+from javdb.infra.git_helper import has_git_credentials, mask_sensitive_info
 
 # Import masking utilities
 from javdb.infra.masking import mask_error, mask_username
@@ -807,7 +807,7 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
             logger.info("Skipping git commit - no credentials provided (commit will be handled by workflow)")
 
         commit_message = f"Auto-commit: Uploader results {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        commit_workflow_outputs(GitCommitRequest(
+        git_result = commit_workflow_outputs(GitCommitRequest(
             files_to_add=['logs/'],
             commit_message=commit_message,
             from_pipeline=from_pipeline,
@@ -816,6 +816,11 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
             git_repo_url=GIT_REPO_URL,
             git_branch=GIT_BRANCH,
         ))
+        if not git_result.committed and git_result.error:
+            logger.warning(
+                "Failed to publish uploader results to Git: %s",
+                mask_sensitive_info(git_result.error),
+            )
 
         result = QbUploaderResult(
             total_torrents=total_torrents,

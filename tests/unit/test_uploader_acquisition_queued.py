@@ -106,11 +106,16 @@ def test_uploader_success_helper_delegates_queued_write(monkeypatch, qb_modules)
     assert calls == [(torrent, 'S9')]
 
 
-def test_run_uploader_success_path_records_queued(monkeypatch, qb_modules):
+def test_run_uploader_success_path_records_queued(monkeypatch, qb_modules, caplog):
     uploader_service, _reconcile_service, _repo_cls = qb_modules
     from javdb.integrations.qb.uploader.options import QbUploaderOptions
+    from javdb.workflow.git_side_effects import GitCommitResult
 
     queued_calls = []
+    sensitive_git_error = (
+        "push rejected ghp_" + "a" * 35
+        + " https://alice:url-secret@example.invalid/repo.git password=plain-secret"
+    )
     sink = MagicMock()
     sink.saved = False
     sink.error = None
@@ -140,7 +145,15 @@ def test_run_uploader_success_path_records_queued(monkeypatch, qb_modules):
         'save_uploader_stats',
         lambda *_args, **_kwargs: sink,
     )
-    monkeypatch.setattr(uploader_service, 'commit_workflow_outputs', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        uploader_service,
+        'commit_workflow_outputs',
+        lambda *_args, **_kwargs: GitCommitResult(
+            committed=False,
+            skipped_reason=None,
+            error=sensitive_git_error,
+        ),
+    )
     monkeypatch.setattr(
         uploader_service,
         '_record_acquisition_queued',
@@ -157,3 +170,11 @@ def test_run_uploader_success_path_records_queued(monkeypatch, qb_modules):
         'href': '/v/ABC-3',
         'video_code': 'ABC-3',
     }, 'S9')]
+    assert 'Failed to publish uploader results to Git: push rejected' in caplog.text
+    assert 'ghp_***MASKED***' in caplog.text
+    assert 'https:***MASKED***@example.invalid/repo.git' in caplog.text
+    assert 'alice' not in caplog.text
+    assert 'password:***MASKED***' in caplog.text
+    assert 'url-secret' not in caplog.text
+    assert 'plain-secret' not in caplog.text
+    assert sensitive_git_error not in caplog.text
