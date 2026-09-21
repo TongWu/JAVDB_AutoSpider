@@ -5,8 +5,8 @@ use scraper::{ElementRef, Html, Selector};
 
 use crate::models::{CategoryPageResult, IndexPageResult, MovieIndexEntry, TopPageResult};
 use crate::scraper::common::{
-    class_contains, classify_video_code_family, detect_page_type, extract_category_name,
-    extract_rate_and_comments, extract_video_code, get_text_content,
+    bounded_prefix, class_contains, classify_video_code_family, detect_page_type,
+    extract_category_name, extract_rate_and_comments, extract_video_code, get_text_content,
 };
 
 static SEL_TITLE: Lazy<Selector> = Lazy::new(|| Selector::parse("title").unwrap());
@@ -199,11 +199,7 @@ pub fn parse_top_page(html_content: &str, page_num: i32) -> TopPageResult {
     let mut period = None;
     let page_type = detect_page_type(html_content);
 
-    let prefix = if html_content.len() > 5000 {
-        &html_content[..5000]
-    } else {
-        html_content
-    };
+    let prefix = bounded_prefix(html_content, 5000);
 
     match page_type.as_str() {
         "top250" => {

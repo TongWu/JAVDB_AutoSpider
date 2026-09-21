@@ -189,11 +189,7 @@ pub fn extract_video_code(a_tag: &ElementRef) -> String {
 }
 
 pub fn detect_page_type(html_content: &str) -> String {
-    let prefix = if html_content.len() > 3000 {
-        &html_content[..3000]
-    } else {
-        html_content
-    };
+    let prefix = bounded_prefix(html_content, 3000);
 
     if let Some(caps) = URL_RE.captures(prefix) {
         let url = &caps[1];
@@ -204,11 +200,7 @@ pub fn detect_page_type(html_content: &str) -> String {
         }
     }
 
-    let check_region = if html_content.len() > 50000 {
-        &html_content[..50000]
-    } else {
-        html_content
-    };
+    let check_region = bounded_prefix(html_content, 50000);
 
     if check_region.contains("magnets-content") || check_region.contains("video-meta-panel") {
         return "detail".to_string();
@@ -219,6 +211,15 @@ pub fn detect_page_type(html_content: &str) -> String {
     }
 
     "unknown".to_string()
+}
+
+/// Returns at most `max_bytes` of `content`, ending on a UTF-8 character boundary.
+pub fn bounded_prefix(content: &str, max_bytes: usize) -> &str {
+    let mut end = content.len().min(max_bytes);
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    &content[..end]
 }
 
 pub fn extract_category_name(document: &Html) -> (String, String) {

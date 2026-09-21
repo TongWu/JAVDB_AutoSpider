@@ -8,7 +8,7 @@
 | B02 | [BFR-038](../BFR-038-Weekly-Dry-Run-Propagation/BFR-038-weekly-dry-run-propagation.zh.md) | [#284](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/284) | WeeklyDedup 未向子迁移传递 dry-run |
 | B03 | [BFR-039](../BFR-039-Recovery-Compaction-Append-Loss/BFR-039-recovery-compaction-append-loss.zh.md) | [#285](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/285) | 恢复日志压缩丢失并发追加事件 |
 | B04 | [BFR-040](../BFR-040-Purge-Deselected-Present-Files/BFR-040-purge-deselected-present-files.zh.md) | [#286](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/286) | 清理误删已下载但取消选择的文件 |
-| B05 | [BFR-041](../BFR-041-Rust-UTF8-Prefix-Panic/BFR-041-rust-utf8-prefix-panic.zh.md) | [#287](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/287) | Rust UTF-8 字节截断触发 panic |
+| B05 | [BFR-041](../_archive/BFR-041-Rust-UTF8-Prefix-Panic/BFR-041-rust-utf8-prefix-panic.zh.md) | [#287](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/287) | Rust UTF-8 字节截断触发 panic |
 | B06 | [BFR-042](../BFR-042-CI-Semantic-String-Selection/BFR-042-ci-semantic-string-selection.zh.md) | [#288](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/288) | 测试选择器忽略有行为含义的字符串变更 |
 | B07 | [BFR-043](../BFR-043-Reconcile-Adhoc-QB-Coverage/BFR-043-reconcile-adhoc-qb-coverage.zh.md) | [#289](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/289) | 对账遗漏 ad hoc qB 实例 |
 | B08 | [BFR-044](../BFR-044-API-Override-CLI-Propagation/BFR-044-api-override-cli-propagation.zh.md) | [#290](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/290) | API 保存的配置覆盖未传递给 CLI 子进程 |

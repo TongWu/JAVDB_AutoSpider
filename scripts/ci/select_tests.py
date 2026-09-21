@@ -95,6 +95,7 @@ RUST_REQUIRED_TEST_FILES = frozenset({
     "tests/unit/test_proxy_pool.py",
     "tests/unit/test_proxy_ban_manager.py",
     "tests/unit/test_sleep_with_coordinator.py",
+    "tests/unit/test_rust_utf8_prefix_safety.py",
     # Asserts the Rust extension is active (parity vs the Rust scan primitives),
     # so it must trigger the wheel build even when only Python rclone files change.
     "tests/unit/test_rclone_scan_parity.py",

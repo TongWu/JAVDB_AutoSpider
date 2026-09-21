@@ -148,6 +148,14 @@ def test_changed_test_file_selects_only_that_file():
     ]
 
 
+def test_native_utf8_prefix_test_change_builds_rust_wheel():
+    result = select("tests/unit/test_rust_utf8_prefix_safety.py")
+
+    assert result.run_full_python is False
+    assert "tests/unit/test_rust_utf8_prefix_safety.py" in result.pytest_targets
+    assert result.build_rust_wheel is True
+
+
 def test_query_contract_golden_always_runs_on_selective_builds():
     """ADR-018: the query-builder Contract Golden is force-selected on every
     selective build, even for an unrelated change — because a SQL-only edit to
