@@ -87,3 +87,7 @@ Run migration scripts when:
 - **Run from repository root**: All scripts expect to be run from the project root directory.
 - **Use `--dry-run` when available**: Scripts that support `--dry-run` should be previewed before applying changes.
 - **Idempotent where possible**: Most cleanup scripts are safe to run multiple times, but always verify with a dry run first.
+
+## WeeklyDedup follow-up alignment
+
+`WeeklyDedup.yml` runs the reusable `Migration.yml` inventory-history alignment after a successful dedup job. A manual WeeklyDedup preview keeps `dry_run=true` in that child and disables the child's default qBittorrent upgrade enqueue, so no database/history mutation or qB enqueue can occur, although preview artifacts (including result CSV/JSON files) may still be written. A manual real run must set `dry_run=false` and provide `confirm_production=I-UNDERSTAND`; the acknowledgement is forwarded to the child. The scheduled weekly run remains an intentional real run and supplies its workflow-owned acknowledgement because scheduled runs have no operator inputs.

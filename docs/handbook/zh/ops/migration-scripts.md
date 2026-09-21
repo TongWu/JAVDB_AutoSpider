@@ -87,3 +87,7 @@ python3 javdb/migrations/tools/reclassify_c_hacked_torrents.py
 - **从仓库根目录运行**：所有脚本都需要从项目根目录运行。
 - **优先使用 `--dry-run`**：支持 `--dry-run` 的脚本应在应用变更前先预览。
 - **尽可能幂等**：大多数清理脚本可安全多次运行，但始终建议先通过 dry run 验证。
+
+## WeeklyDedup 后续对齐
+
+`WeeklyDedup.yml` 会在去重任务成功后调用可复用的 `Migration.yml` 库存历史对齐。手动 WeeklyDedup 预览会让子流程继续使用 `dry_run=true`，并禁用子流程默认的 qBittorrent 升级入队，因此不会发生数据库/历史记录变更或 qB 入队，但仍可能写入预览制品（包括结果 CSV/JSON 文件）。手动真实运行必须设置 `dry_run=false` 且提供 `confirm_production=I-UNDERSTAND`；该确认会传递给子流程。计划的每周运行仍是有意的真实运行；由于计划任务没有操作员输入，它使用由工作流自身提供的确认。

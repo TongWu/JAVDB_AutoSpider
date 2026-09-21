@@ -391,17 +391,20 @@ jobs:
   # After the weekly dedup finishes, run Migration.yml's align_inventory_history
   # task with default settings. Capped at 10 hours (600 minutes).
   #
-  # Migration.yml.workflow_call.dry_run now defaults to true (P0-9 safety),
-  # so this caller must explicitly opt into a real run. The pairing of
-  # dry_run=false + confirm_production="I-UNDERSTAND" matches Migration's
-  # production-confirmation guard.
+  # Manual previews must remain previews in the reusable migration. In
+  # particular, dry-run alignment must override Migration's qB enqueue default:
+  # the alignment CLI otherwise treats --align-enqueue-qb as a real external
+  # side effect even when --dry-run is present. Manual real runs forward the
+  # operator's acknowledgement; the intentional scheduled real run supplies
+  # its workflow-owned acknowledgement because schedules have no inputs.
   align-inventory-history:
     needs: weekly-dedup
     uses: ./.github/workflows/Migration.yml
     secrets: inherit
     with:
       align_inventory_history: true
-      dry_run: false
-      confirm_production: 'I-UNDERSTAND'
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+      confirm_production: ${{ github.event_name == 'schedule' && 'I-UNDERSTAND' || inputs.confirm_production }}
+      align_enqueue_qb: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == false }}
       runner: ${{ inputs.runner || 'self-hosted' }}
       timeout_minutes: 600
