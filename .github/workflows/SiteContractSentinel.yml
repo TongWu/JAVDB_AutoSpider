@@ -99,13 +99,21 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p logs
-          # Do NOT `set -e`: exit 4 (critical drift) is an expected outcome we
-          # want to record, not a step crash. Capture the code explicitly.
+          # GitHub's default bash already has errexit enabled. Disable it only
+          # around this pipeline so every CLI result reaches classification.
+          set +e
           STORAGE_BACKEND=d1 python3 -m apps.cli.ops.sentinel \
             --canary --json --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
             2>&1 | tee logs/sentinel_canary.jsonl
-          CODE=${PIPESTATUS[0]}
+          PIPE_STATUSES=("${PIPESTATUS[@]}")
+          CODE=${PIPE_STATUSES[0]}
+          TEE_CODE=${PIPE_STATUSES[1]}
+          set -e
           echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+          if [ "$TEE_CODE" != "0" ]; then
+            echo "Canary log write failed (tee exited with code $TEE_CODE)" >&2
+            exit "$TEE_CODE"
+          fi
           # 0 = clean, 4 = critical drift (recorded as a site_drift incident); both
           # are "ran ok". Anything else FAILS the step so the operator is alerted:
           #   3 = canary could not do its job (fetched nothing, or the incident
