@@ -175,15 +175,102 @@ def db_create_report_session(
 # ── Session status updates ───────────────────────────────────────────────
 
 
+def _d1_failure_count(conn) -> Optional[int]:
+    """Return a DualConnection transaction's D1 failure count, if exposed."""
+    try:
+        count = conn.d1_failure_count
+    except Exception:
+        return None
+    return count if isinstance(count, int) else None
+
+
+def _raise_on_new_d1_failure(conn, before: Optional[int]) -> None:
+    """Abort the surrounding reports transaction after a new D1 failure."""
+    after = _d1_failure_count(conn)
+    if before is not None and after is not None and after > before:
+        raise RuntimeError(
+            "authoritative D1 reports transition failed; "
+            "rolling back SQLite status update"
+        )
+
+
+def _require_authoritative_transition_row(
+    conn,
+    cursor,
+    d1_failures_before: Optional[int],
+    session_id: str,
+    target_status: str,
+) -> int:
+    """Require the conditional reports transition to affect its authority."""
+    _raise_on_new_d1_failure(conn, d1_failures_before)
+
+    is_dual = getattr(conn, "_d1", None) is not None
+    authoritative_cursor = getattr(cursor, "_d1_cur", None) if is_dual else cursor
+    rowcount = getattr(authoritative_cursor, "rowcount", None)
+    if rowcount == 0 and getattr(authoritative_cursor, "response_retried", False) is True:
+        # A successful first attempt can lose its response; the retry then
+        # misses the old-state predicate. Never infer success from zero alone.
+        authority = conn._d1 if is_dual else conn
+        try:
+            row = authority.execute(
+                "SELECT Id, COALESCE(WriteMode,'pending') AS WriteMode, "
+                "Status, CommittedAt FROM ReportSessions WHERE Id=?",
+                (session_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row["Id"] != session_id
+                or row["WriteMode"] != "pending"
+                or row["Status"] != target_status
+            ):
+                raise ValueError("authoritative target state does not match")
+            committed_at = row["CommittedAt"]
+            if target_status == "committed":
+                if not isinstance(committed_at, str):
+                    raise ValueError("missing authoritative CommittedAt")
+                datetime.fromisoformat(committed_at.replace("Z", "+00:00"))
+            elif committed_at is not None:
+                raise ValueError("uncommitted authority has CommittedAt")
+        except Exception as exc:
+            raise RuntimeError(
+                "authoritative reports transition recovery could not verify target; "
+                "rolling back SQLite status update"
+            ) from exc
+        if is_dual:
+            # Only align the mirror already changed by this transaction. This
+            # never sends a repair write to D1 or replaces its original time.
+            if cursor.rowcount != 1:
+                raise RuntimeError("SQLite reports transition did not affect one row")
+            mirrored = conn._sqlite.execute(
+                "UPDATE ReportSessions SET CommittedAt=? "
+                "WHERE Id=? AND Status=? AND COALESCE(WriteMode,'pending')='pending'",
+                (committed_at, session_id, target_status),
+            )
+            if mirrored.rowcount != 1:
+                raise RuntimeError("SQLite reports transition recovery did not affect one row")
+        return 1
+    if rowcount != 1:
+        authority = "D1" if is_dual else "reports backend"
+        raise RuntimeError(
+            f"authoritative {authority} reports transition affected "
+            f"{rowcount!r} rows; expected 1; rolling back SQLite status update"
+        )
+    return rowcount
+
+
 def db_mark_session_committed(
     session_id: str,
     db_path: Optional[str] = None,
+    *,
+    require_authoritative_write: bool = False,
 ) -> int:
     """Mark a session as 'committed' so it survives any future cleanup.
 
     Args:
         session_id: Session identifier
         db_path: Database path (defaults to REPORTS_DB_PATH)
+        require_authoritative_write: Raise inside the transaction if a new D1
+            write failure is recorded, so SQLite rolls back.
 
     Returns:
         Number of ReportSessions rows updated (0 if not found or already committed)
@@ -191,15 +278,24 @@ def db_mark_session_committed(
     _ensure_imports()
 
     with _get_db(db_path or _REPORTS_DB_PATH) as conn:
+        d1_failures_before = _d1_failure_count(conn)
         cur = conn.execute(
             "UPDATE ReportSessions "
             "SET Status='committed', "
             "CommittedAt=strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
-            "WHERE Id=? "
-            "AND (Status IS NULL OR Status != 'committed')",
+            "WHERE Id=? AND Status='in_progress'",
             (session_id,),
         )
-        marked = cur.rowcount or 0
+        if require_authoritative_write:
+            marked = _require_authoritative_transition_row(
+                conn,
+                cur,
+                d1_failures_before,
+                session_id,
+                "committed",
+            )
+        else:
+            marked = cur.rowcount or 0
 
     return marked
 
@@ -780,15 +876,30 @@ def db_begin_finalize_session(
     session_id: str,
     *,
     db_path: Optional[str] = None,
+    require_authoritative_write: bool = False,
 ) -> int:
-    """Flip ``Status`` from ``in_progress`` to ``finalizing``."""
+    """Flip ``Status`` from ``in_progress`` to ``finalizing``.
+
+    When ``require_authoritative_write`` is set, a swallowed non-strict D1
+    failure aborts the surrounding reports transaction so SQLite cannot remain
+    ``finalizing`` while the authoritative session is still ``in_progress``.
+    """
     _ensure_imports()
     with _get_db(db_path or _REPORTS_DB_PATH) as conn:
+        d1_failures_before = _d1_failure_count(conn)
         cur = conn.execute(
             "UPDATE ReportSessions SET Status='finalizing' "
             "WHERE Id=? AND Status='in_progress'",
             (session_id,),
         )
+        if require_authoritative_write:
+            return _require_authoritative_transition_row(
+                conn,
+                cur,
+                d1_failures_before,
+                session_id,
+                "finalizing",
+            )
         return cur.rowcount or 0
 
 
@@ -796,10 +907,16 @@ def db_finish_commit_session(
     session_id: str,
     *,
     db_path: Optional[str] = None,
+    require_authoritative_write: bool = False,
 ) -> int:
-    """Flip ``Status`` from ``finalizing`` to ``committed``."""
+    """Flip ``Status`` from ``finalizing`` to ``committed``.
+
+    ``require_authoritative_write`` makes an observed D1 write failure abort
+    inside the reports transaction so the SQLite mirror remains retryable.
+    """
     _ensure_imports()
     with _get_db(db_path or _REPORTS_DB_PATH) as conn:
+        d1_failures_before = _d1_failure_count(conn)
         cur = conn.execute(
             "UPDATE ReportSessions "
             "SET Status='committed', "
@@ -807,6 +924,14 @@ def db_finish_commit_session(
             "WHERE Id=? AND Status='finalizing'",
             (session_id,),
         )
+        if require_authoritative_write:
+            return _require_authoritative_transition_row(
+                conn,
+                cur,
+                d1_failures_before,
+                session_id,
+                "committed",
+            )
         return cur.rowcount or 0
 
 

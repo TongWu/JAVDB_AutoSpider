@@ -1158,3 +1158,19 @@ def test_write_summary_includes_average_batch_size(tmp_path):
     assert data["batch_statements"] == 3
     assert data["average_batch_size"] == 1.5
     assert data["recovery_drain_duration_sec"] == 0.0
+
+
+@pytest.mark.parametrize("atomic, sizes", [(False, [1, 1]), (True, [2])])
+def test_atomic_batch_bypasses_only_the_general_chunk_limit(atomic, sizes):
+    poster = FakePoster([
+        FakeResponse(payload={"success": True, "result": [
+            {"results": [], "meta": {"changes": 1}} for _ in range(size)
+        ]}) for size in sizes
+    ])
+    port = _port(poster, batch_limit=1)
+    statements = [("DELETE FROM t WHERE id = ?", [value]) for value in (1, 2)]
+    assert [c.rowcount for c in port.batch_execute(statements, atomic=atomic)] == [1, 1]
+    assert [len(call["json"]["batch"]) for call in poster.calls] == sizes
+    assert port._config.batch_limit == 1
+    assert port.batch_execute([], atomic=atomic) == []
+    assert len(poster.calls) == len(sizes)

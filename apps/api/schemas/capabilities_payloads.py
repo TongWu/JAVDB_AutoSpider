@@ -124,3 +124,12 @@ class SessionCommitResponse(BaseModel):
     session_id: str
     new_state: str
     pending_dropped: int = 0
+
+
+class SessionCommitFailureDetail(BaseModel):
+    code: Literal["commit.failed"]
+    message: str
+
+
+class SessionCommitFailedResponse(BaseModel):
+    error: SessionCommitFailureDetail

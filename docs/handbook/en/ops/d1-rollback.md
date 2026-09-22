@@ -216,6 +216,15 @@ Cross-day sanity filter: every candidate session's `DateTimeCreated` is checked 
 
 Once `db_mark_session_committed` or `db_finish_commit_session` flips a session to `Status='committed'`, it also stamps `CommittedAt` for duration reporting, and the rollback CLI refuses to roll it back (without `--force`). If a crash leaves pending-table rows behind after the status flip, the committed-session branch only deletes pending-table residue and does not re-run live-table upserts.
 
+For an intentional `drop_pending` commit:
+
+- Delete both staged history table families through the history storage boundary before marking `ReportSessions` committed through the reports storage boundary.
+- D1-capable connections submit those deletes as one history batch. If that deletion fails, the reports status is left unchanged and the same session can be retried.
+- In non-strict dual mode, a newly recorded D1 failure from this authoritative history batch aborts the local mirror transaction and refuses the reports transition.
+- In D1-only and dual mode, a history-delete response returned after a transport retry also fails closed: the first attempt may have committed, so its exact deleted count is unknown. Reports stays at its legal prestate, and the SQLite history transaction rolls back. A later explicit retry can converge the mirror with scoped no-op D1 deletes and report its own truthful `pending_dropped: 0`; it cannot recover the previous call's lost count. Ordinary response-bearing deletes still report authoritative D1 counts. Once the session is committed, replay preserves late Pending rows and the original commit timestamp.
+- After history deletion succeeds, `commit_session` also requires the reports status transition to land on authoritative D1. A newly recorded reports D1 failure rolls back that SQLite status update to `in_progress` or `finalizing`; retry sees the already-deleted history rows, performs scoped no-op deletes, and attempts the reports transition again.
+- SQLite is only a mirror in D1 or dual mode and is never the authority for this decision.
+
 ### Smoke-test cleanup strategy
 
 `TestIngestion.yml` runs the spider on every push/PR and **must** exercise the full dual-write path (otherwise it can't catch D1 / SQLite drift, schema-migration regressions, `DualWriteIdMismatchError` triggers, etc. before they reach the production DailyIngestion / AdHocIngestion runs). To prevent mock rows from accumulating in production, every TestIngestion run is paired with a guaranteed cleanup:

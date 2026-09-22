@@ -221,6 +221,15 @@ CLI（[`apps/cli/db/rollback.py`](../../../../apps/cli/db/rollback.py)）按顺�
 
 一旦 `db_mark_session_committed` 或 `db_finish_commit_session` 将 session 翻转为 `Status='committed'`，它也会写入 `CommittedAt` 供耗时统计使用，rollback CLI 将拒绝回滚它（除非使用 `--force`）。如果 crash 在 status flip 后留下 pending-table 行，committed-session 分支只删除 pending-table 残留，不会重跑正式表 upsert。
 
+对于有意使用的 `drop_pending` commit：
+
+- 必须先通过 history 存储边界删除两个暂存 history 表族，再通过 reports 存储边界将 `ReportSessions` 标记为 committed。
+- 支持 D1 的连接会将这两条删除作为同一个 history batch 提交；若删除失败，reports 状态保持不变，可以重试同一 session。
+- 在非严格 dual 模式下，该权威 history batch 新记录的 D1 失败会中止本地镜像事务并拒绝 reports 状态转换。
+- 在 D1-only 和 dual 模式下，传输重试后返回的 history 删除响应同样 fail closed：首次尝试可能已经提交，因此精确删除计数未知。reports 保持合法预状态，SQLite history 事务回滚。后续显式重试可通过 session 范围的无操作 D1 删除收敛镜像，并报告其自身真实的 `pending_dropped: 0`；它不能恢复上次调用丢失的计数。普通有效响应的删除仍报告权威 D1 计数。session 已 committed 后，重放会保留晚到 Pending 行与原始提交时间。
+- history 删除成功后，`commit_session` 还要求 reports 状态转换写入权威 D1。新记录的 reports D1 失败会把 SQLite 状态更新回滚至 `in_progress` 或 `finalizing`；重试会看到已删除的 history 行，执行限定 session 的无操作删除，然后再次尝试 reports 转换。
+- 在 D1 或 dual 模式下，SQLite 仅是镜像，绝不能作为此决定的权威来源。
+
 ### 冒烟测试清理策略
 
 `TestIngestion.yml` 在每次 push/PR 时运行 spider，并且**必须**执行完整的双写路径（否则它无法在达到生产环境 DailyIngestion / AdHocIngestion 运行之前捕获 D1 / SQLite 漂移、schema 迁移回归、`DualWriteIdMismatchError` 触发等问题）。为防止模拟行在生产中累积，每次 TestIngestion 运行都配有保证的清理：

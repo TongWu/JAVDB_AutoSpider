@@ -84,10 +84,10 @@ class FakeD1Connection:
     def execute(self, sql, params=()):
         return self._request([(sql, params)])[0]
 
-    def batch_execute(self, statements):
+    def batch_execute(self, statements, *, atomic=False):
         statements = list(statements)
         results = []
-        limit = self._profile.batch_limit
+        limit = max(len(statements), 1) if atomic else self._profile.batch_limit
         for start in range(0, len(statements), limit):
             results.extend(self._request(statements[start:start + limit]))
         return results

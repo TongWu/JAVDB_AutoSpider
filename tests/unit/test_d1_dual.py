@@ -2461,3 +2461,24 @@ def test_bracket_quoted_table_name_recognised():
     assert _extract_insert_table(
         "INSERT INTO ReportSessions (Id) VALUES (1)"
     ) == "ReportSessions"
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_atomic_dual_batch_never_falls_back_to_individual_d1_writes(
+    sqlite_conn, tmp_path, monkeypatch, strict,
+):
+    monkeypatch.setenv("REPORTS_DIR", str(tmp_path))
+    monkeypatch.setenv("STRICT_DUAL_WRITE", "1" if strict else "0")
+
+    class NoBatchD1:
+        def execute(self, *_args):
+            pytest.fail("Atomic D1 batch must never fall back to execute")
+
+    dual = DualConnection(sqlite_conn, NoBatchD1(), logical_name="history")
+    statements = [("DELETE FROM t WHERE id = ?", (value,)) for value in (1, 2)]
+    # Both modes record the failure here; the session caller checks it
+    # before leaving its transaction (strict commit also rejects failures).
+    cursors = dual.batch_execute(statements, atomic=True)
+    assert all(cursor._d1_cur is None for cursor in cursors)
+    assert dual.d1_failure_count == 1
+    sqlite_conn.rollback()

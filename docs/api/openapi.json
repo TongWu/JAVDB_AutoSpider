@@ -4833,6 +4833,37 @@
         "title": "SecretsResponse",
         "type": "object"
       },
+      "SessionCommitFailedResponse": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/SessionCommitFailureDetail"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "SessionCommitFailedResponse",
+        "type": "object"
+      },
+      "SessionCommitFailureDetail": {
+        "properties": {
+          "code": {
+            "const": "commit.failed",
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "SessionCommitFailureDetail",
+        "type": "object"
+      },
       "SessionCommitPayload": {
         "properties": {
           "drop_pending": {
@@ -15712,6 +15743,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionCommitFailedResponse"
+                }
+              }
+            },
+            "description": "Commit Failed"
           }
         },
         "security": [

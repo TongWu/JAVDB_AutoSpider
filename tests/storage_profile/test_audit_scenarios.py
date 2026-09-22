@@ -44,8 +44,6 @@ def seed_session(profile, status="in_progress"):
     )
 
 
-@pytest.mark.xfail(strict=True, raises=B09WrongDatabase,
-                   reason="#291 / B09: drop_pending routes history DELETE to reports")
 def test_b09_drop_pending_uses_history_database(routed_profile):
     seed_session(routed_profile)
     try:

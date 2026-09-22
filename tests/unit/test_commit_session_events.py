@@ -73,7 +73,7 @@ def harness(monkeypatch):
 
     monkeypatch.setattr(cs, "HistoryRepo", lambda *a, **k: _Repo())
 
-    def _transition(sid, status):
+    def _transition(sid, status, **_kwargs):
         if state.transition_raises:
             raise RuntimeError("transition boom")
         return 1

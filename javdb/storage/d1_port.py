@@ -231,6 +231,7 @@ class D1AccessPort:
         statements: Sequence[tuple[str, Sequence[Any]]],
         *,
         policy=None,
+        atomic: bool = False,
     ) -> list[D1Cursor]:
         body_statements = [
             {"sql": sql, "params": _params_for_d1_json(params)}
@@ -240,7 +241,12 @@ class D1AccessPort:
             return []
 
         cursors: list[D1Cursor] = []
-        for chunk in self._split(body_statements, self._config.batch_limit):
+        # An atomic caller requires one request, including when the general
+        # throughput limit is smaller than this transaction. Never split it.
+        chunks = [body_statements] if atomic else self._split(
+            body_statements, self._config.batch_limit,
+        )
+        for chunk in chunks:
             cursors.extend(self._post_with_retry({"batch": chunk}))
             self._record_batch_metrics(len(chunk))
         if any(self._is_schema_mutation(sql) for sql, _params in statements):
@@ -422,6 +428,8 @@ class D1AccessPort:
                 breaker.record_success()
                 if attempt > 0:
                     self._summary["retry_successes"] += 1
+                    for cursor in result:
+                        cursor.response_retried = True
                 return result
             except D1PermanentError:
                 self._summary["permanent_errors"] += 1

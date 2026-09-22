@@ -152,17 +152,23 @@ def test_pending_commit_runs_gate_before_finalizing(monkeypatch):
     monkeypatch.setattr(
         lifecycle,
         "_db_begin_finalize_session",
-        lambda _sid, db_path=None: calls.append("finalizing"),
+        lambda _sid, db_path=None, *, require_authoritative_write=False: calls.append(
+            ("finalizing", require_authoritative_write)
+        ),
     )
     monkeypatch.setattr(
         lifecycle,
         "_db_finish_commit_session",
-        lambda _sid, db_path=None: calls.append("committed"),
+        lambda _sid, db_path=None, *, require_authoritative_write=False: calls.append(
+            ("committed", require_authoritative_write)
+        ),
     )
     monkeypatch.setattr(
         lifecycle,
         "_db_mark_session_committed",
-        lambda _sid, db_path=None: calls.append("committed"),
+        lambda _sid, db_path=None, *, require_authoritative_write=False: calls.append(
+            ("committed", require_authoritative_write)
+        ),
     )
     monkeypatch.setattr(
         history_write,
@@ -195,6 +201,6 @@ def test_pending_commit_runs_gate_before_finalizing(monkeypatch):
 
     counts = history_write.db_commit_session_history("s1")
 
-    assert calls[:3] == ["flush:history:s1", "gate", "finalizing"]
-    assert "committed" in calls
+    assert calls[:3] == ["flush:history:s1", "gate", ("finalizing", True)]
+    assert ("committed", True) in calls
     assert counts["hrefs_processed"] == 0

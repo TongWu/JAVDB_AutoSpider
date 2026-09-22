@@ -788,7 +788,9 @@ class DualConnection:
         except Exception as exc:
             self._record_d1_failure(script, exc, kind="executescript")
 
-    def batch_execute(self, statements: Sequence[Tuple[str, Sequence[Any]]]):
+    def batch_execute(
+        self, statements: Sequence[Tuple[str, Sequence[Any]]], *, atomic: bool = False,
+    ):
         sqlite_cursors = [
             self._sqlite.execute(sql, params)
             for sql, params in statements
@@ -806,7 +808,9 @@ class DualConnection:
         try:
             batch = getattr(self._d1, "batch_execute", None)
             if callable(batch):
-                d1_cursors = batch(statements)
+                d1_cursors = batch(statements, atomic=True) if atomic else batch(statements)
+            elif atomic:
+                raise RuntimeError("authoritative D1 connection requires atomic batch support")
             else:
                 d1_cursors = [
                     self._d1.execute(sql, params)

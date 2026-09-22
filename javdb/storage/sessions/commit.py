@@ -90,6 +90,107 @@ def _row_value(row: Any, name: str, index: int) -> Any:
         return row[index]
 
 
+def _d1_failure_count(conn: Any) -> Optional[int]:
+    """Return a DualConnection transaction's recorded D1 failure count."""
+    try:
+        count = conn.d1_failure_count
+    except Exception:
+        return None
+    return count if isinstance(count, int) else None
+
+
+def _authoritative_delete_rowcount(conn: Any, cursor: Any) -> int:
+    """Return the pending-delete count reported by the authoritative backend."""
+    authority_cursor = (
+        getattr(cursor, "_d1_cur", None)
+        if getattr(conn, "_d1", None) is not None else cursor
+    )
+    # A retry may follow a committed delete whose response was lost. Neither
+    # its count nor current row absence can reconstruct that first result.
+    if getattr(authority_cursor, "response_retried", False):
+        raise RuntimeError(
+            "authoritative D1 history delete response was retried; "
+            "exact deleted count is unknown; refusing reports transition"
+        )
+    if getattr(conn, "_d1", None) is None:
+        return cursor.rowcount or 0
+
+    d1_cursor = getattr(cursor, "_d1_cur", None)
+    rowcount = getattr(d1_cursor, "rowcount", None)
+    if not isinstance(rowcount, int) or rowcount < 0:
+        raise RuntimeError(
+            "authoritative D1 history delete returned no valid row count; "
+            "refusing reports transition"
+        )
+    return rowcount
+
+
+def _read_authoritative_session_state(conn: Any, session_id: str) -> Any:
+    """Read pre-commit session state without dual-mode SQLite fallback."""
+    sql = (
+        "SELECT Id, COALESCE(WriteMode,'audit') AS WriteMode, Status "
+        "FROM ReportSessions WHERE Id = ?"
+    )
+    authority = getattr(conn, "_d1", None)
+    if authority is None:
+        return conn.execute(sql, (session_id,)).fetchone()
+    try:
+        row = authority.execute(sql, (session_id,)).fetchone()
+    except Exception as exc:
+        raise RuntimeError(
+            "authoritative D1 reports state read failed; "
+            "refusing pending mutation"
+        ) from exc
+    if row is None:
+        return None
+
+    try:
+        authoritative_state = (
+            _row_value(row, "Id", 0),
+            _row_value(row, "WriteMode", 1),
+            _row_value(row, "Status", 2),
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "authoritative D1 reports state is invalid; "
+            "refusing pending mutation"
+        ) from exc
+    if (
+        authoritative_state[0] != session_id
+        or not isinstance(authoritative_state[1], str)
+        or not isinstance(authoritative_state[2], str)
+    ):
+        raise RuntimeError(
+            "authoritative D1 reports state is invalid; "
+            "refusing pending mutation"
+        )
+
+    mirror = getattr(conn, "_sqlite", None)
+    if mirror is None:
+        raise RuntimeError(
+            "dual reports connection has no SQLite mirror state; "
+            "refusing pending mutation"
+        )
+    try:
+        mirror_row = mirror.execute(sql, (session_id,)).fetchone()
+        mirror_state = None if mirror_row is None else (
+            _row_value(mirror_row, "Id", 0),
+            _row_value(mirror_row, "WriteMode", 1),
+            _row_value(mirror_row, "Status", 2),
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "SQLite reports mirror state read failed; "
+            "refusing pending mutation"
+        ) from exc
+    if mirror_state != authoritative_state:
+        raise RuntimeError(
+            "authoritative D1 reports state disagrees with SQLite mirror; "
+            "refusing pending mutation"
+        )
+    return row
+
+
 def _sentinel_evaluate(session_id: str) -> Any:
     """Evaluate persisted site-contract fills for the session.
 
@@ -158,30 +259,38 @@ def commit_session(req: CommitRequest) -> CommitResult:
     """
     from javdb.storage.db import (
         get_db,
+        HISTORY_DB_PATH,
         REPORTS_DB_PATH,
     )
     from javdb.storage.repos.history_repo import HistoryRepo
     # Lazy import: lifecycle imports the _db_reports primitives at module top,
     # so importing it here (rather than at module top) avoids a circular import
     # while javdb.storage.db is still initializing.
-    from javdb.storage.sessions.lifecycle import transition
+    from javdb.storage.sessions.lifecycle import can_transition, transition
     from javdb.infra.logging import get_logger
 
     logger = get_logger(__name__)
 
     reports_path = REPORTS_DB_PATH
+    history_path = HISTORY_DB_PATH
     with get_db(reports_path) as conn:
-        row = conn.execute(
-            "SELECT Id, COALESCE(WriteMode,'audit') AS WriteMode, Status "
-            "FROM ReportSessions WHERE Id = ?",
-            (req.session_id,),
-        ).fetchone()
+        row = _read_authoritative_session_state(conn, req.session_id)
 
     if row is None:
         raise LookupError(f"Session not found: session_id={req.session_id!r}")
 
     write_mode = _row_value(row, "WriteMode", 1)
     current_status = _row_value(row, "Status", 2)
+
+    # Validate the edge from the authoritative reports snapshot before any
+    # pending history mutation.  transition() revalidates immediately before
+    # its conditional write, but waiting until then would let an illegal
+    # initial state (for example failed) lose staged rows first.
+    if not can_transition(current_status, "committed"):
+        raise RuntimeError(
+            f"transition to committed failed for {req.session_id!r}: "
+            f"{req.session_id}: {current_status} -> committed is not allowed"
+        )
 
     # Already committed — idempotent unless force is irrelevant here.
     if current_status == "committed" and not req.force:
@@ -211,17 +320,45 @@ def commit_session(req: CommitRequest) -> CommitResult:
     if write_mode == "pending" and current_status != "committed":
         if req.drop_pending:
             # Drop pending writes without promoting them.
-            with get_db(reports_path) as conn:
-                pending_dropped = sum([
-                    conn.execute(
-                        "DELETE FROM PendingMovieHistoryWrites WHERE SessionId = ?",
-                        (req.session_id,),
-                    ).rowcount,
-                    conn.execute(
-                        "DELETE FROM PendingTorrentHistoryWrites WHERE SessionId = ?",
-                        (req.session_id,),
-                    ).rowcount,
-                ])
+            try:
+                with get_db(history_path) as conn:
+                    d1_failures_before = _d1_failure_count(conn)
+                    statements = [
+                        (
+                            "DELETE FROM PendingMovieHistoryWrites WHERE SessionId = ?",
+                            (req.session_id,),
+                        ),
+                        (
+                            "DELETE FROM PendingTorrentHistoryWrites WHERE SessionId = ?",
+                            (req.session_id,),
+                        ),
+                    ]
+                    batch_execute = getattr(conn, "batch_execute", None)
+                    if callable(batch_execute):
+                        cursors = batch_execute(statements, atomic=True)
+                    else:
+                        cursors = [
+                            conn.execute(statement, params)
+                            for statement, params in statements
+                        ]
+                    d1_failures_after = _d1_failure_count(conn)
+                    if (
+                        d1_failures_before is not None
+                        and d1_failures_after is not None
+                        and d1_failures_after > d1_failures_before
+                    ):
+                        raise RuntimeError(
+                            "authoritative D1 history delete failed; "
+                            "refusing reports transition"
+                        )
+                    pending_dropped = sum(
+                        _authoritative_delete_rowcount(conn, cursor)
+                        for cursor in cursors
+                    )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"drop pending history writes failed for {req.session_id!r}: {exc}"
+                ) from exc
             logger.info(
                 "Dropped pending writes for session %s: %d rows",
                 req.session_id, pending_dropped,
@@ -255,7 +392,11 @@ def commit_session(req: CommitRequest) -> CommitResult:
     # IllegalTransition rather than silently flip); the n==0 branch below
     # still handles the idempotent committed->committed no-op.
     try:
-        n = transition(req.session_id, "committed")
+        n = transition(
+            req.session_id,
+            "committed",
+            require_authoritative_write=True,
+        )
     except Exception as exc:
         raise RuntimeError(
             f"transition to committed failed for {req.session_id!r}: {exc}"

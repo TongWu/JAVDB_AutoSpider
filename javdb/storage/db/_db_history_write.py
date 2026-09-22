@@ -1521,7 +1521,12 @@ def db_commit_session_history(
         # the session has crossed into finalizing.
         _flush_pending_d1_batch(session_id, history_db_path)
         _assert_no_blocking_d1_recovery(session_id)
-        transition(session_id, "finalizing", db_path=reports_db_path)
+        transition(
+            session_id,
+            "finalizing",
+            db_path=reports_db_path,
+            require_authoritative_write=True,
+        )
 
     use_bulk = _commit_session_bulk_enabled()
 
@@ -1622,7 +1627,12 @@ def db_commit_session_history(
     # which any "stuck session" alert misreads as a hung commit.
     _flush_pending_d1_batch(session_id, history_db_path)
     _assert_no_blocking_d1_recovery(session_id)
-    transition(session_id, "committed", db_path=reports_db_path)
+    transition(
+        session_id,
+        "committed",
+        db_path=reports_db_path,
+        require_authoritative_write=True,
+    )
 
     with _get_db(history_db_path or _HISTORY_DB_PATH) as conn:
         cur_m = conn.execute(
