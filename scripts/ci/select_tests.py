@@ -35,6 +35,7 @@ PYTHON_SOURCE_ROOTS = (
 )
 TOP_LEVEL_PYTHON_FILES = ("pipeline.py", "compat.py")
 TEST_ROOTS = ("tests",)
+DEDICATED_TEST_PREFIXES = ("tests/native/",)
 IGNORED_PARTS = {
     ".git",
     ".pytest_cache",
@@ -154,6 +155,15 @@ IMPACT_RULES = (
             "tests/unit/test_video_code_search.py",
             "tests/unit/test_fallback_shape.py",
             "tests/integration/test_spider_gateway.py",
+        ),
+    ),
+    ImpactRule(
+        "parser-fixture-corpus",
+        (
+            "tests/fixtures/parser/**",
+        ),
+        (
+            "tests/unit/test_native_parser_corpus_runner.py",
         ),
     ),
     ImpactRule(
@@ -457,7 +467,12 @@ def is_zero_sha(value: str | None) -> bool:
 
 def is_test_file(path: str) -> bool:
     name = Path(path).name
-    return path.startswith("tests/") and name.startswith("test_") and name.endswith(".py")
+    return (
+        path.startswith("tests/")
+        and not path.startswith(DEDICATED_TEST_PREFIXES)
+        and name.startswith("test_")
+        and name.endswith(".py")
+    )
 
 
 def iter_python_files(repo_root: Path) -> list[Path]:
@@ -465,7 +480,12 @@ def iter_python_files(repo_root: Path) -> list[Path]:
     for root in PYTHON_SOURCE_ROOTS + TEST_ROOTS:
         base = repo_root / root
         if base.exists():
-            files.extend(path for path in base.rglob("*.py") if not is_ignored(path.relative_to(repo_root)))
+            files.extend(
+                path
+                for path in base.rglob("*.py")
+                if not is_ignored(path.relative_to(repo_root))
+                and not relpath(path, repo_root).startswith(DEDICATED_TEST_PREFIXES)
+            )
     for file_name in TOP_LEVEL_PYTHON_FILES:
         path = repo_root / file_name
         if path.exists():
@@ -477,7 +497,12 @@ def iter_test_files(repo_root: Path) -> list[Path]:
     tests_root = repo_root / "tests"
     if not tests_root.exists():
         return []
-    return sorted(path for path in tests_root.rglob("test_*.py") if not is_ignored(path.relative_to(repo_root)))
+    return sorted(
+        path
+        for path in tests_root.rglob("test_*.py")
+        if not is_ignored(path.relative_to(repo_root))
+        and not relpath(path, repo_root).startswith(DEDICATED_TEST_PREFIXES)
+    )
 
 
 def module_name_for_path(path: Path, repo_root: Path) -> str:

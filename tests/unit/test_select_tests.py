@@ -156,6 +156,34 @@ def test_native_utf8_prefix_test_change_builds_rust_wheel():
     assert result.build_rust_wheel is True
 
 
+def test_native_property_corpus_is_owned_by_dedicated_workflow():
+    result = select("tests/native/test_native_parser_property_corpus.py")
+
+    assert result.run_full_python is False
+    assert "tests/native/test_native_parser_property_corpus.py" not in result.pytest_targets
+    assert all(
+        "/native/" not in select_tests.relpath(path, REPO_ROOT)
+        for path in select_tests.iter_test_files(REPO_ROOT)
+    )
+
+
+def test_native_property_runner_change_selects_its_unit_contract():
+    result = select("scripts/ci/run_native_parser_property_corpus.py")
+
+    assert result.run_full_python is False
+    assert "tests/unit/test_native_parser_corpus_runner.py" in result.pytest_targets
+
+
+def test_parser_fixture_change_selects_native_corpus_contract():
+    """Fixture-only corpus edits need the static native workflow contract too."""
+    result = select("tests/fixtures/parser/detail_actor_edge_cases.html")
+
+    assert result.run_full_python is False
+    assert result.run_selected_python is True
+    assert "tests/unit/test_native_parser_corpus_runner.py" in result.pytest_targets
+    assert any("parser-fixture-corpus impact rule" in reason for reason in result.reason)
+
+
 def test_query_contract_golden_always_runs_on_selective_builds():
     """ADR-018: the query-builder Contract Golden is force-selected on every
     selective build, even for an unrelated change — because a SQL-only edit to

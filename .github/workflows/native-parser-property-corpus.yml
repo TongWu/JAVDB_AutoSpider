@@ -1,0 +1,143 @@
+name: Native Parser Property Corpus
+
+on:
+  pull_request:
+    branches: [main, master]
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'javdb/rust_core/**'
+      - 'javdb/parsing/**'
+      - 'tests/fixtures/parser/**'
+      - 'tests/native/**'
+      - 'tests/unit/test_native_parser_corpus_runner.py'
+      - 'tests/unit/test_select_tests.py'
+      - 'scripts/ci/run_native_parser_property_corpus.py'
+      - 'scripts/ci/check_native_parser_negative_gates.py'
+      - 'scripts/ci/select_tests.py'
+      - '.github/actions/install-rust-wheel/**'
+      - '.github/workflows/native-parser-property-corpus.yml'
+      - 'requirements.txt'
+      - 'pytest.ini'
+  push:
+    branches: [main, master]
+    paths:
+      - 'javdb/rust_core/**'
+      - 'javdb/parsing/**'
+      - 'tests/fixtures/parser/**'
+      - 'tests/native/**'
+      - 'tests/unit/test_native_parser_corpus_runner.py'
+      - 'tests/unit/test_select_tests.py'
+      - 'scripts/ci/run_native_parser_property_corpus.py'
+      - 'scripts/ci/check_native_parser_negative_gates.py'
+      - 'scripts/ci/select_tests.py'
+      - '.github/actions/install-rust-wheel/**'
+      - '.github/workflows/native-parser-property-corpus.yml'
+      - 'requirements.txt'
+      - 'pytest.ini'
+  # schedule: # DISABLED FOR PUBLIC REPO
+    # - cron: '37 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Bounded corpus profile'
+        required: true
+        default: scheduled
+        type: choice
+        options:
+          - pr
+          - scheduled
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-parser-property-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-property:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Ensure Python in runner tool cache
+        uses: ./.github/actions/ensure-python
+        with:
+          python-version: '3.12'
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Create isolated native environment
+        run: |
+          python -m venv "${RUNNER_TEMP}/native-parser-native"
+          echo "${RUNNER_TEMP}/native-parser-native/bin" >> "$GITHUB_PATH"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build and install exact Rust wheel
+        id: native-wheel
+        uses: ./.github/actions/install-rust-wheel
+
+      - name: Select bounded profile
+        id: profile
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQUESTED_PROFILE: ${{ inputs.profile }}
+        run: |
+          mkdir -p .native-parser/artifacts
+          corpus_profile="pr"
+          if [ "$EVENT_NAME" = schedule ]; then
+            corpus_profile="scheduled"
+          elif [ "$EVENT_NAME" = workflow_dispatch ]; then
+            corpus_profile="$REQUESTED_PROFILE"
+          fi
+          echo "profile=$corpus_profile" >> "$GITHUB_OUTPUT"
+
+      - name: Prove no-wheel fallback is rejected
+        run: |
+          set -o pipefail
+          python -m venv "${RUNNER_TEMP}/native-parser-no-wheel"
+          "${RUNNER_TEMP}/native-parser-no-wheel/bin/python" \
+            scripts/ci/check_native_parser_negative_gates.py \
+            --expect-missing-native \
+            --wheel "${{ steps.native-wheel.outputs.wheel-path }}" \
+            --sha256 "${{ steps.native-wheel.outputs.wheel-sha256 }}" \
+            2>&1 | tee .native-parser/fallback-negative.log
+
+      - name: Prove source and forged modules are rejected
+        run: |
+          set -o pipefail
+          python scripts/ci/check_native_parser_negative_gates.py \
+            2>&1 | tee .native-parser/substitution-negative.log
+
+      - name: Run native parser property corpus
+        run: |
+          set -o pipefail
+          python scripts/ci/run_native_parser_property_corpus.py \
+            --profile "${{ steps.profile.outputs.profile }}" \
+            --report .native-parser/artifacts/report.json \
+            2>&1 | tee .native-parser/artifacts/runner.log
+
+      - name: Upload native corpus evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: native-parser-property-${{ github.sha }}-${{ steps.profile.outputs.profile }}
+          path: |
+            .native-parser/
+            ${{ steps.native-wheel.outputs.wheel-path }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30

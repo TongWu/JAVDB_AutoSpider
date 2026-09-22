@@ -21,6 +21,7 @@ on:
     paths:
       - '**.py'
       - '**.rs'
+      - 'tests/fixtures/parser/**'
       - '.github/actions/install-rust-wheel/**'
       - '.github/actions/setup-python-env/**'
       - '.github/workflows/unit-tests.yml'
@@ -37,6 +38,7 @@ on:
     paths:
       - '**.py'
       - '**.rs'
+      - 'tests/fixtures/parser/**'
       - '.github/actions/install-rust-wheel/**'
       - '.github/actions/setup-python-env/**'
       - '.github/workflows/unit-tests.yml'

@@ -77,6 +77,11 @@
       "category": "Developer Guides"
     },
     {
+      "source": "docs/handbook/en/developer/native-parser-property-corpus.md",
+      "wiki_page": "Native-Parser-Property-Corpus",
+      "category": "Developer Guides"
+    },
+    {
       "source": "docs/handbook/en/developer/pipeline-test-harness.md",
       "wiki_page": "Pipeline-Test-Harness",
       "category": "Developer Guides"

@@ -111,6 +111,7 @@ rust_core/target/sdist/
 javdb/rust_core/target/wheels/
 javdb/rust_core/target/dist/
 javdb/rust_core/target/sdist/
+.native-parser/
 
 # Private keys / certificates
 *.pem
