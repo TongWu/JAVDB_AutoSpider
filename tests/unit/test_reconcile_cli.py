@@ -7,6 +7,7 @@ import logging
 import pytest
 
 from javdb.ops.reconcile.models import ConsumptionResult, OwnershipResult, ReconcileResult
+from javdb.ops.reconcile import service as reconcile_service
 
 from apps.cli.ops import reconcile as reconcile_cli
 
@@ -210,6 +211,45 @@ def test_main_returns_nonzero_when_run_raises(monkeypatch, capsys):
     assert captured.out == ""
     assert "Error: boom" in captured.err
     assert "Traceback" not in captured.err
+
+
+def test_main_serializes_factory_failure_as_acquisition_error(monkeypatch, capsys):
+    """A qB construction failure is an expected incomplete snapshot, not CLI 1."""
+    class _EmptyOutcomeRepo:
+        def list_active(self):
+            return []
+
+    def _failing_factory():
+        raise RuntimeError("primary login failed")
+
+    monkeypatch.setattr(
+        reconcile_service,
+        "_build_qb_clients",
+        lambda: {"primary": _failing_factory},
+    )
+    monkeypatch.setattr(reconcile_cli, "setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr(
+        reconcile_cli,
+        "run",
+        lambda options: reconcile_service.run(options, repo=_EmptyOutcomeRepo()),
+    )
+
+    rc = reconcile_cli.main(["--pass", "acquisition", "--json"])
+
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {
+        "acquisition": {
+            "observed": 0,
+            "outcomes_updated": 0,
+            "marked_downloading": 0,
+            "marked_completed": 0,
+            "marked_stalled": 0,
+            "marked_failed": 0,
+            "errors": ["primary qB read failed: primary login failed"],
+        },
+    }
 
 
 def test_parser_rejects_unknown_source():

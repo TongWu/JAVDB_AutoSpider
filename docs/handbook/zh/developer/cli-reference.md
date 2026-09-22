@@ -666,9 +666,10 @@ python3 -m apps.cli.ops.diagnose_run \
 
 运行 ADR-033 媒体闭环对账轮次（Phase 1+2+3）。默认运行全部三个轮次（`--pass all`）：
 
-- **acquisition pass（采集轮次）** — 读取 qBittorrent 实时状态，将活跃
-  `AcquisitionOutcome` 从 `queued` / `downloading` 推进到 `downloading`、
-  `completed`、`stalled` 或 `failed`。
+- **acquisition pass（采集轮次）** — 读取每个已配置的 qBittorrent 实例（主端点，及
+  配置 `QB_URL_ADHOC` 时的专用 adhoc 端点），将活跃 `AcquisitionOutcome` 从
+  `queued` / `downloading` 推进到 `downloading`、`completed`、`stalled` 或
+  `failed`。
 - **ownership pass（所有权轮次）** — 从四个来源收集所有权观测结果
   （`gdrive` 通过 `RcloneInventory` 投影、`qb` 通过 `AcquisitionOutcome`
   bridge、`pikpak` 通过 `PikpakHistory` success 行、`nas` 为前向兼容 stub，当前
@@ -693,7 +694,7 @@ python3 -m apps.cli.ops.diagnose_run \
 |------|------|--------|
 | `--pass` | 要运行的对账轮次：`acquisition`、`ownership`、`consumption` 或 `all`（全部三个轮次顺序执行）。 | `all` |
 | `--source` | 要对账的来源（acquisition pass），可重复传入。接受 `qb`。 | `qb` |
-| `--category` | 要扫描的 qB 分类（acquisition pass），可重复传入。 | `TORRENT_CATEGORY`、`TORRENT_CATEGORY_ADHOC` |
+| `--category` | 在每个已配置 qB 实例上要扫描的分类（acquisition pass），可重复传入。 | `TORRENT_CATEGORY`、`TORRENT_CATEGORY_ADHOC` |
 | `--stalled-after-days` | 正整数。活跃 outcome 超过该天数未被观测到会变为 `stalled`；超过 2 倍窗口会变为 `failed`。 | `RECONCILE_STALLED_DAYS` 或 `7` |
 | `--dry-run` | 只计算状态迁移，不写入数据库。 | `False` |
 | `--json` | 输出 JSON result payload。`--pass all` 时格式为 `{"acquisition": {...}, "ownership": {...}, "consumption": {...}}`。 | `False` |
@@ -704,6 +705,12 @@ python3 -m apps.cli.ops.diagnose_run \
 传入 `--category` 时（acquisition pass），本次运行会被视为部分扫描：已观测到的
 hash 仍可推进到 `downloading` / `completed`，但不会把该子集里缺失的 outcome
 标记为 `stalled` 或 `failed`。
+
+使用默认分类时，必须成功读取全部已配置的 qB 实例，才能将未观测到的 outcome 标记为
+`stalled` 或 `failed`。若实例构造/登录、分类读取，或后续畸形 qB 条目失败，已由成功实例、
+分类或条目返回的观测仍可推进 outcome，但本轮会跳过全部缺失状态推断，并记录带实例标签的
+错误（CLI 退出码为 `2`）。同一 hash 若在多个实例中出现只计一次；`completed` 观测优先于
+`downloading`。
 
 ### 示例
 

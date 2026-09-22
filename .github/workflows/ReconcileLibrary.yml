@@ -69,8 +69,16 @@ jobs:
         env:
           # qBittorrent: used by both acquisition and ownership passes.
           VAR_QB_URL: ${{ secrets.QB_URL }}
+          VAR_QB_VERIFY_TLS: ${{ vars.QB_VERIFY_TLS }}
+          VAR_QB_ALLOW_INSECURE_HTTP: ${{ vars.QB_ALLOW_INSECURE_HTTP }}
+          VAR_REQUEST_TIMEOUT: ${{ vars.REQUEST_TIMEOUT || '30' }}
           VAR_QB_USERNAME: ${{ secrets.QB_USERNAME }}
           VAR_QB_PASSWORD: ${{ secrets.QB_PASSWORD }}
+          # Optional dedicated adhoc qB. When configured, acquisition
+          # reconciliation reads it before inferring an outcome is absent.
+          VAR_QB_URL_ADHOC: ${{ secrets.QB_URL_ADHOC }}
+          VAR_QB_USERNAME_ADHOC: ${{ secrets.QB_USERNAME_ADHOC || secrets.QB_USERNAME }}
+          VAR_QB_PASSWORD_ADHOC: ${{ secrets.QB_PASSWORD_ADHOC || secrets.QB_PASSWORD }}
           VAR_TORRENT_CATEGORY: ${{ vars.TORRENT_CATEGORY }}
           VAR_TORRENT_CATEGORY_ADHOC: ${{ vars.TORRENT_CATEGORY_ADHOC }}
           # Rclone: ownership pass collects from gdrive via RcloneInventory

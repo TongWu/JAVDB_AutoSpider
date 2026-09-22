@@ -1,4 +1,6 @@
+import os
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 
@@ -46,6 +48,26 @@ class _CategoryQb:
 class _FailingQb:
     def get_torrents_multiple_categories(self, categories, torrent_filter="downloading"):
         raise RuntimeError("qb down")
+
+
+class _InstanceQb:
+    def __init__(self, torrents=(), error=None):
+        self._torrents = list(torrents)
+        self._error = error
+        self.requests = []
+
+    def get_torrents(self, category, torrent_filter="downloading"):
+        self.requests.append((category, torrent_filter))
+        if self._error:
+            raise self._error
+        return self._torrents
+
+
+def _raising_qb_factory(message):
+    def _build():
+        raise RuntimeError(message)
+
+    return _build
 
 
 class _FlakyCleanupRepo:
@@ -316,6 +338,362 @@ def test_run_marks_failed_when_long_overdue(repo):
     res = service.run(ReconcileOptions(stalled_after_days=7), repo=repo, qb_client=qb)
     assert repo.get("f1").state == "failed"   # > 2x threshold
     assert res.marked_failed == 1
+
+
+def test_run_reconciles_a_primary_only_instance_and_can_infer_absence(repo):
+    """A complete primary-only deployment retains the historical absence path.
+
+    Removing mapping-aware instance reads would make this fail: the primary
+    snapshot would not be consumed and this row would remain queued.
+    """
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="primary", href="/v/1", state="queued",
+                                         last_seen_at=_old_iso(20)))
+
+    result = service.run(
+        ReconcileOptions(stalled_after_days=7),
+        repo=repo,
+        qb_client={"primary": _InstanceQb()},
+    )
+
+    assert result.errors == []
+    assert result.observed == 0
+    assert repo.get("primary").state == "failed"
+
+
+def test_run_reconciles_an_adhoc_only_instance_before_absence_inference(repo):
+    """A dedicated adhoc snapshot is an authoritative live observation.
+
+    Omitting the adhoc instance would make this old row falsely transition to
+    failed instead of refreshing its downloading state.
+    """
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="adhoc", href="/v/1", state="queued",
+                                         last_seen_at=_old_iso(20)))
+
+    result = service.run(
+        ReconcileOptions(stalled_after_days=7),
+        repo=repo,
+        qb_client={"adhoc": _InstanceQb([{
+            "hash": "adhoc", "progress": 0.5, "state": "downloading",
+        }])},
+    )
+
+    assert result.errors == []
+    assert result.observed == 1
+    assert result.marked_downloading == 1
+    assert repo.get("adhoc").state == "downloading"
+
+
+def test_run_deduplicates_same_hash_seen_on_primary_and_adhoc(repo):
+    """A completed observation wins when one hash is present on both instances.
+
+    Replacing the merge with last-write-wins would make this outcome regress to
+    downloading when the adhoc response is processed after the primary one.
+    """
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="shared", href="/v/1", state="queued",
+                                         last_seen_at=_old_iso(1)))
+
+    result = service.run(
+        ReconcileOptions(),
+        repo=repo,
+        qb_client={
+            "primary": _InstanceQb([{
+                "hash": "shared", "progress": 1.0, "state": "uploading",
+            }]),
+            "adhoc": _InstanceQb([{
+                "hash": "shared", "progress": 0.5, "state": "downloading",
+            }]),
+        },
+    )
+
+    assert result.errors == []
+    assert result.observed == 1
+    assert result.marked_completed == 1
+    assert repo.get("shared").state == "completed"
+
+
+def test_run_never_inferrs_absence_when_an_instance_read_fails(repo):
+    """A partial snapshot can advance positive observations but not absence.
+
+    Re-enabling the absent branch after any per-instance read error would make
+    the unseen old row become failed even though adhoc coverage is unknown.
+    """
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="unseen", href="/v/1", state="queued",
+                                         last_seen_at=_old_iso(20)))
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="seen", href="/v/2", state="queued",
+                                         last_seen_at=_old_iso(20)))
+
+    result = service.run(
+        ReconcileOptions(stalled_after_days=7),
+        repo=repo,
+        qb_client={
+            "primary": _InstanceQb([{
+                "hash": "seen", "progress": 0.5, "state": "downloading",
+            }]),
+            "adhoc": _InstanceQb(error=RuntimeError("adhoc down")),
+        },
+    )
+
+    assert result.errors == ["adhoc qB read failed: adhoc down"]
+    assert result.observed == 1
+    assert result.marked_downloading == 1
+    assert result.marked_failed == 0
+    assert repo.get("seen").state == "downloading"
+    assert repo.get("unseen").state == "queued"
+
+
+def test_run_preserves_adhoc_observation_when_primary_construction_fails(repo, monkeypatch):
+    """A failed primary login must not prevent a configured adhoc read.
+
+    Eager factory construction would make this valid adhoc observation vanish
+    and would escape run() instead of becoming a labelled result error.
+    """
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="adhoc-seen", href="/v/1", state="queued",
+                                         last_seen_at=_old_iso(20)))
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="unseen", href="/v/2", state="queued",
+                                         last_seen_at=_old_iso(20)))
+    monkeypatch.setattr(
+        service,
+        "_build_qb_clients",
+        lambda: {
+            "primary": _raising_qb_factory("primary login failed"),
+            "adhoc": lambda: _InstanceQb([{
+                "hash": "adhoc-seen", "progress": 0.5, "state": "downloading",
+            }]),
+        },
+    )
+
+    result = service.run(ReconcileOptions(stalled_after_days=7), repo=repo)
+
+    assert result.errors == ["primary qB read failed: primary login failed"]
+    assert result.observed == 1
+    assert result.marked_downloading == 1
+    assert result.marked_failed == 0
+    assert repo.get("adhoc-seen").state == "downloading"
+    assert repo.get("unseen").state == "queued"
+
+
+def test_run_preserves_primary_observation_when_adhoc_construction_fails(repo, monkeypatch):
+    """A failed optional adhoc login must retain primary positive evidence.
+
+    Building both clients before reading either would make this primary row stay
+    queued and prevent the labelled incomplete-snapshot result.
+    """
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="primary-seen", href="/v/1", state="queued",
+                                         last_seen_at=_old_iso(20)))
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="unseen", href="/v/2", state="queued",
+                                         last_seen_at=_old_iso(20)))
+    monkeypatch.setattr(
+        service,
+        "_build_qb_clients",
+        lambda: {
+            "primary": lambda: _InstanceQb([{
+                "hash": "primary-seen", "progress": 0.5, "state": "downloading",
+            }]),
+            "adhoc": _raising_qb_factory("adhoc login failed"),
+        },
+    )
+
+    result = service.run(ReconcileOptions(stalled_after_days=7), repo=repo)
+
+    assert result.errors == ["adhoc qB read failed: adhoc login failed"]
+    assert result.observed == 1
+    assert result.marked_downloading == 1
+    assert result.marked_failed == 0
+    assert repo.get("primary-seen").state == "downloading"
+    assert repo.get("unseen").state == "queued"
+
+
+def test_run_keeps_observation_before_later_category_failure(repo):
+    """Rows from completed categories remain usable after a later category fails.
+
+    Returning category data only after all requests succeed would discard the
+    first row and leave this tracked outcome queued.
+    """
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="seen", href="/v/1", state="queued",
+                                         last_seen_at=_old_iso(20)))
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="unseen", href="/v/2", state="queued",
+                                         last_seen_at=_old_iso(20)))
+    qb = _CategoryQb(
+        {"Movies": [{"hash": "seen", "progress": 0.5, "state": "downloading"}]},
+        fail_categories={"Ad Hoc"},
+    )
+
+    result = service.run(
+        ReconcileOptions(categories=("Movies", "Ad Hoc"), stalled_after_days=7),
+        repo=repo,
+        qb_client={"primary": qb},
+    )
+
+    assert result.errors == ["primary qB read failed: Ad Hoc down"]
+    assert result.observed == 1
+    assert result.marked_downloading == 1
+    assert result.marked_failed == 0
+    assert repo.get("seen").state == "downloading"
+    assert repo.get("unseen").state == "queued"
+
+
+def test_run_keeps_observation_before_later_malformed_item(repo):
+    """A malformed later item cannot erase a preceding valid qB observation.
+
+    Collecting a whole response before merging would drop the valid first row
+    when the second item does not implement the qB torrent mapping contract.
+    """
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="seen", href="/v/1", state="queued",
+                                         last_seen_at=_old_iso(20)))
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="unseen", href="/v/2", state="queued",
+                                         last_seen_at=_old_iso(20)))
+
+    result = service.run(
+        ReconcileOptions(categories=("Movies",), stalled_after_days=7),
+        repo=repo,
+        qb_client={"primary": _InstanceQb([
+            {"hash": "seen", "progress": 0.5, "state": "downloading"},
+            "not-a-torrent",
+        ])},
+    )
+
+    assert result.errors == ["primary qB read failed: 'str' object has no attribute 'get'"]
+    assert result.observed == 1
+    assert result.marked_downloading == 1
+    assert result.marked_failed == 0
+    assert repo.get("seen").state == "downloading"
+    assert repo.get("unseen").state == "queued"
+
+
+def test_build_qb_clients_adds_adhoc_with_primary_credential_fallback_and_timeout(monkeypatch):
+    """Configured adhoc coverage must reach the service without live I/O.
+
+    Removing the optional client or its credential fallback would leave the
+    adhoc instance unobserved in the production reconciliation path.
+    """
+    import javdb.infra.config as config_module
+    import javdb.integrations.qb.client as qb_client_module
+    import javdb.integrations.qb.config as qb_config_module
+
+    values = {
+        "QB_URL_ADHOC": "https://adhoc.example",
+        "QB_USERNAME": "primary-user",
+        "QB_PASSWORD": "primary-pass",
+        "QB_USERNAME_ADHOC": "",
+        "QB_PASSWORD_ADHOC": "",
+        "REQUEST_TIMEOUT": 17.5,
+    }
+    calls = []
+
+    class _RecordingClient:
+        def __init__(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    monkeypatch.setattr(config_module, "cfg", lambda name, default="": values.get(name, default))
+    monkeypatch.setattr(qb_client_module, "QBittorrentClient", _RecordingClient)
+    monkeypatch.setattr(
+        qb_config_module,
+        "qb_base_url_candidates",
+        lambda url=None: [url or "https://primary.example"],
+    )
+
+    clients = service._build_qb_clients()
+
+    assert list(clients) == ["primary", "adhoc"]
+    clients["primary"]()
+    clients["adhoc"]()
+    assert calls == [
+        (
+            (["https://primary.example"], "primary-user", "primary-pass", False),
+            {"request_timeout": 17.5},
+        ),
+        (
+            (["https://adhoc.example"], "primary-user", "primary-pass", False),
+            {"request_timeout": 17.5},
+        ),
+    ]
+
+
+def test_build_qb_clients_accepts_generated_mixed_protocol_adhoc_config(monkeypatch):
+    """The scheduled generated config must reach the HTTP adhoc factory intact.
+
+    This follows the production boundary from ReconcileLibrary's two URL inputs
+    through config generation to the real qB URL validator; no qB client is
+    contacted.
+    """
+    from javdb.infra.config_generator import generate_config_content
+    import javdb.infra.config as config_module
+    import javdb.integrations.qb.client as qb_client_module
+    import javdb.integrations.qb.config as qb_config_module
+
+    env = {
+        "VAR_QB_URL": "https://primary.example:8080",
+        "VAR_QB_URL_ADHOC": "http://adhoc.example:8080",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        generated = generate_config_content(github_actions_mode=True)
+
+    values = {
+        "QB_URL": env["VAR_QB_URL"],
+        "QB_URL_ADHOC": env["VAR_QB_URL_ADHOC"],
+        "QB_ALLOW_INSECURE_HTTP": "QB_ALLOW_INSECURE_HTTP = True" in generated,
+        "QB_USERNAME": "primary-user",
+        "QB_PASSWORD": "primary-pass",
+    }
+    calls = []
+
+    class _RecordingClient:
+        def __init__(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    def cfg(name, default=""):
+        return values.get(name, default)
+
+    monkeypatch.setattr(config_module, "cfg", cfg)
+    monkeypatch.setattr(qb_config_module, "cfg", cfg)
+    monkeypatch.setattr(qb_client_module, "QBittorrentClient", _RecordingClient)
+
+    clients = service._build_qb_clients()
+    clients["primary"]()
+    clients["adhoc"]()
+
+    assert calls == [
+        (
+            (
+                ["https://primary.example:8080", "http://primary.example:8080"],
+                "primary-user", "primary-pass", False,
+            ),
+            {"request_timeout": 30},
+        ),
+        (
+            (["http://adhoc.example:8080"], "primary-user", "primary-pass", False),
+            {"request_timeout": 30},
+        ),
+    ]
+
+
+def test_build_qb_clients_rejects_http_adhoc_when_generated_config_is_explicitly_secure(monkeypatch):
+    """The mixed-protocol fix must not override an explicit secure-only choice."""
+    from javdb.infra.config_generator import generate_config_content
+    import javdb.infra.config as config_module
+    import javdb.integrations.qb.config as qb_config_module
+
+    env = {
+        "VAR_QB_URL": "https://primary.example:8080",
+        "VAR_QB_URL_ADHOC": "http://adhoc.example:8080",
+        "VAR_QB_ALLOW_INSECURE_HTTP": "false",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        generated = generate_config_content(github_actions_mode=True)
+
+    values = {
+        "QB_URL": env["VAR_QB_URL"],
+        "QB_URL_ADHOC": env["VAR_QB_URL_ADHOC"],
+        "QB_ALLOW_INSECURE_HTTP": "QB_ALLOW_INSECURE_HTTP = True" in generated,
+    }
+    def cfg(name, default=""):
+        return values.get(name, default)
+
+    monkeypatch.setattr(config_module, "cfg", cfg)
+    monkeypatch.setattr(qb_config_module, "cfg", cfg)
+
+    with pytest.raises(ValueError, match="QB_ALLOW_INSECURE_HTTP=true"):
+        service._build_qb_clients()["adhoc"]()
 
 
 def test_run_dry_run_writes_nothing(repo):

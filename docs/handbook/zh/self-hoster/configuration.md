@@ -51,8 +51,8 @@ Web API 和 Docker 的环境变量在[第 16 节](#16-环境变量)中介绍。
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `QB_URL` | `str` | `''` | qBittorrent Web UI 的完整 URL（含协议），例如 `https://192.168.1.100:8080`。如果省略协议，应用会先尝试 HTTPS，失败后自动重试 HTTP。 |
-| `QB_ALLOW_INSECURE_HTTP` | `bool` | `False` | 当 `QB_URL` 使用 `http://` 时设置为 `True`。验证时必需；`config_generator` 在基于 HTTP URL 生成时会自动设置。 |
-| `QB_VERIFY_TLS` | `bool` | `True` | 连接 qBittorrent 时是否验证 TLS 证书。自签名证书请设为 `False`。 |
+| `QB_ALLOW_INSECURE_HTTP` | `bool` | `False` | 当任一已配置 qB URL 使用 `http://` 时设置为 `True`。验证时必需；`config_generator` 在基于任一 HTTP URL 生成时会自动设置。对于 `ReconcileLibrary.yml` GitHub Actions，请设置仓库 Variable `QB_ALLOW_INSECURE_HTTP`；工作流会将其作为 `VAR_QB_ALLOW_INSECURE_HTTP` 传给生成的运行时配置。 |
+| `QB_VERIFY_TLS` | `bool` | `True` | 连接 qBittorrent 时是否验证 TLS 证书。自签名证书请设为 `False`。对于 `ReconcileLibrary.yml` GitHub Actions，请设置仓库 Variable `QB_VERIFY_TLS`；工作流会将其作为 `VAR_QB_VERIFY_TLS` 传给生成的运行时配置。留空则保持 `True`。 |
 | `QB_USERNAME` | `str` | `''` | qBittorrent Web UI 用户名。 |
 | `QB_PASSWORD` | `str` | `''` | qBittorrent Web UI 密码。 |
 
@@ -68,7 +68,9 @@ Web API 和 Docker 的环境变量在[第 16 节](#16-环境变量)中介绍。
 
 ### 临时实例（可选）
 
-专用于临时抓取的第二个 qBittorrent 实例。配置后，`pikpak_bridge` 会同时扫描主实例和临时实例。临时实例仅限 "Ad Hoc" 分类。
+专用于临时抓取的第二个 qBittorrent 实例。配置后，`pikpak_bridge` 和采集结果对账轮次会同时扫描主实例和临时实例。对账会在每个已配置实例上扫描所有选定分类，而不会把临时实例限制为 "Ad Hoc" 分类。如果任一已配置实例无法构造、登录或读取，对账会以退出码 `2` 结束，保留已经成功的观测，并跳过该轮次全部基于缺失的 `stalled` / `failed` 推断。
+
+`QB_ALLOW_INSECURE_HTTP` 同时适用于两个 qB URL，默认值为 `False`。当任一已配置 URL 显式使用 `http://` 时，生成的配置会启用该项；显式设置 `QB_ALLOW_INSECURE_HTTP=False` 仍具有最高优先级，并会拒绝 HTTP 端点，而不会静默降低安全策略。
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -80,7 +82,7 @@ Web API 和 Docker 的环境变量在[第 16 节](#16-环境变量)中介绍。
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `REQUEST_TIMEOUT` | `int` | `30` | qBittorrent API 请求的超时时间（秒）。 |
+| `REQUEST_TIMEOUT` | `int` | `30` | qBittorrent API 请求的超时时间（秒）。对于 `ReconcileLibrary.yml` GitHub Actions，请设置仓库 Variable `REQUEST_TIMEOUT`；工作流会将其作为 `VAR_REQUEST_TIMEOUT` 传给生成的运行时配置。 |
 | `DELAY_BETWEEN_ADDITIONS` | `int` | `1` | 连续添加种子之间的延迟（秒）。 |
 
 ---

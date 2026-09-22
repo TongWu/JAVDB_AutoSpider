@@ -75,7 +75,8 @@ GitHub Actions 部署提供：
 
 ### 可选 Secrets（专用临时 qBittorrent 实例）
 
-设置后，临时工作流使用单独的 qBittorrent 实例。PikPak 桥接会扫描两个实例。
+设置后，临时工作流使用单独的 qBittorrent 实例。
+`ReconcileLibrary.yml` 也会读取主实例和可选的临时实例，PikPak 桥接会扫描两个实例。
 
 | Secret | 用途 |
 |---|---|
@@ -158,7 +159,9 @@ GitHub Actions 部署提供：
 | `TORRENT_SAVE_PATH` | （空 = 默认） | 覆盖种子保存路径 |
 | `AUTO_START` | `True` | 自动开始添加的种子 |
 | `SKIP_CHECKING` | `False` | 跳过哈希校验 |
-| `REQUEST_TIMEOUT` | `30` | API 请求超时时间（秒） |
+| `QB_VERIFY_TLS` | `True` | 验证 qBittorrent TLS 证书。仅在自签名或其他有意信任但无法验证的 HTTPS 端点上设为 `false`。 |
+| `QB_ALLOW_INSECURE_HTTP` | `False` | 允许显式配置的 qBittorrent `http://` 端点。保持 `false` 以拒绝 HTTP。 |
+| `REQUEST_TIMEOUT` | `30` | API 请求超时时间（秒）。`ReconcileLibrary.yml` 会将其转发给主 qB 客户端和可选的临时 qB 客户端。 |
 | `DELAY_BETWEEN_ADDITIONS` | `1` | 种子添加间隔（秒） |
 | `QB_FILE_FILTER_MIN_SIZE_MB` | `100` | 文件过滤器的最小文件大小阈值 |
 | `TORRENT_QUALITY_EVIDENCE_ENABLED` | `false` | 在文件过滤器之后运行 ADR-024 影子证据采集 |
@@ -344,6 +347,10 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
 ```
 
+它读取主 qBittorrent 实例；设置 `QB_URL_ADHOC` 时，也读取可选的临时实例。其 qB
+连接策略来自仓库 Variables `QB_VERIFY_TLS` 和 `QB_ALLOW_INSECURE_HTTP`；
+`REQUEST_TIMEOUT` 会转发给两个客户端。
+
 `--pass all` 按顺序运行全部三个轮次：
 
 1. **采集轮次（acquisition pass）** — 读取实时 qBittorrent 状态，将
@@ -353,6 +360,9 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
    从 qB 删除任何东西：`missingFiles` 无法区分「文件确实没了」和「磁盘临时不可
    用」，仅凭状态快照删除有可能销毁仍在磁盘上的内容。删除职责属于
    `PurgeMissingFiles.yml`，它会先停止种子并强制 recheck。
+   已读取的观测结果会作为正向证据保留。若任一已配置 qB 读取不完整，本轮次不会
+   因缺失而推断 `stalled` 或 `failed`；它保留正向证据、报告不完整的采集，并以
+   `2` 退出。
 2. **所有权轮次（ownership pass）** — 从四个来源收集所有权观测结果并 upsert
    到 `OwnershipLedger`：
    - `gdrive` — 投影现有 `RcloneInventory` 表（无需额外 rclone 调用；由

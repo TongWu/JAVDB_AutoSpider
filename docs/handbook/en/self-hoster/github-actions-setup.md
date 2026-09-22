@@ -75,7 +75,9 @@ Only needed when using the Cloudflare Worker proxy coordinator for multi-runner 
 
 ### Optional Secrets (Dedicated Ad-Hoc qBittorrent Instance)
 
-When set, the ad-hoc workflow uses a separate qBittorrent instance. PikPak bridge scans both instances.
+When set, the ad-hoc workflow uses a separate qBittorrent instance.
+`ReconcileLibrary.yml` also reads the primary and optional ad-hoc instances, and
+PikPak bridge scans both instances.
 
 | Secret | Purpose |
 |---|---|
@@ -159,7 +161,9 @@ Python API or call external indexer aggregation.
 | `TORRENT_SAVE_PATH` | (empty = default) | Override torrent save path |
 | `AUTO_START` | `True` | Auto-start added torrents |
 | `SKIP_CHECKING` | `False` | Skip hash checking |
-| `REQUEST_TIMEOUT` | `30` | API request timeout in seconds |
+| `QB_VERIFY_TLS` | `True` | Verify qBittorrent TLS certificates. Set `false` only for a self-signed or otherwise intentionally untrusted HTTPS endpoint. |
+| `QB_ALLOW_INSECURE_HTTP` | `False` | Permit an explicitly configured qBittorrent `http://` endpoint. Keep `false` to reject HTTP. |
+| `REQUEST_TIMEOUT` | `30` | API request timeout in seconds. `ReconcileLibrary.yml` forwards it to both the primary and optional ad-hoc qB clients. |
 | `DELAY_BETWEEN_ADDITIONS` | `1` | Delay in seconds between torrent additions |
 | `QB_FILE_FILTER_MIN_SIZE_MB` | `100` | Minimum file size threshold for the file filter |
 | `TORRENT_QUALITY_EVIDENCE_ENABLED` | `false` | Run ADR-024 shadow evidence collection after the file filter |
@@ -351,6 +355,11 @@ runs every hour and invokes:
 STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
 ```
 
+It reads the primary qBittorrent instance and, when `QB_URL_ADHOC` is set, the
+optional ad-hoc instance. Its qB connection policy comes from the repository
+Variables `QB_VERIFY_TLS` and `QB_ALLOW_INSECURE_HTTP`; `REQUEST_TIMEOUT` is
+forwarded to both clients.
+
 `--pass all` runs all three passes in sequence:
 
 1. **Acquisition pass** — reads live qBittorrent state and updates
@@ -362,6 +371,10 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
    from "disk temporarily unavailable", so deleting on the strength of a state
    snapshot risks destroying content that is still on disk. Deletion belongs to
    `PurgeMissingFiles.yml`, which stops and rechecks each torrent first.
+   Observations already read are retained as positive evidence. If any
+   configured qB read is incomplete, the pass does not infer `stalled` or
+   `failed` from absence; it preserves the positive evidence, reports the
+   incomplete acquisition, and exits `2`.
 2. **Ownership pass** — collects ownership observations from four sources and
    upserts them into `OwnershipLedger`:
    - `gdrive` — projects the existing `RcloneInventory` table (no extra rclone

@@ -54,8 +54,8 @@ Controls how the uploader connects to the qBittorrent Web UI and adds torrents.
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `QB_URL` | `str` | `''` | Full URL of the qBittorrent Web UI including scheme, e.g. `https://192.168.1.100:8080`. If the scheme is omitted the app tries HTTPS first then retries HTTP automatically. |
-| `QB_ALLOW_INSECURE_HTTP` | `bool` | `False` | Set to `True` when `QB_URL` uses plain `http://`. Required for validation; `config_generator` sets this automatically when generating from an HTTP URL. |
-| `QB_VERIFY_TLS` | `bool` | `True` | Whether to verify TLS certificates when connecting to qBittorrent. Set to `False` for self-signed certificates. |
+| `QB_ALLOW_INSECURE_HTTP` | `bool` | `False` | Set to `True` when either configured qB URL uses plain `http://`. Required for validation; `config_generator` sets this automatically when generating from either HTTP URL. For `ReconcileLibrary.yml` GitHub Actions, set repository Variable `QB_ALLOW_INSECURE_HTTP`; the workflow passes it as `VAR_QB_ALLOW_INSECURE_HTTP` to generated runtime configuration. |
+| `QB_VERIFY_TLS` | `bool` | `True` | Whether to verify TLS certificates when connecting to qBittorrent. Set to `False` for self-signed certificates. For `ReconcileLibrary.yml` GitHub Actions, set repository Variable `QB_VERIFY_TLS`; the workflow passes it as `VAR_QB_VERIFY_TLS` to generated runtime configuration. Leave it unset to retain `True`. |
 | `QB_USERNAME` | `str` | `''` | qBittorrent Web UI username. |
 | `QB_PASSWORD` | `str` | `''` | qBittorrent Web UI password. |
 
@@ -72,8 +72,17 @@ Controls how the uploader connects to the qBittorrent Web UI and adds torrents.
 ### Adhoc Instance (Optional)
 
 A dedicated second qBittorrent instance for ad-hoc scraping. When configured,
-`pikpak_bridge` scans both the primary and adhoc instances. The adhoc instance
-is limited to the "Ad Hoc" category only.
+`pikpak_bridge` and the acquisition reconciliation pass scan both the primary
+and adhoc instances. Reconciliation scans every selected category on each
+configured instance; it does not limit the adhoc instance to the "Ad Hoc"
+category. If either configured instance cannot be constructed, logged in, or
+read, reconciliation exits `2`, preserves successful observations, and skips
+all absence-based `stalled` / `failed` inference for that pass.
+
+`QB_ALLOW_INSECURE_HTTP` applies to both qB URLs and defaults to `False`.
+Generated configuration enables it when either configured URL explicitly uses
+`http://`; an explicit `QB_ALLOW_INSECURE_HTTP=False` remains authoritative and
+will reject an HTTP endpoint instead of silently weakening the secure policy.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
@@ -85,7 +94,7 @@ is limited to the "Ad Hoc" category only.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `REQUEST_TIMEOUT` | `int` | `30` | Timeout in seconds for qBittorrent API requests. |
+| `REQUEST_TIMEOUT` | `int` | `30` | Timeout in seconds for qBittorrent API requests. For `ReconcileLibrary.yml` GitHub Actions, set repository Variable `REQUEST_TIMEOUT`; the workflow passes it as `VAR_REQUEST_TIMEOUT` to generated runtime configuration. |
 | `DELAY_BETWEEN_ADDITIONS` | `int` | `1` | Delay in seconds between consecutive torrent additions. |
 
 ---

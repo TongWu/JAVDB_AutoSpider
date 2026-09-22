@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json as _json
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
 from javdb.pipeline.events import emit as _emit_event  # ADR-036 Phase 2
@@ -135,15 +136,36 @@ def apply_cleanup_completed(stats: dict, *, repo=None) -> ReconcileResult:
     return result
 
 
-def _fetch_qb_torrents(client, categories) -> list:
-    """Fetch qB categories strictly so partial reads cannot drive transitions."""
+def _collect_qb_observations(client, categories, observations) -> None:
+    """Merge qB observations incrementally; callers still treat any error as incomplete."""
     get_torrents = getattr(client, "get_torrents", None)
     if callable(get_torrents):
-        torrents = []
         for category in categories:
-            torrents.extend(get_torrents(category, torrent_filter="all"))
-        return torrents
-    return client.get_torrents_multiple_categories(list(categories), torrent_filter="all")
+            for torrent in get_torrents(category, torrent_filter="all"):
+                for observation in QbCollector().collect((torrent,)):
+                    _merge_observation(observations, observation)
+        return
+    for torrent in client.get_torrents_multiple_categories(
+        list(categories), torrent_filter="all"
+    ):
+        for observation in QbCollector().collect((torrent,)):
+            _merge_observation(observations, observation)
+
+
+def _qb_clients(qb_client):
+    """Return labelled qB clients, preserving the legacy single-client seam."""
+    if qb_client is None:
+        return _build_qb_clients().items()
+    if isinstance(qb_client, Mapping):
+        return qb_client.items()
+    return (("primary", qb_client),)
+
+
+def _merge_observation(observations, observation) -> None:
+    """Keep one hash observation, preferring its non-regressive completed state."""
+    previous = observations.get(observation.qb_hash)
+    if previous is None or observation.state == "completed":
+        observations[observation.qb_hash] = observation
 
 
 def run(options: ReconcileOptions, *, repo=None, qb_client=None) -> ReconcileResult:
@@ -160,19 +182,29 @@ def run(options: ReconcileOptions, *, repo=None, qb_client=None) -> ReconcileRes
         active = {rec.qb_hash: rec for rec in r.list_active()}
 
         observations = {}
+        complete_qb_snapshot = True
         if "qb" in options.sources:
-            try:
-                _client = qb_client or _build_qb_client()
-                torrents = _fetch_qb_torrents(_client, options.categories)
-                for obs in QbCollector().collect(torrents):
-                    observations[obs.qb_hash] = obs
-            except Exception as exc:
-                logger.warning("run: qB read/collect failed, skipping transitions", exc_info=True)
-                result.errors.append(str(exc))
-                result.observed = 0
-                # qB observations are unreliable here, so do not infer absent-state
-                # transitions from this pass.
-                return result
+            clients = tuple(_qb_clients(qb_client))
+            label_instance_errors = qb_client is None or isinstance(qb_client, Mapping)
+            if not clients:
+                complete_qb_snapshot = False
+                result.errors.append("no qB instances configured")
+            for instance, client in clients:
+                try:
+                    if qb_client is None:
+                        client = client()
+                    _collect_qb_observations(client, options.categories, observations)
+                except Exception as exc:
+                    complete_qb_snapshot = False
+                    logger.warning(
+                        "run: %s qB read/collect failed; disabling absence inference",
+                        instance,
+                        exc_info=True,
+                    )
+                    if label_instance_errors:
+                        result.errors.append(f"{instance} qB read failed: {exc}")
+                    else:
+                        result.errors.append(str(exc))
         result.observed = len(observations)
 
         for qb_hash, rec in active.items():
@@ -193,7 +225,7 @@ def run(options: ReconcileOptions, *, repo=None, qb_client=None) -> ReconcileRes
                     new_state, extra = rec.state, {}
                 rec.last_seen_at = now
             else:
-                if not options.infer_absent:
+                if not options.infer_absent or not complete_qb_snapshot:
                     continue
                 age = _age_days(rec.last_seen_at or rec.queued_at)
                 if age >= 2 * options.stalled_after_days:
@@ -251,18 +283,35 @@ def run(options: ReconcileOptions, *, repo=None, qb_client=None) -> ReconcileRes
     return result
 
 
-def _build_qb_client():
-    """Build the real read-only qB client lazily for production runs."""
+def _build_qb_clients():
+    """Return labelled factories so each qB login is isolated by ``run``."""
     from javdb.infra.config import cfg
     from javdb.integrations.qb.client import QBittorrentClient
     from javdb.integrations.qb.config import qb_base_url_candidates
 
-    return QBittorrentClient(
-        qb_base_url_candidates(),
-        cfg("QB_USERNAME", ""),
-        cfg("QB_PASSWORD", ""),
-        False,
-    )
+    def build_primary():
+        return QBittorrentClient(
+            qb_base_url_candidates(),
+            cfg("QB_USERNAME", ""),
+            cfg("QB_PASSWORD", ""),
+            False,
+            request_timeout=cfg("REQUEST_TIMEOUT", 30),
+        )
+
+    clients = {"primary": build_primary}
+    adhoc_url = cfg("QB_URL_ADHOC", "")
+    if adhoc_url:
+        def build_adhoc():
+            return QBittorrentClient(
+                qb_base_url_candidates(adhoc_url),
+                cfg("QB_USERNAME_ADHOC", "") or cfg("QB_USERNAME", ""),
+                cfg("QB_PASSWORD_ADHOC", "") or cfg("QB_PASSWORD", ""),
+                False,
+                request_timeout=cfg("REQUEST_TIMEOUT", 30),
+            )
+
+        clients["adhoc"] = build_adhoc
+    return clients
 
 
 # --- ADR-033 Phase 2: Ownership truth ---------------------------------------

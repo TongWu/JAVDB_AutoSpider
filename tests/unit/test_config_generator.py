@@ -772,6 +772,51 @@ class TestGenerateConfigContentExtended:
             content = generate_config_content()
         assert 'QB_ALLOW_INSECURE_HTTP = True' in content
 
+    def test_qb_allow_insecure_http_inferred_from_mixed_protocol_adhoc_url(self):
+        """Scheduled config must permit an explicitly configured HTTP adhoc qB.
+
+        The ReconcileLibrary workflow supplies both URLs to config generation.
+        If this inference only inspects the HTTPS primary, the production adhoc
+        factory fails validation before it can collect its snapshot.
+        """
+        env = {
+            'VAR_QB_URL': 'https://primary.example:8080',
+            'VAR_QB_URL_ADHOC': 'http://adhoc.example:8080',
+        }
+        with patch.dict(os.environ, env, clear=True):
+            content = generate_config_content(github_actions_mode=True)
+
+        assert "QB_URL = 'https://primary.example:8080'" in content
+        assert "QB_URL_ADHOC = 'http://adhoc.example:8080'" in content
+        assert 'QB_ALLOW_INSECURE_HTTP = True' in content
+
+    def test_qb_allow_insecure_http_mixed_protocol_respects_explicit_false(self):
+        """An explicit secure-only override remains authoritative.
+
+        This is the causal control: automatic inference must not silently
+        weaken an operator's explicit refusal to permit HTTP.
+        """
+        env = {
+            'VAR_QB_URL': 'https://primary.example:8080',
+            'VAR_QB_URL_ADHOC': 'http://adhoc.example:8080',
+            'VAR_QB_ALLOW_INSECURE_HTTP': 'false',
+        }
+        with patch.dict(os.environ, env, clear=True):
+            content = generate_config_content(github_actions_mode=True)
+
+        assert 'QB_ALLOW_INSECURE_HTTP = False' in content
+
+    def test_qb_allow_insecure_http_keeps_https_default_when_adhoc_is_missing(self):
+        """An empty optional source must not enable HTTP for a HTTPS-only setup."""
+        env = {
+            'VAR_QB_URL': 'https://primary.example:8080',
+            'VAR_QB_URL_ADHOC': '',
+        }
+        with patch.dict(os.environ, env, clear=True):
+            content = generate_config_content(github_actions_mode=True)
+
+        assert 'QB_ALLOW_INSECURE_HTTP = False' in content
+
     def test_qb_allow_insecure_http_explicit_override(self):
         """VAR_QB_ALLOW_INSECURE_HTTP=false should disable inference for http URL."""
         env = {

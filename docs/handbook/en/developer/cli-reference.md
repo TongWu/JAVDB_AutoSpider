@@ -674,9 +674,10 @@ python3 -m apps.cli.ops.diagnose_run \
 Runs the ADR-033 media closed-loop reconcile passes (Phase 1+2+3). By default it
 runs all three passes in sequence (`--pass all`):
 
-- **acquisition pass** — reads qBittorrent state and updates `AcquisitionOutcome`
-  rows from `queued` / `downloading` to `downloading`, `completed`, `stalled`, or
-  `failed`.
+- **acquisition pass** — reads every configured qBittorrent instance (the primary
+  endpoint and, when `QB_URL_ADHOC` is set, the dedicated adhoc endpoint) and
+  updates `AcquisitionOutcome` rows from `queued` / `downloading` to
+  `downloading`, `completed`, `stalled`, or `failed`.
 - **ownership pass** — collects ownership observations from four sources
   (`gdrive` via `RcloneInventory`, `qb` via `AcquisitionOutcome` bridge, `pikpak`
   via `PikpakHistory` success rows, `nas` a forward-compat stub that is currently
@@ -705,7 +706,7 @@ D1-canonical in the operations database.
 |----------|-------------|---------|
 | `--pass` | Which reconcile pass to run: `acquisition`, `ownership`, `consumption`, or `all` (all three in sequence). | `all` |
 | `--source` | Source to reconcile (acquisition pass). Repeatable. Accepts `qb`. | `qb` |
-| `--category` | qB category to scan (acquisition pass). Repeatable. | `TORRENT_CATEGORY`, `TORRENT_CATEGORY_ADHOC` |
+| `--category` | qB category to scan on each configured qB instance (acquisition pass). Repeatable. | `TORRENT_CATEGORY`, `TORRENT_CATEGORY_ADHOC` |
 | `--stalled-after-days` | Positive integer. Active outcomes unseen for this many days become `stalled`; after 2x this window they become `failed`. | `RECONCILE_STALLED_DAYS` or `7` |
 | `--dry-run` | Compute transitions but write nothing. | `False` |
 | `--json` | Print a JSON result payload. Under `--pass all` the payload is `{"acquisition": {...}, "ownership": {...}, "consumption": {...}}`. | `False` |
@@ -718,6 +719,15 @@ unexpected CLI failure occurred.
 When `--category` is supplied (acquisition pass), the run is treated as a partial
 scan: observed hashes can still advance to `downloading` / `completed`, but
 outcomes absent from that subset are not marked `stalled` or `failed`.
+
+With the default categories, all configured qB instances must be read
+successfully before an unseen outcome can be marked `stalled` or `failed`.
+If instance construction/login, a category read, or a later malformed qB item
+fails, observations already returned by successful instances, categories, or
+items still advance outcomes, but absence inference is skipped for the entire
+pass and the CLI records an instance-labelled error (exit code `2`). A hash
+observed on more than one instance is counted once; a `completed` observation
+takes precedence over `downloading`.
 
 ### Examples
 
