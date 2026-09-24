@@ -15,7 +15,7 @@
 | B09 | [BFR-045](../BFR-045-Drop-Pending-Database-Routing/BFR-045-drop-pending-database-routing.zh.md) | [#291](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/291) | drop_pending 访问错误的逻辑数据库 |
 | B10 | [BFR-046](../BFR-046-Docker-Reports-Persistence/BFR-046-docker-reports-persistence.zh.md) | [#292](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/292) | Docker 未持久化规范 reports 路径 |
 | B11 | [BFR-047](../BFR-047-Event-Summary-Retry-Idempotency/BFR-047-event-summary-retry-idempotency.zh.md) | [#293](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/293) | 事件摘要重试导致重复计数 |
-| B12 | [BFR-048](../BFR-048-CI-Declarative-Asset-Triggers/BFR-048-ci-declarative-asset-triggers.zh.md) | [#294](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/294) | 声明式资产变更未触发回归测试 |
+| B12 | [BFR-048](../_archive/BFR-048-CI-Declarative-Asset-Triggers/BFR-048-ci-declarative-asset-triggers.zh.md) | [#294](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/294) | 声明式资产变更未触发回归测试 |
 | B13 | [BFR-049](../_archive/BFR-049-Git-Failure-Result-Propagation/BFR-049-git-failure-result-propagation.zh.md) | [#295](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/295) | Git helper 失败被适配器报告为成功 |
 | B14 | [BFR-050](../BFR-050-Sentinel-Exit-Code-Capture/BFR-050-sentinel-exit-code-capture.zh.md) | [#296](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/296) | Sentinel 提前退出导致状态码未分类 |
 | E01 | [ADR-058](../ADR-058-Production-Storage-Test-Profile/ADR-058-production-storage-test-profile.zh.md) | [#297](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/297) | 贴近生产存储语义的测试配置 |

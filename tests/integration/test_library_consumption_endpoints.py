@@ -2,8 +2,22 @@
 """Integration tests for library consumption endpoints (ADR-034 FE-3)."""
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
+
+# The trend cutoff is computed from the current UTC date, so a hard-coded
+# watched_at silently falls out of the window over time.
+_WATCHED_DAYS_AGO = 10
+
+
+def _days_ago_iso(days: int) -> str:
+    stamp = datetime.now(timezone.utc) - timedelta(days=days)
+    return stamp.strftime("%Y-%m-%dT20:00:00.000000Z")
+
+
+def _days_ago_day(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -28,7 +42,7 @@ def seeded_consumption(_isolate_sqlite):
             [
                 # watched=1, has rating
                 ("AAA-001", "emby", "emby-home", "lib-1", "Movies",
-                 1, 100, 2, 8.5, "2026-06-01T20:00:00.000000Z", "high",
+                 1, 100, 2, 8.5, _days_ago_iso(_WATCHED_DAYS_AGO), "high",
                  "2026-06-02T00:00:00.000000Z"),
                 # watched=0
                 ("BBB-002", "emby", "emby-home", "lib-1", "Movies",
@@ -133,9 +147,10 @@ def test_trend_groups_by_watched_at_day(admin_client, seeded_consumption):
     assert r.status_code == 200
     points = r.json()
     by_date = {p["date"]: p for p in points}
-    # AAA-001 watched_at 2026-06-01 → 1 watched on that day
-    assert by_date["2026-06-01"]["watched"] == 1
-    assert by_date["2026-06-01"]["total_signals"] == 1
+    # AAA-001 watched _WATCHED_DAYS_AGO days ago → 1 watched on that day
+    watched_day = _days_ago_day(_WATCHED_DAYS_AGO)
+    assert by_date[watched_day]["watched"] == 1
+    assert by_date[watched_day]["total_signals"] == 1
     # rows without watched_at (BBB-002, CCC-003) are excluded
     assert len(points) == 1
 

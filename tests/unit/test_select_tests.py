@@ -1,11 +1,68 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
+
+import yaml
 
 from scripts.ci import select_tests
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+UNIT_TEST_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "unit-tests.yml"
+
+
+def _workflow_paths(event_name: str) -> tuple[str, ...]:
+    """Return the unit-test workflow's positive path filters for one event."""
+    workflow = yaml.safe_load(UNIT_TEST_WORKFLOW.read_text(encoding="utf-8"))
+    on_block = workflow.get("on") or workflow.get(True) or {}
+    return tuple(on_block[event_name]["paths"])
+
+
+def _github_path_pattern_matches(changed_path: str, pattern: str) -> bool:
+    """Match the GitHub path-filter subset used by this workflow.
+
+    GitHub evaluates patterns against the whole repository-relative path:
+    ``*`` and ``?`` stay within one path segment while ``**`` may cross
+    segment boundaries. The workflow currently contains only literal paths,
+    ``*`` and ``**`` patterns, so this intentionally does not claim to be a
+    complete replacement for GitHub's general glob grammar.
+    """
+    regex: list[str] = ["^"]
+    index = 0
+    while index < len(pattern):
+        if pattern.startswith("**/", index):
+            regex.append("(?:.*/)?")
+            index += 3
+        elif pattern.startswith("**", index):
+            regex.append(".*")
+            index += 2
+        elif pattern[index] == "*":
+            regex.append("[^/]*")
+            index += 1
+        elif pattern[index] == "?":
+            regex.append("[^/]")
+            index += 1
+        else:
+            regex.append(re.escape(pattern[index]))
+            index += 1
+    regex.append("$")
+    return re.fullmatch("".join(regex), changed_path) is not None
+
+
+def _github_path_filter_admits(changed_path: str, patterns: tuple[str, ...]) -> bool:
+    """Apply GitHub's ordered positive/negative path-filter evaluation."""
+    admitted = False
+    for raw_pattern in patterns:
+        is_negative = raw_pattern.startswith("!")
+        pattern = raw_pattern[1:] if is_negative else raw_pattern
+        if _github_path_pattern_matches(changed_path, pattern):
+            admitted = not is_negative
+    return admitted
+
+
+def _workflow_admits(changed_path: str, event_name: str) -> bool:
+    return _github_path_filter_admits(changed_path, _workflow_paths(event_name))
 
 
 def select(*changed_files: str, event_name: str = "", ref_name: str = "") -> select_tests.Selection:
@@ -15,6 +72,72 @@ def select(*changed_files: str, event_name: str = "", ref_name: str = "") -> sel
         event_name=event_name,
         ref_name=ref_name,
     )
+
+
+def test_d1_migration_is_admitted_and_routes_to_d1_regressions():
+    """A migration-only PR must reach its selector-provided D1 regressions."""
+    changed_path = "javdb/migrations/d1/2099_01_01_example.sql"
+
+    assert _workflow_admits(changed_path, "push")
+    assert _workflow_admits(changed_path, "pull_request")
+    assert _workflow_paths("push") == _workflow_paths("pull_request")
+
+    result = select(changed_path)
+    assert result.run_full_python is False
+    assert "tests/unit/test_d1_dual.py" in result.pytest_targets
+    assert "tests/unit/test_migrate_to_current_lfs_bootstrap.py" in result.pytest_targets
+
+
+def test_github_path_filter_uses_whole_path_globs_and_ordered_negatives():
+    """Mirror the GitHub path-filter behavior the admission boundary needs."""
+    nested_workflow = ".github/workflows/nested/WeeklyDedup.yml"
+
+    assert _github_path_filter_admits(nested_workflow, (".github/*",)) is False
+    assert _github_path_filter_admits(nested_workflow, (".github/**",)) is True
+    assert _github_path_filter_admits("docs/handbook/en/ops/page.md", ("**", "!docs/**")) is False
+    assert _github_path_filter_admits(
+        "docs/handbook/en/ops/page.md",
+        ("**", "!docs/**", "docs/handbook/**"),
+    ) is True
+
+
+def test_workflow_definition_is_admitted_and_forces_full_regressions():
+    """A workflow-only change must start CI and run the conservative suite."""
+    changed_path = ".github/workflows/WeeklyDedup.yml"
+
+    assert _workflow_admits(changed_path, "push")
+    assert _workflow_admits(changed_path, "pull_request")
+
+    result = select(changed_path)
+    assert result.run_full_python is True
+    assert result.pytest_targets == []
+
+
+def test_composite_action_is_admitted_and_forces_full_regressions():
+    """A composite-action-only change must start CI and run the full suite."""
+    changed_path = ".github/actions/ensure-python/action.yml"
+
+    assert _workflow_admits(changed_path, "push")
+    assert _workflow_admits(changed_path, "pull_request")
+
+    result = select(changed_path)
+    assert result.run_full_python is True
+    assert result.pytest_targets == []
+
+
+def test_gitattributes_is_admitted_and_routes_to_its_contract_guard():
+    """An attributes-only change must reach the guard that pins merge rules."""
+    changed_path = ".gitattributes"
+
+    assert _workflow_admits(changed_path, "push")
+    assert _workflow_admits(changed_path, "pull_request")
+
+    result = select(changed_path)
+    assert result.run_full_python is False
+    assert result.pytest_targets == [
+        "tests/unit/test_gitattributes_union_merge.py",
+        "tests/unit/test_query_contract_golden.py",
+    ]
 
 
 def test_ingestion_change_selects_ingestion_tests_without_full_run():

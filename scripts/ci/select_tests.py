@@ -50,9 +50,8 @@ SOURCE_CHANGE_LIMIT = 20
 SELECTED_TEST_RATIO_LIMIT = 0.50
 
 FORCE_FULL_GLOBS = (
-    ".github/actions/install-rust-wheel/**",
-    ".github/actions/setup-python-env/**",
-    ".github/workflows/unit-tests.yml",
+    ".github/actions/**",
+    ".github/workflows/**",
     "compat.py",
     "html/**",
     "pytest.ini",
