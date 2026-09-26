@@ -113,6 +113,27 @@ python3 -m apps.cli.db.d1_recovery replay --all
 python3 -m apps.cli.db.d1_recovery compact
 ```
 
+### 日志并发与持久性边界
+
+仅当所有本地生产者和压缩器都通过受支持的 recovery helper 或 recovery CLI
+操作时，恢复 outbox 才支持并发。`append_event` 和压缩会在稳定的 sidecar
+`d1_recovery_outbox.jsonl.lock` 上取得排他的 POSIX advisory lock；压缩从读取
+活动文件快照开始，一直持有锁到追加已处理历史并替换活动文件完成。只有在 JSONL
+数据已 flush 并同步到磁盘后，成功的追加才会被确认；因此已确认的 queued 事件不会
+被受支持的并发压缩遗漏，并会继续阻塞其 ordering key。
+
+该边界针对具备可靠 POSIX `flock`、原子 rename 以及文件/目录同步能力的单个
+outbox 文件系统（受支持的 macOS 与 GitHub Actions Linux 本地文件系统）。它不会
+把不同 runner 的文件系统变成一个共享日志。replay 或压缩运行时，不要编辑、覆盖
+复制或截断任一 JSONL；应使用 recovery CLI。读取者可能看到替换前或替换后的完整
+活动日志，但不会看到部分写入的替换内容。在没有 `flock` 的平台（Windows）上，
+helper 改用单字节 `msvcrt` 范围锁锁定同一 sidecar，并跳过目录同步；该平台不在
+上述受支持边界内。两种锁原语都不可用的平台会拒绝追加。
+
+如果进程在替换活动文件之前中断，pending work 会保留在活动日志中，且不会被报告为
+replayed。中断的压缩可能在已处理历史中留下重复的已完成记录；应检查活动 outbox
+并通过 CLI 恢复，不要删除日志数据。
+
 ### Startup Replay
 
 `D1_STARTUP_REPLAY_ENABLED=1` 会在进程首次打开 D1 或 Dual 连接时清空非 dead-lettered 的恢复工作。自动 startup replay 受 `D1_STARTUP_REPLAY_MAX_ORDERING_KEYS`（默认 `25`）和 `D1_STARTUP_REPLAY_MAX_EVENTS_PER_KEY`（默认 `100`）限制。同一行为也可以手动运行：

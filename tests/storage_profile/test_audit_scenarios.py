@@ -3,7 +3,8 @@
 Only the final, precisely identified defect raises an xfail-eligible exception.
 Setup errors and unrelated assertions are never swallowed by these markers.
 """
-from contextlib import closing
+import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -122,27 +123,64 @@ def recovery_setup():
     return active, processed, event
 
 
-@pytest.mark.xfail(strict=True, raises=B03LostAppend,
-                   reason="#285 / B03: snapshot/replace drops an intervening recovery append")
 def test_b03_append_during_rotation_keeps_recovery_gate_closed(profile, monkeypatch):
     active, processed, event = recovery_setup()
     original_replace = Path.replace
+    real_lock = recovery._outbox_lock
+    producers = []
+    producer_waiting = threading.Event()
+    producer_done = threading.Event()
+    producer_errors = []
+
+    @contextmanager
+    def observed_lock(path, *, blocking=True):
+        if threading.current_thread() in producers:
+            producer_waiting.set()
+        with real_lock(path, blocking=blocking):
+            yield
+
+    def produce():
+        try:
+            recovery.append_event(active, event)
+        except BaseException as exc:  # surfaced by the assertions below
+            producer_errors.append(exc)
+        finally:
+            producer_done.set()
+
     with closing(D1Connection("offline", "history", "synthetic")) as gate:
         def append_at_rotation(**context):
-            recovery.append_event(active, event)
-            with pytest.raises(D1RecoveryBlockerError, match="unresolved D1 recovery"):
-                gate.assert_recovery_drained(ordering_key=f"history:{SID}")
+            try:
+                with real_lock(active, blocking=False):
+                    lock_held = False
+            except BlockingIOError:
+                lock_held = True
+            if not lock_held:
+                # Unserialized seam: the append completes between the
+                # compactor's snapshot and its replacement.
+                recovery.append_event(active, event)
+                return
+            # The #285 fix serializes producers with compaction: a real append
+            # from another thread waits for the compactor's outbox lock.
+            producer = threading.Thread(target=produce)
+            producers.append(producer)
+            producer.start()
+            assert producer_waiting.wait(timeout=5)
+            assert not producer_done.is_set()
 
         def rotate(path, target):
             if Path(target) == active:
                 profile.controls.hit("before_rotation", logical_db="history")
             return original_replace(path, target)
 
-        # An explicit interleaving, independent of OS timing: snapshot -> append
-        # completes -> replacement. The callback calls the real append primitive.
+        # An explicit interleaving, independent of OS timing: snapshot -> a real
+        # append at the rotation seam -> replacement.
         profile.controls.once("before_rotation", append_at_rotation, logical_db="history")
         monkeypatch.setattr(Path, "replace", rotate)
+        monkeypatch.setattr(recovery, "_outbox_lock", observed_lock)
         recovery.compact_replayed(active, processed)
+        for producer in producers:
+            producer.join(timeout=5)
+            assert producer_done.is_set() and not producer_errors
         assert profile.controls.hits["before_rotation"] == 1
         assert "old" in recovery.load_latest_events(processed)
         retained = "new" in recovery.load_latest_events(active)

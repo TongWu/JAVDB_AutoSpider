@@ -6,7 +6,7 @@ This registry originally reserved 14 defect records (five P1, nine P2) and five 
 | --- | --- | --- | --- |
 | B01 | [BFR-037](../BFR-037-Readonly-Config-Secret-Exposure/BFR-037-readonly-config-secret-exposure.md) | [#283](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/283) | redact all sensitive fields from readonly configuration responses |
 | B02 | [BFR-038](../BFR-038-Weekly-Dry-Run-Propagation/BFR-038-weekly-dry-run-propagation.md) | [#284](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/284) | preserve WeeklyDedup dry-run intent in the child migration |
-| B03 | [BFR-039](../BFR-039-Recovery-Compaction-Append-Loss/BFR-039-recovery-compaction-append-loss.md) | [#285](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/285) | prevent recovery compaction from losing concurrent appends |
+| B03 | [BFR-039](../_archive/BFR-039-Recovery-Compaction-Append-Loss/BFR-039-recovery-compaction-append-loss.md) | [#285](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/285) | prevent recovery compaction from losing concurrent appends |
 | B04 | [BFR-040](../BFR-040-Purge-Deselected-Present-Files/BFR-040-purge-deselected-present-files.md) | [#286](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/286) | preserve present deselected files during missing-files purge |
 | B05 | [BFR-041](../_archive/BFR-041-Rust-UTF8-Prefix-Panic/BFR-041-rust-utf8-prefix-panic.md) | [#287](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/287) | avoid native panics when UTF-8 crosses prefix boundaries |
 | B06 | [BFR-042](../_archive/BFR-042-CI-Semantic-String-Selection/BFR-042-ci-semantic-string-selection.md) | [#288](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/288) | include semantic string changes in affected-test selection |

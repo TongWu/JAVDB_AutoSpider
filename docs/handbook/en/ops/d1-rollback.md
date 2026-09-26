@@ -108,6 +108,34 @@ Compact replayed work:
 python3 -m apps.cli.db.d1_recovery compact
 ```
 
+### Journal concurrency and durability boundary
+
+The recovery outbox is safe for concurrent local producers and compactors only
+when every writer uses the supported recovery helpers or the recovery CLI.
+`append_event` and compaction take an exclusive POSIX advisory lock on the
+stable sidecar `d1_recovery_outbox.jsonl.lock`; compaction holds it from the
+active-file snapshot through the processed-history append and active-file
+replacement. A successful append is acknowledged only after its JSONL data is
+flushed and synchronized to disk, so an acknowledged queued event cannot be
+omitted by a concurrent supported compaction and continues to block its
+ordering key.
+
+This boundary is per outbox on a filesystem with reliable POSIX `flock`, atomic
+rename, and file/directory synchronization (the supported macOS and GitHub
+Actions Linux local filesystems). It does not turn separate runner filesystems
+into one shared journal. Do not edit, copy over, or truncate either JSONL while
+replay or compaction is running; use the recovery CLI instead. Readers can
+observe the complete active journal immediately before or after replacement,
+never a partially written replacement. Where `flock` is unavailable (Windows),
+the helpers lock the same sidecar with a one-byte `msvcrt` range lock and skip
+directory synchronization; that platform is outside this documented boundary,
+and a platform with neither lock primitive refuses the append.
+
+If a process is interrupted before active-file replacement, pending work stays
+in the active journal and is not reported as replayed. The processed history
+can contain duplicate completed history from an interrupted compaction; inspect
+the active outbox and resume through the CLI rather than deleting journal data.
+
 ### Startup Replay
 
 `D1_STARTUP_REPLAY_ENABLED=1` drains non-dead-lettered recovery work when the process first opens a D1 or Dual connection. Automatic startup replay is bounded by [`D1_STARTUP_REPLAY_MAX_ORDERING_KEYS=25`](../../../../javdb/storage/db/_db_connection.py#L108) and [`D1_STARTUP_REPLAY_MAX_EVENTS_PER_KEY=100`](../../../../javdb/storage/db/_db_connection.py#L109) in `javdb/storage/db/_db_connection.py` (`_STARTUP_REPLAY_MAX_ORDERING_KEYS_DEFAULT` / `_STARTUP_REPLAY_MAX_EVENTS_PER_KEY_DEFAULT`). The same behavior can be run manually:
