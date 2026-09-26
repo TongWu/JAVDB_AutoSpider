@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 from scripts.ci import select_tests
@@ -309,9 +310,8 @@ def test_parser_fixture_change_selects_native_corpus_contract():
 
 def test_query_contract_golden_always_runs_on_selective_builds():
     """ADR-018: the query-builder Contract Golden is force-selected on every
-    selective build, even for an unrelated change — because a SQL-only edit to
-    a covered builder is pruned from impact analysis (string-literal-only), so
-    the guard cannot rely on impact selection to run."""
+    selective build as a low-cost query-builder contract guard, independently
+    of the path-specific tests selected for a change."""
     # An unrelated source change that selects something specific (not full).
     result = select("javdb/pipeline/engine.py")
     assert result.run_full_python is False
@@ -341,25 +341,128 @@ def test_main_push_forces_full_python_guard():
     assert any("push to main" in reason for reason in result.reason)
 
 
-def test_ast_signature_ignores_string_literal_differences():
-    """Docstring, prog= name, error message, SQL — all string Constants are
-    collapsed to the same sentinel so the AST signature is stable across
-    string-only edits."""
-    a = '''
-"""Old docstring."""
+@pytest.mark.parametrize(
+    ("old_docstring", "new_docstring"),
+    [
+        (
+            "\"\"\"old module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+            "\"\"\"new module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+        ),
+        (
+            "\"\"\"module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"old class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+            "\"\"\"module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"new class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+        ),
+        (
+            "\"\"\"module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"old function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+            "\"\"\"module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"new function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+        ),
+    ],
+)
+def test_docstring_changes_are_classified_without_hiding_runtime_strings(
+    tmp_path, monkeypatch, old_docstring, new_docstring
+):
+    """Only module, class, and function docstrings may skip impact analysis."""
+    path = "javdb/semantic_docstrings.py"
+    source_path = tmp_path / path
+    source_path.parent.mkdir(parents=True)
+    source_path.write_text(new_docstring, encoding="utf-8")
+    monkeypatch.setattr(select_tests.subprocess, "check_output", lambda *args, **kwargs: old_docstring)
 
-def f(x):
-    """Old body docstring."""
-    raise ValueError("old message")
-'''
-    b = '''
-"""New docstring."""
+    assert select_tests.is_docstring_only_change(path, "base", tmp_path) is True
 
-def f(x):
-    """New body docstring."""
-    raise ValueError("new message")
-'''
-    assert select_tests._ast_signature(a) == select_tests._ast_signature(b)
+
+@pytest.mark.parametrize(
+    ("old_source", "new_source"),
+    [
+        (
+            'def accepts(status):\n    return status == "committed"\n',
+            'def accepts(status):\n    return status == "failed"\n',
+        ),
+        (
+            'QUERY = "SELECT Id FROM ReportSessions"\n',
+            'QUERY = "DELETE FROM ReportSessions"\n',
+        ),
+        (
+            'PATTERN = r"^JAV\\d+$"\n',
+            'PATTERN = r"^ABC\\d+$"\n',
+        ),
+        (
+            'CONFIG_KEY = "JAVDB_HISTORY_WRITE_MODE"\n',
+            'CONFIG_KEY = "JAVDB_STORAGE_BACKEND"\n',
+        ),
+    ],
+    ids=("status-comparison", "sql", "regex", "config-key"),
+)
+def test_semantic_string_change_selects_importing_and_domain_tests(
+    tmp_path, monkeypatch, old_source, new_source
+):
+    """Changing a runtime literal must reach reverse dependencies and domain rules."""
+    path = "javdb/storage/repos/semantic_strings.py"
+    source_path = tmp_path / path
+    source_path.parent.mkdir(parents=True)
+    source_path.write_text(new_source, encoding="utf-8")
+
+    importing_test = tmp_path / "tests/unit/test_semantic_strings.py"
+    importing_test.parent.mkdir(parents=True)
+    importing_test.write_text(
+        "import javdb.storage.repos.semantic_strings\n\n"
+        "def test_value_is_importable():\n"
+        "    assert javdb.storage.repos.semantic_strings\n",
+        encoding="utf-8",
+    )
+    for name in (
+        "test_cleanup_stale_in_progress.py",
+        "test_cleanup_stale_session_audits.py",
+        "test_d1_dual.py",
+        "test_db.py",
+        "test_db_write_kill_switch.py",
+        "test_reconcile_d1_drift.py",
+    ):
+        (tmp_path / "tests/unit" / name).write_text("def test_guard():\n    pass\n", encoding="utf-8")
+    for index in range(8):
+        (tmp_path / "tests/unit" / f"test_noise_{index}.py").write_text(
+            "def test_noise():\n    pass\n", encoding="utf-8"
+        )
+
+    monkeypatch.setattr(select_tests.subprocess, "check_output", lambda *args, **kwargs: old_source)
+    result = select_tests.select_for_changed_files([path], repo_root=tmp_path, base="base")
+
+    assert result.docstring_only_files == []
+    assert result.run_full_python is False
+    assert "tests/unit/test_semantic_strings.py" in result.pytest_targets
+    assert "tests/unit/test_db.py" in result.pytest_targets
+    assert any("javdb.storage.repos.semantic_strings impacts 1 test file(s)" in reason for reason in result.reason)
+    assert any("db-d1-rollback impact rule added 6 test file(s)" in reason for reason in result.reason)
 
 
 def test_ast_signature_detects_real_code_change():
@@ -403,7 +506,7 @@ def test_docstring_only_changes_skip_impact_analysis(monkeypatch):
         "filtered files still surface in changed_files for visibility"
     )
     assert any(
-        "docstring/string-literal-only" in reason for reason in result.reason
+        "docstring-only" in reason for reason in result.reason
     )
 
 
