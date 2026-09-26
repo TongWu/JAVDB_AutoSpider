@@ -1666,6 +1666,74 @@ class TestStatementSplitting:
         with pytest.raises(ValueError, match="unterminated"):
             _statements("INSERT INTO T VALUES ('oops;")
 
+    def test_config_snapshots_trigger_is_one_executable_statement(self):
+        """The runner must not send a trigger body as incomplete D1 SQL."""
+        from apps.api.routers.migrations import _statements
+
+        sql = Path(
+            "javdb/migrations/d1/2026_09_22_add_config_snapshots.sql"
+        ).read_text()
+
+        statements = _statements(sql)
+
+        assert len(statements) == 3
+        assert statements[-1].startswith("CREATE TRIGGER")
+        assert statements[-1].endswith("END")
+        connection = sqlite3.connect(":memory:")
+        try:
+            for statement in statements:
+                connection.execute(statement)
+        finally:
+            connection.close()
+
+
+class TestShippedMigrationContracts:
+    def test_config_snapshots_migration_resolves_operations_target(self):
+        """Removing its Wrangler header must make the admin runner refuse it."""
+        from apps.api.routers.migrations import _target_logical_db
+
+        sql = Path(
+            "javdb/migrations/d1/2026_09_22_add_config_snapshots.sql"
+        ).read_text()
+
+        assert _target_logical_db(sql) == "operations"
+
+    def test_admin_runner_applies_config_snapshots_to_operations(
+        self, admin_client, monkeypatch
+    ):
+        """A trigger-bearing shipped migration must reach D1 as three whole statements."""
+        import apps.api.routers.migrations as migrations_module
+
+        # FastAPI executes this ordinary ``def`` endpoint in a worker thread.
+        connection = sqlite3.connect(":memory:", check_same_thread=False)
+        monkeypatch.setattr(migrations_module, "_read_applied_migrations", lambda: {})
+        monkeypatch.setattr(
+            migrations_module, "_claim_migration", lambda migration_id, applied_at: "claimed"
+        )
+        monkeypatch.setattr("javdb.infra.config.storage_backend", lambda: "d1")
+        monkeypatch.setattr(
+            "javdb.storage.d1_client.make_d1_connection",
+            lambda logical: _FakeD1(logical, connection),
+        )
+
+        try:
+            response = admin_client.post(
+                "/api/migrations/2026_09_22_add_config_snapshots/run",
+                json={"dry_run": False, "acknowledge_unrecorded": True},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["statements"] == 3
+            assert _FakeD1.last_logical == "operations"
+            connection.execute(
+                "INSERT INTO ConfigSnapshots "
+                "(job_id, consumer, captured_at, expires_at, status, snapshot_json, digest) "
+                "VALUES ('job', 'api_process', 'now', 1, 'captured', '{}', 'digest')"
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                connection.execute("UPDATE ConfigSnapshots SET digest = 'changed'")
+        finally:
+            connection.close()
+
 
 class TestShippedMigrationHeaders:
     """The runner resolves a target only from the `wrangler d1 execute

@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional
 from fastapi import HTTPException
 
 from apps.api.infra.security import _validate_target_url
-from apps.api.services import context
+from apps.api.services import config_snapshots, context
 from javdb.proxy.policy import resolve_proxy_override
 
 MAX_CONCURRENT_SPIDER_JOBS = 2
@@ -89,7 +89,7 @@ def _run_spider_job(job_id: str, cli_args: list[str]) -> None:
     try:
         process = subprocess.Popen(
             cmd,
-            env=context.build_api_child_env(),
+            env=dict(context.build_api_child_env(), JAVDB_CONFIG_SNAPSHOT_JOB_ID=job_id),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -161,6 +161,12 @@ def submit_spider_job(payload: Any) -> Dict[str, Any]:
                 "session_id": None,
                 "error": None,
             }
+        # Validate the override store before this job's evidence is captured;
+        # the worker rebuilds the same env when it launches the child.
+        context.build_api_child_env()
+        snapshot = config_snapshots.capture_api_start(job_id)
+        with _spider_jobs_lock:
+            _spider_jobs[job_id]['config_snapshot_status'] = snapshot['status']
         thread = threading.Thread(
             target=_run_spider_job,
             args=(job_id, cli_args),
@@ -176,7 +182,7 @@ def submit_spider_job(payload: Any) -> Dict[str, Any]:
             status_code=503,
             detail="Failed to start spider job, please try again later",
         ) from exc
-    return {"job_id": job_id, "status": "running", "cli_args": cli_args}
+    return {"job_id": job_id, "status": "running", "cli_args": cli_args, "config_snapshot_status": snapshot["status"]}
 
 
 def get_spider_job_status(job_id: str) -> Dict[str, Any]:

@@ -109,7 +109,7 @@ def list_qb_torrents(
     return QbTorrentsResponse(items=items, total=len(items))
 
 
-@router.post("/qb/filter-small", response_model=QbFilterSmallResponse)
+@router.post("/qb/filter-small", response_model=QbFilterSmallResponse, response_model_exclude_none=True)
 def qb_filter_small(
     body: QbFilterSmallRequest,
     _user=Depends(require_role("admin")),
@@ -384,7 +384,7 @@ def rclone_last(
     )
 
 
-@router.post("/rclone/run", response_model=RcloneRunResponse)
+@router.post("/rclone/run", response_model=RcloneRunResponse, response_model_exclude_none=True)
 def rclone_run(
     body: RcloneRunRequest,
     _user=Depends(require_role("admin")),
@@ -446,7 +446,7 @@ def rclone_run(
 # ---------------------------------------------------------------------------
 
 
-@router.post("/cleanup/stale-sessions", response_model=CleanupStaleResponse)
+@router.post("/cleanup/stale-sessions", response_model=CleanupStaleResponse, response_model_exclude_none=True)
 def cleanup_stale_sessions(
     body: CleanupStaleRequest,
     _user=Depends(require_role("admin")),

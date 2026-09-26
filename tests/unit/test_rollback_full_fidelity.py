@@ -10,8 +10,8 @@ before a failed run touched it. These tests:
 2. Use a real ``init_db`` SQLite fixture (same DDL as production).
 3. Snapshot ``SELECT *`` *before* mutation and *after* rollback, then
    assert byte-for-byte equality.
-4. Cross-check that every column declared in D1 migration files also
-   exists in the local DDL (schema-parity contract).
+4. Cross-check every D1 migration column against the SQL test database:
+   local bootstrap DDL plus verbatim migrations for D1-only diagnostics.
 """
 
 from __future__ import annotations
@@ -19,7 +19,10 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
+
+import pytest
 
 from javdb.storage.db import get_db
 from javdb.storage.db._db_reports import db_create_report_session
@@ -373,20 +376,33 @@ def _columns_in_migration_sql(sql: str) -> Dict[str, Set[str]]:
     return out
 
 
-class TestD1MigrationsAreCoveredByLocalSchema:
-    """Every column declared in a D1 migration must also exist in the
-    local SQLite schema after ``init_db`` + ``_ensure_rollback_columns``.
+@pytest.fixture
+def d1_snapshot_schema():
+    """Execute canonical D1 DDL only in the disposable SQL test double.
 
-    This guarantees that the rollback CLI's SQL against SQLite will also
-    be valid on D1 (same column names exist on both sides) — which is
-    the entire contract that makes dual-write rollback work.
+    ADR-061 deliberately has no local bootstrap table or capture fallback.
+    This supplements the legacy mirror schema, not production ``init_db``.
+    """
+    # Resolve at call time: ``_isolate_sqlite`` patches the package paths.
+    from javdb.storage.db import OPERATIONS_DB_PATH
+
+    migration = (Path(__file__).resolve().parents[2] / 'javdb/migrations/d1'
+                 / '2026_09_22_add_config_snapshots.sql')
+    with get_db(OPERATIONS_DB_PATH) as conn:
+        conn.executescript(migration.read_text(encoding='utf-8'))
+
+
+class TestD1MigrationsAreCoveredByLocalSchema:
+    """Cover all D1 columns without assuming D1-only tables are local runtime DDL.
+
+    Mirrored tables retain the original local-schema gate. D1-only diagnostics
+    execute their actual migration in the SQL double; no table is waived.
     """
 
-    def test_every_d1_migration_column_exists_in_local_ddl(self):
+    def test_every_d1_migration_column_exists_in_local_ddl(self, d1_snapshot_schema):
         # The autouse ``_isolate_sqlite`` fixture has already run
         # ``init_db`` + ``_ensure_rollback_columns`` against the test
-        # SQLite, so every column the production code path declares
-        # is present.
+        # SQLite. The explicit D1 fixture adds the canonical diagnostic schema.
         with get_db() as conn:
             local_cols: Dict[str, Set[str]] = {}
             for row in conn.execute(
@@ -428,10 +444,51 @@ class TestD1MigrationsAreCoveredByLocalSchema:
                             f"{fname}: {table}.{c} not in local DDL"
                         )
         assert not missing, (
-            "D1 migrations declare columns that local SQLite DDL is "
-            "missing — rollback can't round-trip them:\n"
+            "D1 migrations declare columns that the SQL test schema is "
+            "missing — rollback coverage is incomplete:\n"
             + "\n".join(f"  - {m}" for m in missing)
         )
+
+    def test_snapshot_schema_is_not_a_local_bootstrap_authority(self):
+        from javdb.storage.db import OPERATIONS_DB_PATH
+
+        with get_db(OPERATIONS_DB_PATH) as conn:
+            assert conn.execute(
+                "SELECT name FROM sqlite_master WHERE name='ConfigSnapshots'"
+            ).fetchone() is None
+
+    @pytest.mark.parametrize('dry_run', [True, False])
+    def test_d1_job_evidence_survives_session_rollback(self, d1_snapshot_schema, dry_run):
+        from javdb.infra.config_snapshot import build_snapshot
+        from javdb.storage.db import OPERATIONS_DB_PATH, REPORTS_DB_PATH
+        from javdb.storage.repos.config_snapshot_repo import ConfigSnapshotRepo
+
+        sid = _create_session()
+        with get_db(OPERATIONS_DB_PATH) as conn:
+            repo = ConfigSnapshotRepo(conn)
+            # Even a coincident job/session identifier does not confer ownership.
+            repo.insert(sid, build_snapshot('api_process', [], '2026-09-22T00:00:00.000Z'))
+            repo.insert_unobservable(sid, 'cli_accessor')
+            before = _snapshot_table(conn, 'ConfigSnapshots')
+            assert len(before) == 2
+            columns = list(conn.execute('PRAGMA table_info(ConfigSnapshots)'))
+            assert {r['name']: r['pk'] for r in columns if r['pk']} == {
+                'job_id': 1, 'consumer': 2,
+            }
+            assert not {'SessionId', 'session_id'} & {r['name'] for r in columns}
+            assert [r['name'] for r in conn.execute(
+                'PRAGMA index_info(idx_config_snapshots_expiry)'
+            )] == ['expires_at']
+            with pytest.raises(sqlite3.IntegrityError, match='immutable'):
+                conn.execute('UPDATE ConfigSnapshots SET expires_at = expires_at + 1')
+
+        db_rollback_session(sid, dry_run=dry_run)
+        with get_db(OPERATIONS_DB_PATH) as conn:
+            assert _snapshot_table(conn, 'ConfigSnapshots') == before
+        with get_db(REPORTS_DB_PATH) as conn:
+            assert bool(conn.execute(
+                'SELECT 1 FROM ReportSessions WHERE Id = ?', (sid,)
+            ).fetchone()) is dry_run
 
     def test_content_filter_enabled_index_exists_with_expected_columns(
         self,

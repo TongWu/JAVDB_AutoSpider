@@ -73,6 +73,8 @@ Admin-only. Python backend only — the TypeScript Worker does not mirror this s
 
 The runner resolves the target database from the migration's own `wrangler d1 execute javdb-<history|reports|operations>` header line, and **refuses rather than guesses** when that line is absent or names more than one database (`400 migrations.target_db_unresolved`).
 
+Statement boundaries use SQLite's complete-statement rules: a `CREATE TRIGGER ... BEGIN ... END;` definition, including semicolons inside its body, is one executable batch entry rather than multiple partial statements.
+
 Refusals, all raised before any statement runs. The ones that depend only on the file itself — `target_db_unresolved`, `empty`, `not_atomic`, `pragma_unsupported`, `drop_table_unsupported` — are checked *before* `unrecorded`, so a malformed migration reports what is actually wrong instead of teaching operators to set the acknowledgement reflexively:
 
 | Code | Status | Meaning |
@@ -120,3 +122,107 @@ Read-only surface over the site-contract drift sentinel. Gated by `capabilities.
 
 - `POST /api/test/reset` — present only when the server is started with `TEST_MODE=1`. Truncates ops/history tables. **Must never be enabled in production.**
 - `POST /api/test/seed-sessions` — present only when the server is started with `TEST_MODE=1`. Idempotently seeds three deterministic sessions (`test-committed-001`, `test-finalizing-002`, `test-inprogress-003`) covering committed/audit, finalizing/pending, and in_progress/audit lifecycles so real-data E2E rollback specs have predictable fixtures. Response: `{seeded, session_ids}`.
+
+
+## Consumer configuration evidence (ADR-061)
+
+Admins can read `GET /api/config/consumers` for current observations and
+`GET /api/config/job-snapshots/{job_id}` for retained job-start evidence.
+Both return `schema_version: 1` and three consumer entries: `api_process`,
+`cli_accessor`, `launched_job`. Historical responses also include `job_id`.
+Each entry contains `status`, `reason`, `snapshot`, and `digest`.
+
+- `observed`: current, unpersisted observation; never proof of a historical job.
+- `captured`: immutable evidence acknowledged by Operations D1.
+- `unobservable`: this process cannot measure the consumer (for example a
+  Cloudflare dispatch cannot measure a GitHub runner).
+- `snapshot_unavailable`: capture/read failed, writes were forbidden, or no
+  retained evidence exists; `snapshot` and `digest` are null.
+
+Python local API evidence uses the same resolver as runtime: override store > its
+imported config module > defaults, with derived legacy qB URL identified separately.
+Python GitHub dispatch instead records only the actual identity inputs: the token
+from `cfg('GIT_PASSWORD')` and the repository from parsed `cfg('GIT_REPO_URL')`,
+falling back to environment `GH_ACTIONS_REPO`. One immutable resolution supplies
+both evidence and the client; saved API overrides do not supply this dispatch.
+These fields contain presence/source metadata only, never token or repository strings.
+CLI evidence records actual `cfg()` calls, including distinct caller defaults;
+it does not infer consumption from a saved API config. An API-launched child
+reads saved overrides through `cfg()` itself, so those calls report
+`override_store`. Launched-job evidence is
+limited to resolved launch options. Direct imports, later dynamic reads and
+external consumers remain unobservable. `source` is one of `default`,
+`config_module`, `override_store`, `derived`, `launch_options`, `environment`, `unknown`.
+
+Only reviewed booleans, safe integers and finite enums include `value`. Secrets,
+URLs, proxy/JSON structures, free text, fractional numbers and unknown fields
+include safe `present`/`source` metadata only. A digest is SHA-256 of canonical
+redacted JSON including its observation timestamp and consumer. It proves
+neither secret identity nor equality; use field observations to compare runs.
+The UI presents current evidence and historical lookup in Settings → Configuration
+for admins only. Live current observations are not persisted by reading them.
+
+### Migration, retention and failure handling
+
+Before deploying either backend, apply
+`javdb/migrations/d1/2026_09_22_add_config_snapshots.sql` to **Operations D1** using
+your established D1 migration procedure. The paired Web repository carries the
+byte-identical SQL at `server/contracts/config_snapshots.sql`. This is a
+`diagnostic` write surface, independent of Session/Pending history. SQLite is
+never a production snapshot fallback. No automatic runtime table creation is used.
+
+Records are keyed by `(job_id, consumer)`, inserted once and reject UPDATE.
+Diagnostic reads/writes observe an existing shared Operations breaker and fail
+immediately when it is not CLOSED; they never create, probe, rearm, trip or heal
+the breaker or change its counters. Ordinary D1 clients retain normal recovery.
+Only duplicates with identical canonical redacted payload and digest (including
+timestamp) return `captured`; mismatches return `snapshot_unavailable` with null
+payload/digest and a sanitized alert, while historical reads retain the original
+evidence. No replay refreshes expiry. Reads hide
+records at the exact 90-day boundary. Worker cron runs daily at 03:17 UTC;
+`StaleSessionCleanup.yml` also cleans expired records on scheduled runs or manual
+apply runs scoped to `all`/`operations`; manual `history`/`reports` runs keep snapshot
+cleanup in dry-run mode.
+Operator cleanup is dry-run by default, with a fixed retention interval:
+
+```bash
+python3 -m apps.cli.db.cleanup_config_snapshots
+python3 -m apps.cli.db.cleanup_config_snapshots --apply
+```
+
+API launches pass `JAVDB_CONFIG_SNAPSHOT_JOB_ID` to spider/pipeline; the child
+consumes and removes it, preventing inheritance by later nested jobs. That child
+records only `cli_accessor` and `launched_job`, because the API parent owns
+`api_process` for the job ID. Standalone CLI runs generate a `cli-...` ID, log
+`CONFIG_SNAPSHOT_JOB_ID=...`, and record `api_process` as `unobservable`. CLI start
+capture writes its consumers in one bounded Operations-D1 batch. Worker
+dispatch evidence belongs to its dispatch job ID; a remote runner has its own
+CLI ID and is not falsely linked to parent consumption evidence.
+
+D1 absence or an unexpected capture failure does not fail the job. The status is
+`snapshot_unavailable`, with a constant sanitized ERROR alert (and a GitHub Actions
+error annotation). Python appends a sanitized diagnostic event to
+`reports/D1/config_snapshot_events.jsonl`; it is not canonical evidence. Local job
+metadata also records the API capture status. No raw exception or config payload
+is included in snapshot alerts. `JAVDB_FORBID_DB_WRITES` is an expected zero-write
+mode: capture returns `snapshot_unavailable` / `writes_forbidden` before constructing
+D1 and emits neither an ERROR/annotation nor a diagnostic file.
+
+### Launch receipts and validation
+
+Python local launch routes are `POST /api/tasks/daily`, `/api/tasks/adhoc`, and `/api/jobs/spider`; generic remote dispatch is `POST /api/gh-actions/runs`. Worker also launches jobs from `/api/ops/qb/filter-small`, `/api/ops/rclone/run`, `/api/ops/cleanup/stale-sessions`, `/api/sessions/{session_id}/rollback`, and `/api/onboarding/test` (`qb`/`proxy`). Python operations, rollback and onboarding probes run inline and therefore have no remote receipt. Every job launch allocates `job_id` and captures before starting work; its response includes `config_snapshot_status` (`captured` or `snapshot_unavailable`). Worker onboarding also preserves its existing nested `details.job_id`. Local completion metadata retains the original capture status.
+
+Worker GitHub dispatch and snapshots share the exact environment resolver for `GH_ACTIONS_TIER`, `GH_ACTIONS_TOKEN`, and `GH_ACTIONS_REPO`; these fields have source `environment`, and only presence metadata is exposed. Conflicting saved D1/default values do not override environment bindings. Python generic remote dispatch uses one bounded shared Operations-D1 batch for the three independent consumer insert/readback pairs and always closes it; a consumer readback conflict degrades only that consumer. It validates the GitHub token and repository before capturing, so a `503 gh_actions.config_missing` response leaves no snapshot rows. Remote CLI and runner rows are explicitly persisted as unobservable, without claiming runner-side consumption.
+
+Reasons are restricted to `not_observed_in_this_process`, `capture_failed`, `writes_forbidden`, `observation_failed`, `no_retained_evidence`, `storage_unavailable`, and `invalid_evidence`. SQL enforces null reason for captured records and the fixed unobservable reason for null-payload records. The migration is unreleased and must be applied before deployment; it does not retrofit an earlier development table created with `IF NOT EXISTS`. For disposable local development databases, recreate the test table with this migration; do not drop production evidence. Reads reject invalid status/reason/payload/digest combinations without echoing row text, and drop an unknown persisted consumer instead of reclassifying it. The UI rejects unknown reason text and announces successful refresh/lookup through localized polite live status.
+
+Generic workflow inputs may contain credentials; they are dispatched to GitHub but are not copied into the new generic job tracking row or configuration evidence.
+
+Python diagnostic connections fail immediately if the shared D1 breaker is not
+CLOSED, without waiting for or probing recovery; ordinary storage clients retain
+their existing recovery behavior. HTTP attempts keep a three-second transport
+timeout and no retries (not a universal DNS/filesystem wall-clock deadline).
+Historical snapshot reads and the complete local launch handlers
+(`POST /api/tasks/daily`, `/api/tasks/adhoc`, and `/api/jobs/spider`) run in the
+FastAPI worker thread pool so synchronous capture/launch I/O does not stall other requests
+on the event loop. Capture still finishes before the subprocess or job thread starts.

@@ -37,7 +37,7 @@ from javdb.storage.d1_client import (
     _matches_keyword,
     _params_for_d1_json,
 )
-from javdb.storage.d1_circuit_breaker import aggregate_metrics, get_circuit_breaker
+from javdb.storage.d1_circuit_breaker import aggregate_metrics, get_circuit_breaker, observe_circuit_breaker
 from javdb.storage.d1_recovery import (
     RecoveryEvent,
     append_event,
@@ -59,6 +59,8 @@ class D1PortConfig:
     max_retries: int
     retry_base_sec: float
     retry_max_sleep_sec: float
+    breaker_fail_fast: bool = False
+    breaker_observe_only: bool = False
 
 
 def d1_summary_path(reports_dir: str | None = None) -> Path:
@@ -416,16 +418,20 @@ class D1AccessPort:
                 logger.warning("Failed to close D1 port session", exc_info=True)
 
     def _post_with_retry(self, body: dict[str, Any]) -> list[D1Cursor]:
-        breaker = get_circuit_breaker(self._url)  # one breaker per D1 database
+        breaker = None if self._config.breaker_observe_only else get_circuit_breaker(self._url)
         last_exc: D1TransientError | None = None
         attempts = max(1, self._config.max_retries)
         for attempt in range(attempts):
             # Pause here if the breaker is OPEN; raise D1CircuitOpenError if the
             # outage outlasts the bounded max-open window (ADR-056 D4).
-            breaker.acquire(self._probe_d1)
+            if breaker is None:
+                observe_circuit_breaker(self._url)
+            else:
+                breaker.acquire(self._probe_d1, wait=not self._config.breaker_fail_fast)
             try:
                 result = self._post(body)
-                breaker.record_success()
+                if breaker is not None:
+                    breaker.record_success()
                 if attempt > 0:
                     self._summary["retry_successes"] += 1
                     for cursor in result:
@@ -436,7 +442,8 @@ class D1AccessPort:
                 raise
             except D1TransientError as exc:
                 self._summary["transient_errors"] += 1
-                breaker.record_failure()
+                if breaker is not None:
+                    breaker.record_failure()
                 last_exc = exc
                 if attempt >= attempts - 1:
                     break

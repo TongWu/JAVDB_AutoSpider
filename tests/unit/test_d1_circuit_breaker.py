@@ -223,3 +223,27 @@ def test_concurrent_acquire_elects_single_prober_then_all_resume():
     # Exactly one thread probed (others waited on the Condition).
     assert b.metrics_snapshot()["trips"] == 1
     assert b.metrics_snapshot()["resumes"] == 1
+
+
+@pytest.mark.parametrize('state', ['open', 'half_open', 'terminal'])
+def test_nonwaiting_acquire_preserves_recovery_state(state):
+    clock = _Clock()
+    b = _breaker(clock)
+    # Cover both an elected prober and terminal re-arm eligibility without
+    # scheduling threads: diagnostic acquisition must not touch either state.
+    b._state = state
+    b._prober_active = True
+    clock.t = 1000
+    before = b.metrics_snapshot()
+    with pytest.raises(D1CircuitOpenError, match='not closed'):
+        b.acquire(lambda: pytest.fail('diagnostics must not probe'), wait=False)
+    assert clock.t == 1000
+    assert b.state == state and b._prober_active
+    assert b.metrics_snapshot() == before
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_nonwaiting_acquire_allows_healthy_or_disabled_breaker(enabled):
+    b = _breaker(_Clock(), enabled=enabled)
+    b.acquire(lambda: pytest.fail('closed breaker must not probe'), wait=False)
+    assert b.state == 'closed'

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Iterator
@@ -66,20 +67,25 @@ def _statements(sql: str) -> list[str]:
     """Split a migration into executable statements, dropping line comments.
 
     Scans character by character and only treats ``--`` as a comment and ``;``
-    as a separator **outside** a single-quoted literal, so neither is mistaken
-    for structure when it appears inside one. ``''`` is SQL's escape for a quote
-    within a literal and does not end it.
+    as a possible separator **outside** a single-quoted literal, so neither is
+    mistaken for structure when it appears inside one. ``''`` is SQL's escape
+    for a quote within a literal and does not end it. SQLite's own
+    ``complete_statement`` then decides whether a semicolon really finishes a
+    statement; this keeps the internal semicolons in ``CREATE TRIGGER ... BEGIN
+    ... END`` bodies intact.
 
     The earlier version stripped comments by regex and then checked that the
     single quotes came out even. That catches one literal containing ``--`` and
     misses the cases that actually matter: two such literals rebalance the count
-    while both have been truncated, and a ``;`` inside a literal splits a
-    statement in half without disturbing the quotes at all. Both failure modes
-    ship half a statement to production D1.
+    while both have been truncated, a ``;`` inside a literal splits a statement
+    in half without disturbing the quotes at all, and a trigger body's first
+    semicolon is not its statement boundary. Both failure modes ship half a
+    statement to production D1.
 
     Raises ``ValueError`` on an unterminated literal — the one shape that cannot
-    be resolved here. No current migration relies on any of this; the scanner
-    exists so a future one is split correctly instead of quietly mangled.
+    be resolved here. ADR-061's ConfigSnapshots migration relies on this for its
+    immutable trigger; the scanner also keeps future statements from being
+    quietly mangled.
     """
     out: list[str] = []
     buf: list[str] = []
@@ -103,8 +109,10 @@ def _statements(sql: str) -> list[str]:
                 i += 1
             continue
         elif ch == ";":
-            out.append("".join(buf))
-            buf = []
+            buf.append(ch)
+            if sqlite3.complete_statement("".join(buf)):
+                out.append("".join(buf))
+                buf = []
         else:
             buf.append(ch)
         i += 1
@@ -114,7 +122,7 @@ def _statements(sql: str) -> list[str]:
             "split into statements safely"
         )
     out.append("".join(buf))
-    return [s.strip() for s in out if s.strip()]
+    return [s.strip().rstrip(";").rstrip() for s in out if s.strip()]
 
 
 def _target_logical_db(sql: str) -> Optional[str]:

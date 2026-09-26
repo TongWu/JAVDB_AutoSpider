@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
+from apps.api.schemas.config_snapshots import RemoteJobReceipt
 
 
 # ---------------------------------------------------------------------------
@@ -39,7 +40,7 @@ class QbFilterSmallRequest(BaseModel):
     delete_local_files: bool = False
 
 
-class QbFilterSmallResponse(BaseModel):
+class QbFilterSmallResponse(RemoteJobReceipt):
     filtered_count: int
     torrents_scanned: int
     dry_run: bool
@@ -105,7 +106,7 @@ class RcloneRunRequest(BaseModel):
     dry_run: bool = True
 
 
-class RcloneRunResponse(BaseModel):
+class RcloneRunResponse(RemoteJobReceipt):
     phase_results: Dict[str, Any]
     dry_run: bool
 
@@ -147,7 +148,7 @@ class CleanupStaleRequest(BaseModel):
     include_legacy: bool = False
 
 
-class CleanupStaleResponse(BaseModel):
+class CleanupStaleResponse(RemoteJobReceipt):
     sessions_found: int
     sessions_cleaned: int
     sessions_failed: int

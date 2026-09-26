@@ -571,6 +571,13 @@ def test_all_api_python_launchers_pass_only_the_explicit_store_path(
             assert child_env["JAVDB_API_CONFIG_STORE_PATH"] == str(store_path)
             assert all("synthetic-secret" not in token for token in command)
             assert all("synthetic-secret" not in value for value in child_env.values())
+        # The store path must not displace the ADR-061 snapshot job identity.
+        assert launched_modules["apps.cli.pipeline"][1]["env"][
+            "JAVDB_CONFIG_SNAPSHOT_JOB_ID"
+        ] == task_job["job_id"]
+        assert launched_modules["apps.cli.spider"][1]["env"][
+            "JAVDB_CONFIG_SNAPSHOT_JOB_ID"
+        ] == "direct-spider"
     finally:
         task_service.JOBS.pop(task_job["job_id"], None)
         spider_jobs._spider_jobs.pop("direct-spider", None)

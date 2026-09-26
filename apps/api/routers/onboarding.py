@@ -173,7 +173,7 @@ _COMPONENT_TESTERS = {
 }
 
 
-@router.post("/test", response_model=OnboardingTestResponse)
+@router.post("/test", response_model=OnboardingTestResponse, response_model_exclude_none=True)
 def test_component(payload: OnboardingTestPayload, _user=Depends(_require_auth)) -> OnboardingTestResponse:
     ok, message, details = _COMPONENT_TESTERS[payload.component]()
     return OnboardingTestResponse(component=payload.component, ok=ok, message=message, details=details)

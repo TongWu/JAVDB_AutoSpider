@@ -107,7 +107,7 @@ def post_commit(
         )
 
 
-@router.post("/{session_id}/rollback", response_model=SessionRollbackResponse)
+@router.post("/{session_id}/rollback", response_model=SessionRollbackResponse, response_model_exclude_none=True)
 def post_rollback(
     session_id: str,
     payload: SessionRollbackPayload,

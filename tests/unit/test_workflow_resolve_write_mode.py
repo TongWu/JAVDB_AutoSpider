@@ -104,6 +104,58 @@ def _workflow_on(data: dict) -> dict:
     return data.get("on") or data.get(True) or {}
 
 
+@pytest.mark.parametrize(
+    ("scheduled", "apply", "scope", "expect_apply"),
+    [
+        ("true", "false", "all", True),
+        ("false", "true", "all", True),
+        ("false", "true", "operations", True),
+        ("false", "true", "history", False),
+        ("false", "true", "reports", False),
+        ("false", "false", "all", False),
+    ],
+)
+def test_stale_cleanup_snapshot_retention_apply_honours_operations_scope(
+    tmp_path, scheduled, apply, scope, expect_apply,
+):
+    """Manual history/reports cleanup must not delete Operations-D1 snapshots."""
+    workflow = REPO_ROOT / ".github" / "workflows" / "StaleSessionCleanup.yml"
+    step = next(
+        step for job in _load_workflow(workflow)["jobs"].values()
+        for step in job.get("steps", [])
+        if step.get("name") == "Retain configuration snapshots for 90 days"
+    )
+    run = step["run"]
+    assert "SNAPSHOT_APPLY=false" in run
+    assert '[ "$INPUT_IS_SCHEDULED" = "true" ]' in run
+    assert '[ "$INPUT_APPLY" = "true" ]' in run
+    assert '[ "$INPUT_SCOPE" = "all" ]' in run
+    assert '[ "$INPUT_SCOPE" = "operations" ]' in run
+    assert 'if [ "$SNAPSHOT_APPLY" = "true" ]; then' in run
+
+    fake_python = tmp_path / "python3"
+    fake_python.write_text(
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$SNAPSHOT_ARGS\"\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    args_path = tmp_path / "snapshot_args"
+    env = os.environ | {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "SNAPSHOT_ARGS": str(args_path),
+        "INPUT_IS_SCHEDULED": scheduled,
+        "INPUT_APPLY": apply,
+        "INPUT_SCOPE": scope,
+    }
+    completed = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    command = args_path.read_text(encoding="utf-8").strip()
+    assert command == (
+        "-m apps.cli.db.cleanup_config_snapshots --apply"
+        if expect_apply else "-m apps.cli.db.cleanup_config_snapshots"
+    )
+
+
 def _inject_override(run_script: str, value: str) -> str:
     return run_script.replace("${{ inputs.write_mode_override }}", value)
 

@@ -27,6 +27,20 @@ except ModuleNotFoundError as exc:
         raise
 
 
+# Store only redacted observations, including distinct caller defaults.
+from threading import Lock
+from javdb.infra.config_snapshot import canonical_json, redact_field
+
+_observations = {}
+_observation_lock = Lock()
+
+
+def observed_config_fields():
+    import copy
+    with _observation_lock:
+        return copy.deepcopy(list(_observations.values()))
+
+
 _API_CONFIG_STORE_PATH_ENV = "JAVDB_API_CONFIG_STORE_PATH"
 _api_override_snapshot: dict[str, Any] | None = None
 
@@ -124,12 +138,29 @@ def cfg(name, default):
     before ``config.py``. Unregistered and custom ``config.py`` fields remain
     available through this accessor without rewriting ``config.py``.
     """
+    return cfg_with_source(name, default)[0]
+
+
+def cfg_with_source(name, default):
+    """Resolve the value and its source together, reading each source once."""
     overrides = _load_api_overrides()
     if name in overrides:
-        return overrides[name]
-    if _config_module is None:
-        return default
-    return getattr(_config_module, name, default)
+        value, source = overrides[name], 'override_store'
+    else:
+        missing = object()
+        value = getattr(_config_module, name, missing)
+        if value is missing:
+            value, source = default, 'default'
+        else:
+            source = 'config_module'
+    try:
+        field = redact_field(name, value, source)
+        with _observation_lock:
+            _observations[canonical_json(field)] = field
+    except Exception:
+        # Observation must never change config resolution or leak raw values.
+        pass
+    return value, source
 
 
 # ── Storage-mode helpers ──────────────────────────────────────────────────

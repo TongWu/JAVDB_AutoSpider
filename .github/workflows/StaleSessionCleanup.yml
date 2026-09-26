@@ -247,6 +247,24 @@ jobs:
             2>&1 | tee logs/movie_claim_sweep.log
         continue-on-error: true
 
+      - name: Retain configuration snapshots for 90 days
+        if: always()
+        continue-on-error: true
+        run: |
+          SNAPSHOT_APPLY=false
+          if [ "$INPUT_IS_SCHEDULED" = "true" ] || {
+            [ "$INPUT_APPLY" = "true" ] && {
+              [ "$INPUT_SCOPE" = "all" ] || [ "$INPUT_SCOPE" = "operations" ];
+            };
+          }; then
+            SNAPSHOT_APPLY=true
+          fi
+          if [ "$SNAPSHOT_APPLY" = "true" ]; then
+            python3 -m apps.cli.db.cleanup_config_snapshots --apply
+          else
+            python3 -m apps.cli.db.cleanup_config_snapshots
+          fi
+
       - name: Upload cleanup log
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

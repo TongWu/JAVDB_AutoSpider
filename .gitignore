@@ -141,3 +141,6 @@ proxy_coordinator/
 
 # Superpowers brainstorm mockups
 .superpowers/
+
+# ADR-061 sanitized runtime diagnostics are not source artifacts.
+reports/D1/config_snapshot_events.jsonl

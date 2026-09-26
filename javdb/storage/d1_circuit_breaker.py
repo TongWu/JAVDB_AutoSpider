@@ -101,12 +101,16 @@ class D1CircuitBreaker:
                     self._close_locked()
 
     # ── gate consulted before every POST ──────────────────────────────────
-    def acquire(self, probe_fn: Callable[[], bool]) -> None:
+    def acquire(self, probe_fn: Callable[[], bool], *, wait: bool = True) -> None:
         if not self._enabled:
             return
         with self._lock:
             if self._state == CLOSED:
                 return
+            # Diagnostic callers must never become probers or wait for recovery.
+            # Check under the same lock as state transitions to avoid a race.
+            if not wait:
+                raise D1CircuitOpenError("D1 circuit breaker is not closed")
             if self._state == TERMINAL:
                 # A one-shot run (spider / CLI / Actions) crashes on this raise and
                 # exits, so TERMINAL is effectively permanent there — the intended
@@ -249,6 +253,15 @@ def get_circuit_breaker(key: str = "default") -> D1CircuitBreaker:
                 )
                 _BREAKERS[key] = breaker
     return breaker
+
+
+def observe_circuit_breaker(key: str) -> None:
+    """Reject existing non-CLOSED state without creating or changing a breaker."""
+    with _REGISTRY_LOCK:
+        breaker = _BREAKERS.get(key)
+        if breaker is not None:
+            # wait=False checks state under the breaker lock and never calls the probe.
+            breaker.acquire(lambda: False, wait=False)
 
 
 def reset_circuit_breaker() -> None:

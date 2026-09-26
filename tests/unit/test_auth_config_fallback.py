@@ -21,25 +21,7 @@ from cryptography.fernet import Fernet
 from javdb.infra.api_config_store import make_store
 
 
-@pytest.fixture(autouse=True)
-def _restore_auth_module():
-    """Preserve the original auth module in sys.modules across tests that
-    do del+reimport.  Without this, later test files that reload
-    apps.api.services.runtime pick up a stale auth module with a different
-    API_SECRET_KEY, causing JWT verification failures."""
-    import apps.api.infra as infra_pkg
-
-    original = sys.modules.get("apps.api.infra.auth")
-    yield
-    # ``from apps.api.infra import auth`` reads the package attribute, which an
-    # import rebinds; keep it consistent with sys.modules so a later test never
-    # patches a module the application does not use.
-    if original is not None:
-        sys.modules["apps.api.infra.auth"] = original
-        infra_pkg.auth = original
-    elif "apps.api.infra.auth" in sys.modules:
-        del sys.modules["apps.api.infra.auth"]
-        infra_pkg.__dict__.pop("auth", None)
+pytestmark = pytest.mark.usefixtures("isolated_auth_imports")
 
 
 def _reload_auth_module():

@@ -209,7 +209,12 @@ def _mutate_store(
 
 
 def load_runtime_config() -> Dict[str, Any]:
+    return load_runtime_config_with_sources()[0]
+
+
+def load_runtime_config_with_sources() -> tuple[Dict[str, Any], Dict[str, str]]:
     cfg: Dict[str, Any] = {}
+    sources: Dict[str, str] = {}
     try:
         config_module = importlib.import_module("config")
     except Exception:
@@ -220,13 +225,16 @@ def load_runtime_config() -> Dict[str, Any]:
         default = meta["default"]
         if config_module and hasattr(config_module, key):
             cfg[key] = getattr(config_module, key)
+            sources[key] = 'config_module'
             if key == "QB_URL" and str(cfg[key] or "").strip():
                 explicit_qb_url = True
         else:
             cfg[key] = default
+            sources[key] = 'default'
     for key, value in store_values.items():
         if key in context.CONFIG_SCHEMA:
             cfg[key] = value
+            sources[key] = 'override_store'
             if key == "QB_URL" and str(value or "").strip():
                 explicit_qb_url = True
     if not explicit_qb_url:
@@ -253,7 +261,8 @@ def load_runtime_config() -> Dict[str, Any]:
                 scheme=legacy_scheme,
                 allow_insecure_http=legacy_allow_insecure_http,
             )
-    return cfg
+            sources['QB_URL'] = 'derived'
+    return cfg, sources
 
 
 _MASK = "********"

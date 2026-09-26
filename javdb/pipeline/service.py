@@ -272,6 +272,8 @@ def main():
     email_cmd = ['python3', '-u', '-m', 'apps.cli.notify.email']
 
     args = parse_arguments()
+    from javdb.infra.config_snapshot_capture import capture_cli_start
+    capture_cli_start(vars(args))
     runner = SubprocessStepRunner()
     steps = []
     spider_result = None

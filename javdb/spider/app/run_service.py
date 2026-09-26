@@ -1053,6 +1053,8 @@ def run_spider(options: SpiderRunOptions) -> SpiderRunResult:
 
 def main():
     options = spider_options_from_args(parse_arguments())
+    from javdb.infra.config_snapshot_capture import capture_cli_start
+    capture_cli_start(vars(options))
     result = run_spider(options)
     if result.exit_code != 0:
         raise SystemExit(result.exit_code)

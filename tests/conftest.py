@@ -43,6 +43,39 @@ import javdb.storage.db._db_rollback as _db_rollback_mod
 import javdb.storage.db._db_stats as _db_stats_mod
 
 
+@pytest.fixture
+def isolated_auth_imports():
+    """Restore startup-test reloads without replacing registered dependencies.
+
+    Reload mutates a module's namespace in place; reimport also replaces the
+    module cache and its parent-package binding. FastAPI keeps the old callable
+    objects, whose globals still point into the original namespace. Restore all
+    three, plus the separately cached ephemeral secret, even after failed import.
+    """
+    import importlib
+
+    auth = importlib.import_module("apps.api.infra.auth")
+    parent = importlib.import_module("apps.api.infra")
+    namespace = dict(vars(auth))
+    parent_auth = parent.auth
+    state_name = "apps.api.infra._auth_runtime_state"
+    state = sys.modules.get(state_name)
+    state_namespace = dict(vars(state)) if state is not None else None
+    try:
+        yield
+    finally:
+        vars(auth).clear()
+        vars(auth).update(namespace)
+        sys.modules["apps.api.infra.auth"] = auth
+        parent.auth = parent_auth
+        if state is None:
+            sys.modules.pop(state_name, None)
+        else:
+            vars(state).clear()
+            vars(state).update(state_namespace)
+            sys.modules[state_name] = state
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _disable_git_side_effects():
     """Prevent the test suite from mutating the real repo's git state.
