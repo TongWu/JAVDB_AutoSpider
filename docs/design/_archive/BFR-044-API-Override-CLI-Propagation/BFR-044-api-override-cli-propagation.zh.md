@@ -50,11 +50,15 @@ accessor 和隔离的 Python 子进程仍读取旧的 `config.py` 值。 `_spawn
   都会保留；不透明密文不会被丢弃或重新加密。加密分类取决于 `enc` 键是否存在，
   而不是其真值；因此格式错误的假值 payload 会在无关的稀疏写入中保持不透明和字节
   精确，不会被清洗成可读取值。
-- API 启动的并行子进程刷新 JavDB 会话时，协调器只会在固定页验证成功后，经由同一
-  稀疏写入器更新任一持久化 cookie 目标（`config.py` 和显式 store）。验证失败会清除
+- API 启动的并行子进程刷新 JavDB 会话时，协调器通过两个写入入口持久化已接受的
+  cookie：`persist_refreshed_cookie_to_config_file()` 经 `update_config_file()`
+  原子更新 `config.py`，随后在设置了显式 store 路径时由
+  `synchronize_explicit_session_cookie()` 更新显式 store。配置了
+  `LOGIN_VERIFICATION_URLS` 时，只有固定页验证成功后 cookie 才被接受；验证失败会清除
   当前运行处理器，且绝不持久化被拒绝的 cookie，因此后续子进程无法在已修复的
-  `config.py` 之前重新读取它。未使用显式 store-path seam 的手工 CLI 仍只更新
-  `config.py`。若允许的覆盖持久化尝试失败，成功登录会记录不含密钥的诊断，仍为当前
+  `config.py` 之前重新读取它。未配置验证页时，协调器沿用信任登录响应的兼容行为。`apps.cli.login` 不受协调器管理：即使以显式 store 路径启动，它也只更新
+  `config.py` 并尽力发布登录状态，因此不会更新 store 中保存的 cookie。已路由的
+  `POST /api/login/refresh` 会自行通过 `update_config_payload()` 写入 store。若允许的覆盖持久化尝试失败，成功登录会记录不含密钥的诊断，仍为当前
   运行安装并返回新 cookie，并保留既有的 `config.py` 更新/直接 cookie 回退。
 - 子进程会在其进程生命周期内缓存首次成功解析的覆盖快照。因此关联的 `cfg()` 调用
   使用同一代 store；当没有应用层 provider 时，其 core runtime-config accessor 也使用
@@ -78,8 +82,9 @@ D1/SQLite 路由、不重新生成 `config.py`、不改变 Worker 后端，也�
 也不会令无关保存擦除现有不透明密文。缺失例外被刻意限制为所选 store 不存在；存在但
 不可读、JSON 无效、非映射，或 version-1 结构无效的 store 永不回退到 `config.py` 或默认值。只要存在 `enc` 键，
 即使 payload 为假值也绝不会被当作明文。
-API 启动的自动登录不再把过期 cookie 留在 store 中，从而不再在下一个子进程里遮蔽
-已刷新的 `config.py` 值。
+API 启动的子进程中由协调器管理的登录，只要 store 写入成功，就不再把过期 cookie 留在 store 中，从而不再在
+下一个子进程里遮蔽已刷新的 `config.py` 值。store 写入失败时只记录错误，当前运行继续使用刷新后的 cookie；
+之后的子进程仍可能先读到 store 中的过期 cookie，而不是已刷新的 `config.py` 值。
 
 ## 后续工作
 

@@ -9,15 +9,18 @@ import pytest
 # The trend cutoff is computed from the current UTC date, so a hard-coded
 # watched_at silently falls out of the window over time.
 _WATCHED_DAYS_AGO = 10
+# One anchor for seeds and assertions: a run that crosses UTC midnight must
+# not seed one day and assert the next.
+_NOW = datetime.now(timezone.utc)
 
 
 def _days_ago_iso(days: int) -> str:
-    stamp = datetime.now(timezone.utc) - timedelta(days=days)
+    stamp = _NOW - timedelta(days=days)
     return stamp.strftime("%Y-%m-%dT20:00:00.000000Z")
 
 
 def _days_ago_day(days: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    return (_NOW - timedelta(days=days)).strftime("%Y-%m-%d")
 
 
 @pytest.fixture(autouse=True, scope="module")

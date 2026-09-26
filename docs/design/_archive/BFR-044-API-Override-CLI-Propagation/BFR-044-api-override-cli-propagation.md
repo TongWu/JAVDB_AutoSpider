@@ -71,11 +71,20 @@ could not inherit the API process's registered provider or its merged result.
   so malformed falsy payloads remain opaque and byte-exact through an
   unrelated sparse write rather than being laundered into readable values.
 - When an API-spawned parallel child refreshes its JavDB session, the
-  coordinator updates either durable cookie sink (`config.py` and the explicit
-  store) only after fixed-page verification succeeds. A verification failure
-  clears the current-run handlers and never persists the rejected cookie, so a
-  later child cannot reload it before a repaired `config.py`. A manual CLI
-  without the explicit store-path seam continues to update only `config.py`.
+  coordinator persists an accepted cookie through two writers:
+  `persist_refreshed_cookie_to_config_file()` atomically updates `config.py`
+  via `update_config_file()`, then `synchronize_explicit_session_cookie()`
+  updates the explicit store when its path is set. With
+  `LOGIN_VERIFICATION_URLS` configured, a cookie is accepted only after
+  fixed-page verification succeeds; a verification failure clears the
+  current-run handlers and never persists the rejected cookie, so a later child
+  cannot reload it before a repaired `config.py`. Without verification URLs the
+  coordinator keeps the compatible behavior of trusting the login response.
+  `apps.cli.login` is not coordinator-managed: even when launched with the
+  explicit store path, it updates only `config.py` and best-effort publishes
+  login state, so it leaves a store-held cookie unchanged. The routed
+  `POST /api/login/refresh` writes the store itself through
+  `update_config_payload()`.
   If a permitted override persistence attempt fails, the successful login emits
   a sanitized diagnostic and still installs and returns the fresh cookie for
   the current run, retaining the existing `config.py` update/direct-cookie
@@ -114,8 +123,11 @@ store does not exist. A present unreadable, invalid-JSON, non-mapping, or
 structurally invalid version-1 store never falls through to `config.py` or
 defaults, while a present `enc` key is never treated
 as plaintext merely because its payload is falsy.
-An API-spawned automatic login no longer leaves a stale cookie in the store to
-mask its refreshed `config.py` value on the next child.
+A coordinator-managed login in an API-spawned child no longer leaves a stale
+cookie in the store to mask its refreshed `config.py` value on the next child,
+provided the store write succeeds. A failed store write is logged and the
+current run continues with the refreshed cookie, so a later child may still
+read the stale store cookie ahead of the refreshed `config.py` value.
 
 ## Follow-Up
 

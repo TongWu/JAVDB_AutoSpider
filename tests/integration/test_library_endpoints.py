@@ -4,15 +4,20 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 
+# One anchor for seeds and assertions: a run that crosses UTC midnight must
+# not seed one day and assert the next.
+_NOW = datetime.now(timezone.utc)
+
+
 def _days_ago_iso(days: int) -> str:
     """Seed dates relative to now: the trend cutoff is computed from the current
     UTC date, so hard-coded dates silently fall out of the window over time."""
-    stamp = datetime.now(timezone.utc) - timedelta(days=days)
+    stamp = _NOW - timedelta(days=days)
     return stamp.strftime("%Y-%m-%dT00:00:00.000000Z")
 
 
 def _days_ago_day(days: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    return (_NOW - timedelta(days=days)).strftime("%Y-%m-%d")
 
 
 @pytest.fixture(autouse=True, scope="module")
