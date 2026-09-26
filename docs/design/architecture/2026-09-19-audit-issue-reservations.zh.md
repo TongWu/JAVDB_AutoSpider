@@ -4,7 +4,7 @@
 
 | 审计项 | 预留记录 | Issue | 内容 |
 | --- | --- | --- | --- |
-| B01 | [BFR-037](../BFR-037-Readonly-Config-Secret-Exposure/BFR-037-readonly-config-secret-exposure.zh.md) | [#283](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/283) | 只读配置接口泄露敏感字段 |
+| B01 | [BFR-037](../_archive/BFR-037-Readonly-Config-Secret-Exposure/BFR-037-readonly-config-secret-exposure.zh.md) | [#283](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/283) | 只读配置接口泄露敏感字段 |
 | B02 | [BFR-038](../BFR-038-Weekly-Dry-Run-Propagation/BFR-038-weekly-dry-run-propagation.zh.md) | [#284](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/284) | WeeklyDedup 未向子迁移传递 dry-run |
 | B03 | [BFR-039](../_archive/BFR-039-Recovery-Compaction-Append-Loss/BFR-039-recovery-compaction-append-loss.zh.md) | [#285](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/285) | 恢复日志压缩丢失并发追加事件 |
 | B04 | [BFR-040](../BFR-040-Purge-Deselected-Present-Files/BFR-040-purge-deselected-present-files.zh.md) | [#286](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/286) | 清理误删已下载但取消选择的文件 |

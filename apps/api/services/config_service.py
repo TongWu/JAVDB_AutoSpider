@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict
+from urllib.parse import urlsplit, urlunsplit
 
 try:  # POSIX advisory file locks.
     import fcntl as _fcntl
@@ -125,7 +126,7 @@ def _save_store_unlocked(
     path: Path,
 ) -> None:
     configured_key = os.getenv("SECRETS_ENCRYPTION_KEY", "").strip()
-    if configured_key and FERNET is None and any(key in context.SENSITIVE_KEYS for key in changed_keys):
+    if configured_key and FERNET is None and any(context.is_sensitive_config_key(key) for key in changed_keys):
         raise HTTPException(
             status_code=500,
             detail="A valid SECRETS_ENCRYPTION_KEY is required to save sensitive configuration.",
@@ -134,7 +135,7 @@ def _save_store_unlocked(
     for key, value in values.items():
         if isinstance(value, _OpaqueEncryptedValue):
             persisted[key] = value.persisted
-        elif key in context.SENSITIVE_KEYS and FERNET:
+        elif context.is_sensitive_config_key(key) and FERNET:
             plaintext = json.dumps(value, ensure_ascii=False).encode("utf-8")
             persisted[key] = {
                 "enc": FERNET.encrypt(plaintext).decode("utf-8")
@@ -180,13 +181,24 @@ def save_store(
         )
 
 
-def _mutate_store(path: Path, changes: Dict[str, Any]) -> None:
-    """Apply one sparse change set under the shared lock."""
+def _mutate_store(
+    path: Path,
+    changes: Dict[str, Any],
+    *,
+    resolve: Callable[[Dict[str, Any]], Dict[str, Any]] | None = None,
+) -> None:
+    """Apply one sparse change set under the shared lock.
+
+    ``resolve`` rewrites the change set inside the lock, so anything it reads
+    from the saved config cannot be replaced by a concurrent save first.
+    """
     with _store_lock(path):
         overrides, legacy = _read_store(path)
         values = _decode_store(overrides, preserve_opaque=True)
         if _STORE_MUTATION_HOOK is not None:
             _STORE_MUTATION_HOOK()
+        if resolve is not None:
+            changes = resolve(changes)
         values.update(changes)
         _save_store_unlocked(
             values,
@@ -244,10 +256,120 @@ def load_runtime_config() -> Dict[str, Any]:
     return cfg
 
 
+_MASK = "********"
+
+
+def _mask_url_userinfo(url: Any) -> Any:
+    """Hide a URL's userinfo and keep its scheme, host, port and path."""
+    if not isinstance(url, str) or "@" not in url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # Unparseable, so its credentials cannot be isolated.
+        return _MASK
+    userinfo, at, hostport = parts.netloc.rpartition("@")
+    if not at or not userinfo:
+        return url
+    return urlunsplit(parts._replace(netloc=f"{_MASK}@{hostport}"))
+
+
+def _mask_media_servers(servers: list) -> list:
+    """Keep MEDIA_SERVERS a list of servers and hide only their credentials."""
+    masked: list = []
+    for server in servers:
+        if not isinstance(server, dict):
+            masked.append(_MASK)
+            continue
+        server = dict(server)
+        if server.get("token"):
+            server["token"] = _MASK
+        if "base_url" in server:
+            server["base_url"] = _mask_url_userinfo(server["base_url"])
+        masked.append(server)
+    return masked
+
+
+def _media_server_instance(server: Dict[str, Any]) -> str:
+    # Normalized like javdb.ops.reconcile.media_config.parse_media_servers.
+    return str(server.get("instance", "")).strip()
+
+
+def _restore_media_server_credentials(servers: list, saved: Any) -> list:
+    """Replace masked credentials with the saved values of the same instance.
+
+    A readonly-shaped MEDIA_SERVERS response masks each token and base_url
+    userinfo in place, so an editor that saves it back must not persist the
+    placeholders.  Instances identify servers, so a duplicate submitted
+    instance is rejected, and a saved instance that is not unique cannot
+    supply a masked value.
+    """
+    saved_by_instance: Dict[str, Any] = {}
+    ambiguous: set[str] = set()
+    for server in saved if isinstance(saved, list) else []:
+        if isinstance(server, dict):
+            instance = _media_server_instance(server)
+            if instance in saved_by_instance:
+                ambiguous.add(instance)
+            saved_by_instance[instance] = server
+    restored: list = []
+    seen: set[str] = set()
+    for index, server in enumerate(servers):
+        if not isinstance(server, dict):
+            if server == _MASK:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"MEDIA_SERVERS[{index}] is masked and has no saved value",
+                )
+            restored.append(server)
+            continue
+        instance = _media_server_instance(server)
+        if instance in seen:
+            raise HTTPException(
+                status_code=422,
+                detail=f"MEDIA_SERVERS[{index}] duplicates instance {instance!r}",
+            )
+        seen.add(instance)
+        original = None if instance in ambiguous else saved_by_instance.get(instance)
+        server = dict(server)
+        if server.get("token") == _MASK:
+            token = original.get("token") if original else None
+            if not token:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"MEDIA_SERVERS[{index}] token is masked and has no saved value",
+                )
+            server["token"] = token
+        base_url = server.get("base_url")
+        if isinstance(base_url, str) and _MASK in base_url:
+            saved_url = original.get("base_url") if original else None
+            # Restore only an unchanged URL; an edited one needs its credentials.
+            if _mask_url_userinfo(saved_url) != base_url:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"MEDIA_SERVERS[{index}] base_url is masked and has no saved value",
+                )
+            server["base_url"] = saved_url
+        restored.append(server)
+    return restored
+
+
+def _restore_masked_media_servers(changes: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve masked MEDIA_SERVERS credentials against the saved config."""
+    if "MEDIA_SERVERS" not in changes:
+        return changes
+    saved = load_runtime_config().get("MEDIA_SERVERS")
+    return {
+        **changes,
+        "MEDIA_SERVERS": _restore_media_server_credentials(changes["MEDIA_SERVERS"], saved),
+    }
+
+
 def mask_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     result: Dict[str, Any] = {}
     for key, value in payload.items():
-        if key == "PROXY_POOL":
+        if key == "MEDIA_SERVERS" and isinstance(value, list):
+            result[key] = _mask_media_servers(value)
+        elif key == "PROXY_POOL":
             if isinstance(value, list):
                 masked_pool = []
                 for item in value:
@@ -262,7 +384,7 @@ def mask_config(payload: Dict[str, Any]) -> Dict[str, Any]:
                 result[key] = masked_pool
             else:
                 result[key] = mask_full(str(value))
-        elif key in context.SENSITIVE_KEYS:
+        elif context.is_sensitive_config_key(key):
             result[key] = "********" if value else ""
         else:
             result[key] = value
@@ -272,7 +394,7 @@ def mask_config(payload: Dict[str, Any]) -> Dict[str, Any]:
 def coerce_value(key: str, value: Any) -> Any:
     if key not in context.CONFIG_SCHEMA:
         raise HTTPException(status_code=422, detail=f"Unknown config key: {key}")
-    if key in context.SENSITIVE_KEYS and value == "********":
+    if context.is_sensitive_config_key(key) and value == "********":
         return "__UNCHANGED__"
     if isinstance(value, str) and key == "JAVDB_SESSION_COOKIE" and len(value) > 4096:
         raise HTTPException(status_code=422, detail=f"{key} exceeds max length")
@@ -369,7 +491,9 @@ def update_config_payload(config_updates: Dict[str, Any], username: str) -> Dict
             continue
         changes[key] = coerced
         changed_keys.append(key)
-    _mutate_store(context.STORE_PATH, changes)
+    # Masked MEDIA_SERVERS credentials resolve under the store lock, so a
+    # concurrent save cannot swap the saved value this restore reads.
+    _mutate_store(context.STORE_PATH, changes, resolve=_restore_masked_media_servers)
     # NOTE: do NOT call run_config_generator() here. It rewrites config.py
     # from CONFIG_MAP only, dropping every field not registered there —
     # including ADMIN_*, API_SECRET_KEY, READONLY_*, QB_URL_ADHOC, and any

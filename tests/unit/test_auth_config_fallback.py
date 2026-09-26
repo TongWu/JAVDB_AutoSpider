@@ -27,12 +27,19 @@ def _restore_auth_module():
     do del+reimport.  Without this, later test files that reload
     apps.api.services.runtime pick up a stale auth module with a different
     API_SECRET_KEY, causing JWT verification failures."""
+    import apps.api.infra as infra_pkg
+
     original = sys.modules.get("apps.api.infra.auth")
     yield
+    # ``from apps.api.infra import auth`` reads the package attribute, which an
+    # import rebinds; keep it consistent with sys.modules so a later test never
+    # patches a module the application does not use.
     if original is not None:
         sys.modules["apps.api.infra.auth"] = original
+        infra_pkg.auth = original
     elif "apps.api.infra.auth" in sys.modules:
         del sys.modules["apps.api.infra.auth"]
+        infra_pkg.__dict__.pop("auth", None)
 
 
 def _reload_auth_module():
@@ -341,6 +348,86 @@ def test_resolve_rejects_malformed_encrypted_auth_ciphertext(monkeypatch, tmp_pa
     monkeypatch.setenv("SECRETS_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
 
     assert auth_mod._resolve("ADMIN_USERNAME", "fallback") == "fallback"
+
+
+def test_resolve_encrypted_blob_without_usable_key_treated_as_absent(monkeypatch, tmp_path):
+    """Unreadable or unavailable-key ciphertext must fail closed to the default."""
+    store_path = tmp_path / "api_config_store.json"
+    store_path.write_text(
+        json.dumps({"ADMIN_USERNAME": {"enc": "unreadable-ciphertext"}}),
+        encoding="utf-8",
+    )
+
+    import apps.api.infra.auth as auth_mod
+    monkeypatch.setattr(auth_mod, "_STORE_PATH", store_path)
+
+    monkeypatch.delenv("ADMIN_USERNAME", raising=False)
+    import javdb.infra.config as _cfg
+    monkeypatch.setattr(_cfg, "_config_module", type("FakeCfg", (), {}))
+
+    assert auth_mod._resolve("ADMIN_USERNAME", "fallback") == "fallback"
+
+
+def test_encrypted_auth_overrides_resolve_after_fresh_auth_bootstrap(monkeypatch, tmp_path):
+    """A restart must decrypt auth material saved by the encrypted API store."""
+    from apps.api.services import config_service, context
+    import javdb.infra.config as _cfg
+
+    store_path = tmp_path / "api_config_store.json"
+    encryption_key = Fernet.generate_key().decode("utf-8")
+    stored_values = {
+        "API_SECRET_KEY": "issue-283-restart-signing-key-0123456789abcdef",
+        "ADMIN_PASSWORD": "issue-283-restart-admin-password",
+        "ADMIN_PASSWORD_HASH": "issue-283-restart-admin-password-hash",
+        "READONLY_PASSWORD": "issue-283-restart-readonly-password",
+        "READONLY_PASSWORD_HASH": "issue-283-restart-readonly-password-hash",
+    }
+    monkeypatch.setattr(context, "STORE_PATH", store_path)
+    monkeypatch.setattr(config_service, "FERNET", Fernet(encryption_key.encode("utf-8")))
+    config_service.save_store(stored_values)
+
+    persisted = json.loads(store_path.read_text(encoding="utf-8"))["overrides"]
+    assert set(persisted) == set(stored_values)
+    assert all(isinstance(value, dict) and value.get("enc") for value in persisted.values())
+
+    monkeypatch.setenv("SECRETS_ENCRYPTION_KEY", encryption_key)
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    for key in stored_values:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("JAVDB_API_CONFIG_STORE_PATH", raising=False)
+    _cfg._reset_api_override_snapshot_for_tests()
+    monkeypatch.setattr(_cfg, "_config_module", type("FakeCfg", (), {}))
+
+    auth = _reload_auth_module()
+
+    assert auth.API_SECRET_KEY == stored_values["API_SECRET_KEY"]
+    assert auth.ADMIN_PASSWORD_HASH == stored_values["ADMIN_PASSWORD_HASH"]
+    assert auth.READONLY_PASSWORD_HASH == stored_values["READONLY_PASSWORD_HASH"]
+    for key, value in stored_values.items():
+        assert auth._resolve(key) == value
+
+
+@pytest.mark.parametrize(
+    "key", ["API_SECRET_KEY", "ADMIN_PASSWORD_HASH", "READONLY_PASSWORD_HASH"]
+)
+def test_invalid_encryption_key_rejects_auth_material_saves(monkeypatch, tmp_path, key):
+    """An invalid key must not persist auth material a restart cannot read."""
+    from fastapi import HTTPException
+
+    from apps.api.services import config_service, context
+
+    store_path = tmp_path / "api_config_store.json"
+    monkeypatch.setattr(context, "STORE_PATH", store_path)
+    monkeypatch.setenv("SECRETS_ENCRYPTION_KEY", "not-a-valid-fernet-key")
+    monkeypatch.setattr(config_service, "FERNET", config_service._build_fernet())
+
+    # Both PUT /api/config and the change-password endpoint persist through here.
+    with pytest.raises(HTTPException, match="SECRETS_ENCRYPTION_KEY"):
+        config_service.update_config_payload(
+            {key: "issue-283-auth-material"}, username="admin"
+        )
+
+    assert not store_path.exists()
 
 
 def test_context_does_not_auto_load_dotenv():

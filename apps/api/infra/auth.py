@@ -10,7 +10,6 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional
 
@@ -44,10 +43,9 @@ def _auth_runtime_state() -> ModuleType:
     sys.modules[_AUTH_RUNTIME_STATE_MODULE] = state
     return state
 
-# Path to the API config override store (reports/api_config_store.json).
-# This is the same file written by config_service.save_store() — kept as a
-# module-level constant so tests can monkeypatch it.
-_STORE_PATH = Path(__file__).resolve().parents[3] / "reports" / "api_config_store.json"
+# This is the same path written by config_service.save_store(). Kept as a
+# module-level alias so tests can substitute an isolated override store.
+_STORE_PATH = context.STORE_PATH
 
 # A versioned store quarantines a former dense snapshot under ``legacy`` so it
 # cannot silently become a child override. These are the only legacy values

@@ -35,16 +35,39 @@ JOB_LOG_DIR = LOG_DIR / "jobs"
 JOB_LOG_DIR.mkdir(parents=True, exist_ok=True)
 RESOLVED_JOB_LOG_DIR = JOB_LOG_DIR.resolve()
 
-SENSITIVE_KEYS = {
+SENSITIVE_CONFIG_KEYS = frozenset({
+    # Credentials and session material.
     "GIT_PASSWORD",
     "QB_PASSWORD",
+    "QB_PASSWORD_ADHOC",
     "SMTP_PASSWORD",
+    "TELEGRAM_BOT_TOKEN",
     "JAVDB_PASSWORD",
     "JAVDB_SESSION_COOKIE",
     "GPT_API_KEY",
     "PIKPAK_PASSWORD",
+    "QUALITY_PROBE_QB_PASSWORD",
+    "RCLONE_CONFIG_BASE64",
+    # Service credentials and signing material.
+    "OPS_DIAGNOSIS_API_KEY",
+    "CLOUDFLARE_API_TOKEN",
+    "PROXY_COORDINATOR_TOKEN",
+    "API_SECRET_KEY",
+    "ADMIN_PASSWORD",
+    "ADMIN_PASSWORD_HASH",
+    "READONLY_PASSWORD",
+    "READONLY_PASSWORD_HASH",
+    "GH_ACTIONS_TOKEN",
+    # Values that embed credentials, including single-proxy URLs with userinfo.
+    "PROXY_HTTP",
+    "PROXY_HTTPS",
     "PROXY_POOL",
-}
+    "MEDIA_SERVERS",
+})
+
+# Kept as a compatibility alias for callers outside this module.  New API code
+# should use is_sensitive_config_key(), which reads the schema metadata below.
+SENSITIVE_KEYS = SENSITIVE_CONFIG_KEYS
 
 audit_logger = logging.getLogger("audit")
 if not audit_logger.handlers:
@@ -62,6 +85,7 @@ for cfg_name, env_name, type_func, default, _ in CONFIG_MAP:
         "env_name": env_name,
         "type_func": type_func,
         "default": default,
+        "sensitive": cfg_name in SENSITIVE_CONFIG_KEYS,
     }
 
 
@@ -92,11 +116,16 @@ CONFIG_META_FIELDS: list[Dict[str, Any]] = [
         "key": cfg_name,
         "section": section,
         "type": _config_field_wire_type(type_func),
-        "sensitive": cfg_name in SENSITIVE_KEYS,
+        "sensitive": CONFIG_SCHEMA[cfg_name]["sensitive"],
         "readonly": env_name is None,
     }
     for cfg_name, env_name, type_func, _default, section in CONFIG_MAP
 ]
+
+
+def is_sensitive_config_key(key: str) -> bool:
+    """Return whether a registered config field must be redacted and encrypted."""
+    return bool(CONFIG_SCHEMA.get(key, {}).get("sensitive", False))
 
 DEFAULT_TASK_LIST_LIMIT = 200
 JOB_STREAM_MAX_BYTES = 64 * 1024
@@ -171,9 +200,11 @@ __all__ = [
     "LOG_DIR",
     "REPO_ROOT",
     "RESOLVED_JOB_LOG_DIR",
+    "SENSITIVE_CONFIG_KEYS",
     "SENSITIVE_KEYS",
     "STORE_PATH",
     "audit_logger",
     "infer_cookie_secure",
+    "is_sensitive_config_key",
     "logger",
 ]

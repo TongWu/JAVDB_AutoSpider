@@ -12,6 +12,13 @@ These endpoints were added in 2026-05 to support the new web console (`javdb-aut
 
 - `GET /api/capabilities` — runtime feature flags + version info. Used by the FE to gate UI per deployment. See [openapi.json](../../../api/openapi.json) for the full shape.
 
+### Configuration
+
+- `GET /api/config` — authenticated configuration view. All sensitive fields are redacted, including credentials, tokens, password hashes, signing keys, and embedded proxy credentials (`PROXY_HTTP`, `PROXY_HTTPS` and `PROXY_POOL`). `include_secrets=false` has the same redacted response. Structured values keep their JSON shape: `PROXY_POOL` entries mask their proxy URLs, and `MEDIA_SERVERS` stays a list in which each `token` reads `********` and any `base_url` userinfo reads `********@`.
+- `GET /api/config?include_secrets=true` — admin-only unmasked configuration view; a readonly caller receives `403`.
+- `GET /api/config/meta` — authenticated field metadata, including each field's `sensitive` and `readonly` flags.
+- `PUT /api/config` — admin-only updates. Submitting the masked placeholder `********` for a sensitive field preserves its stored value rather than overwriting it. In a submitted `MEDIA_SERVERS` list, a `token` of `********` keeps the saved token of the server with the same `instance`, and a masked `base_url` keeps its saved credentials only if the rest of the URL is unchanged. The request fails with `422` when no saved value can be restored, or when two servers share an `instance`.
+
 ### Onboarding
 
 - `GET /api/onboarding/status` — returns `{completed, required_missing[], skippable_missing[]}`.

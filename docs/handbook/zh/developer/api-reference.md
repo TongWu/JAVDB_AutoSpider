@@ -12,6 +12,13 @@
 
 - `GET /api/capabilities` — 运行时特性开关 + 版本信息。前端用它来按部署环境控制 UI 显隐。完整结构见 [openapi.json](../../../api/openapi.json)。
 
+### 配置
+
+- `GET /api/config` — 需认证的配置视图。所有敏感字段都会脱敏，包括凭据、token、密码哈希、签名密钥及代理中嵌入的凭据（`PROXY_HTTP`、`PROXY_HTTPS` 与 `PROXY_POOL`）。`include_secrets=false` 返回相同的脱敏结果。结构化值保持其 JSON 形状：`PROXY_POOL` 的条目会遮蔽代理 URL，`MEDIA_SERVERS` 仍是列表，其中每个 `token` 显示为 `********`，`base_url` 中的 userinfo 显示为 `********@`。
+- `GET /api/config?include_secrets=true` — 仅 admin 可获取未脱敏配置；readonly 调用者会收到 `403`。
+- `GET /api/config/meta` — 需认证的字段元数据，其中包括每个字段的 `sensitive` 与 `readonly` 标志。
+- `PUT /api/config` — 仅 admin 可更新。对敏感字段提交脱敏占位符 `********` 会保留既有保存值，不会将其覆盖。提交的 `MEDIA_SERVERS` 列表中，值为 `********` 的 `token` 会保留相同 `instance` 服务器已保存的 token；被遮蔽的 `base_url` 仅在 URL 其余部分未改变时保留已保存的凭据。无法还原保存值，或两个服务器使用相同 `instance` 时，请求以 `422` 失败。
+
 ### Onboarding
 
 - `GET /api/onboarding/status` — 返回 `{completed, required_missing[], skippable_missing[]}`。
