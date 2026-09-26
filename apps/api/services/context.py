@@ -22,6 +22,7 @@ from javdb.infra.config_generator import (  # noqa: E402
     get_env_range_max,
     get_env_range_min,
 )
+from javdb.infra.config import validate_api_child_override_store  # noqa: E402
 logger = logging.getLogger("apps.api")
 
 LOG_DIR = REPO_ROOT / "logs"
@@ -62,6 +63,14 @@ for cfg_name, env_name, type_func, default, _ in CONFIG_MAP:
         "type_func": type_func,
         "default": default,
     }
+
+
+def build_api_child_env() -> Dict[str, str]:
+    """Build the secret-free explicit override contract for Python children."""
+    validate_api_child_override_store(STORE_PATH)
+    child_env = dict(os.environ)
+    child_env["JAVDB_API_CONFIG_STORE_PATH"] = str(STORE_PATH)
+    return child_env
 
 
 def _config_field_wire_type(type_func: Any) -> str:
@@ -143,6 +152,7 @@ COOKIE_SECURE = infer_cookie_secure()
 
 
 __all__ = [
+    "build_api_child_env",
     "CONFIG_MAP",
     "CONFIG_META_FIELDS",
     "CONFIG_SCHEMA",

@@ -519,6 +519,53 @@ uvicorn 之前 `export VAR=...`。
 | `READONLY_PASSWORD` | `str` | *（无）* | 可选的只读用户密码。 |
 | `SECRETS_ENCRYPTION_KEY` | `str` | *（无）* | 用于在存储时加密敏感配置值的 Fernet 密钥。生成方式：`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`。 |
 
+#### 已保存的 API 覆盖与本地任务启动
+
+API 只会把通过配置端点显式变更的字段保存到
+`reports/api_config_store.json`，绝不会重新生成 `config.py`。该文件采用带版本的显式
+覆盖封套（`version`、`overrides` 和可选的 `legacy`）。下一次稀疏 API 保存若遇到较旧的
+无版本密集快照，会把该快照保留到 `legacy`，但只激活本次保存实际变更的字段。这刻意阻止
+含义不明确的旧快照在子进程中静默覆盖 `config.py`，但不会丢弃其中已存储的值。
+已存在但不受支持的 `version` 不是旧版：API 会在 `Popen` 前验证该 store，且显式选择加入的
+子进程 `cfg()` 会抛出已脱敏的错误，不会回退到 `config.py` 或默认值。读取与写入都会拒绝该文件且不修改其字节。
+为保持此前由 API 管理的部署可启动，API 只会把 `legacy` 中已声明的认证键
+（`API_SECRET_KEY`、管理员/只读用户名、密码及密码哈希）作为只读回退读取；这些值和无关的密集
+默认值绝不会提升为子进程 `overrides`。受支持认证键的加密值使用与子进程配置相同的
+`SECRETS_ENCRYPTION_KEY` Fernet 语义；无效密钥或密文会失败关闭，不会作为值继续回退。
+只有真正不存在且被显式选择的 store 才采用文档中的稀疏回退；一旦所选路径存在，操作
+系统读取失败、无效 JSON、顶层不是映射，或 version-1 中已出现的 `overrides` 或 `legacy`
+成员不是映射，都是损坏 store：父进程启动校验和显式选择加入的子进程都会在
+读取 `config.py` 或默认值前抛出同一个已脱敏的稳定错误，且源字节保持不变。
+只有进程被显式传入 `JAVDB_API_CONFIG_STORE_PATH` 时，`cfg()` 才会读取该 store。这将 store 优先级限定
+在 Python API 启动的 pipeline 或 spider 子进程；手工 CLI 和 API 进程仍读取
+`config.py`，除非显式选择加入。未通过 API 保存的字段（包括 API schema 之外的
+自定义字段）仍从 `config.py` 读取。
+
+选择加入的子进程首次调用 `cfg()` 时会解析一份 store 快照，并在该进程的其余生命周期
+使用该快照，因此关联读取不会混用两个 store 版本。没有应用层 provider 时，其 core
+runtime-config accessor 也使用同一快照；延迟 cookie 同步因此不能安装实时 store reader
+或在任务期间变更网络设置。之后由 API 启动的任务是新进程，会读取当前版本。
+
+API 启动的每个 Python 子进程（包括公开 `POST /api/jobs/spider` 路由、pipeline 任务及健康检查/login CLI）只会传入受保护 store 的路径，不会在
+命令行中放入配置快照或密钥值。一个仅所有者的跨进程锁覆盖 API 配置变更、直接保存 cookie
+和子进程刷新所进行的完整读-改-写事务，稀疏更新不会互相覆盖。该 store 原子写入并设为
+仅所有者权限。在 POSIX 上该锁使用 `flock`；在 Windows 上使用 `msvcrt` 字节范围锁。
+若两个平台原语都不可用，写入会失败关闭，而不会确认不安全的更新。非空但无效的
+`SECRETS_ENCRYPTION_KEY` 只会拒绝本请求新增或替换的敏感
+字段，而不会产生子进程无法读取的密文。无关稀疏保存会保留既有明文、旧版条目及不透明加密
+密文。只要条目包含 `enc` 键就属于加密项，而不仅限于 payload 为真值：格式错误的假值
+payload 会在无关稀疏保存中保持不透明和字节精确，且下一次显式选择加入的子进程仍会
+失败关闭。这个本地 Python 启动契约不改变独立 Worker 后端、存储后端选择、API 认证优先级（`env > config.py >
+override store > default`）或 API 配置响应的脱敏策略。
+
+如果由 API 启动的并行 pipeline 或 spider 刷新 JavDB 会话，协调器只会在每个固定登录
+验证页均成功后，经由同一个受保护的稀疏写入更新任一持久化 cookie 目标（`config.py`
+和其显式 store 覆盖）。验证失败会清除当前运行处理器，且绝不持久化被拒绝的 cookie，
+因此后续子进程无法在已修复的 `config.py` 之前重新读取它。未设置
+`JAVDB_API_CONFIG_STORE_PATH` 的手工 CLI 仍只更新 `config.py`。
+若允许的 store 写入失败，成功登录会记录不含密钥的诊断，仍为当前运行安装并返回新 cookie，
+并保留既有的 `config.py` 更新/直接 cookie 回退。
+
 #### Docker 定时任务调度
 
 所有 cron 表达式使用标准五字段格式：`MINUTE HOUR DAY MONTH WEEKDAY`。

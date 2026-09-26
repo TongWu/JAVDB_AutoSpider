@@ -1,6 +1,6 @@
 # 2026-09-19 audit issues and record reservations
 
-This registry reserves 14 defect records (five P1, nine P2) and five improvement proposals. BFR-037–050 are Open reservation stubs; ADR-058–062 are Proposed reservation stubs. No fixes or accepted designs are recorded by this filing.
+This registry originally reserved 14 defect records (five P1, nine P2) and five improvement proposals. It is a historical allocation index: each linked BFR or ADR is the source of truth for that record's current status, and this registry makes no assertion about linked issue state or that every reserved record remains Open or Proposed.
 
 | Audit item | Reserved record | Issue | Scope |
 | --- | --- | --- | --- |
@@ -11,7 +11,7 @@ This registry reserves 14 defect records (five P1, nine P2) and five improvement
 | B05 | [BFR-041](../_archive/BFR-041-Rust-UTF8-Prefix-Panic/BFR-041-rust-utf8-prefix-panic.md) | [#287](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/287) | avoid native panics when UTF-8 crosses prefix boundaries |
 | B06 | [BFR-042](../BFR-042-CI-Semantic-String-Selection/BFR-042-ci-semantic-string-selection.md) | [#288](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/288) | include semantic string changes in affected-test selection |
 | B07 | [BFR-043](../_archive/BFR-043-Reconcile-Adhoc-QB-Coverage/BFR-043-reconcile-adhoc-qb-coverage.md) | [#289](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/289) | include ad hoc qB before inferring absent downloads |
-| B08 | [BFR-044](../BFR-044-API-Override-CLI-Propagation/BFR-044-api-override-cli-propagation.md) | [#290](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/290) | propagate saved configuration overrides to launched CLI jobs |
+| B08 | [BFR-044](../_archive/BFR-044-API-Override-CLI-Propagation/BFR-044-api-override-cli-propagation.md) | [#290](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/290) | propagate saved configuration overrides to launched CLI jobs |
 | B09 | [BFR-045](../BFR-045-Drop-Pending-Database-Routing/BFR-045-drop-pending-database-routing.md) | [#291](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/291) | delete pending history from the history database on session commit |
 | B10 | [BFR-046](../BFR-046-Docker-Reports-Persistence/BFR-046-docker-reports-persistence.md) | [#292](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/292) | persist canonical reports paths in deployment examples |
 | B11 | [BFR-047](../BFR-047-Event-Summary-Retry-Idempotency/BFR-047-event-summary-retry-idempotency.md) | [#293](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/293) | make summary projection retries idempotent after cursor failure |

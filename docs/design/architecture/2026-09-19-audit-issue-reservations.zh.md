@@ -1,6 +1,6 @@
 # 2026-09-19 审计 Issue 与编号预留
 
-本清单登记 14 个缺陷 Issue（5 个 P1、9 个 P2）和 5 个改进提案。BFR-037–050 为 Open 占位记录，ADR-058–062 为 Proposed 占位记录；均未实施修复或接受设计。
+本清单最初预留 14 个缺陷记录（5 个 P1、9 个 P2）和 5 个改进提案。这是历史分配索引：每个链接的 BFR 或 ADR 是该记录当前状态的唯一依据；本清单不对关联 Issue 状态作出断言，也不表示所有预留记录仍为 Open 或 Proposed。
 
 | 审计项 | 预留记录 | Issue | 内容 |
 | --- | --- | --- | --- |
@@ -11,7 +11,7 @@
 | B05 | [BFR-041](../_archive/BFR-041-Rust-UTF8-Prefix-Panic/BFR-041-rust-utf8-prefix-panic.zh.md) | [#287](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/287) | Rust UTF-8 字节截断触发 panic |
 | B06 | [BFR-042](../BFR-042-CI-Semantic-String-Selection/BFR-042-ci-semantic-string-selection.zh.md) | [#288](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/288) | 测试选择器忽略有行为含义的字符串变更 |
 | B07 | [BFR-043](../_archive/BFR-043-Reconcile-Adhoc-QB-Coverage/BFR-043-reconcile-adhoc-qb-coverage.zh.md) | [#289](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/289) | 对账遗漏 ad hoc qB 实例 |
-| B08 | [BFR-044](../BFR-044-API-Override-CLI-Propagation/BFR-044-api-override-cli-propagation.zh.md) | [#290](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/290) | API 保存的配置覆盖未传递给 CLI 子进程 |
+| B08 | [BFR-044](../_archive/BFR-044-API-Override-CLI-Propagation/BFR-044-api-override-cli-propagation.zh.md) | [#290](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/290) | API 保存的配置覆盖未传递给 CLI 子进程 |
 | B09 | [BFR-045](../BFR-045-Drop-Pending-Database-Routing/BFR-045-drop-pending-database-routing.zh.md) | [#291](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/291) | drop_pending 访问错误的逻辑数据库 |
 | B10 | [BFR-046](../BFR-046-Docker-Reports-Persistence/BFR-046-docker-reports-persistence.zh.md) | [#292](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/292) | Docker 未持久化规范 reports 路径 |
 | B11 | [BFR-047](../BFR-047-Event-Summary-Retry-Idempotency/BFR-047-event-summary-retry-idempotency.zh.md) | [#293](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/293) | 事件摘要重试导致重复计数 |

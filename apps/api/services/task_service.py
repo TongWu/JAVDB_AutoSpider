@@ -335,10 +335,15 @@ def _spawn_job(
         command.extend(["--result-json", str(result_path)])
         command = _validate_task_command(command)
     log_path = _safe_log_path(job_id)
+    # Pass a path, never a merged snapshot or individual values.  The child
+    # reads this protected sparse store through javdb.infra.config.cfg(), so
+    # saved API overrides take effect without placing secrets in argv/logs.
+    child_env = context.build_api_child_env()
     with open(log_path, "w", encoding="utf-8") as fp:
         process = subprocess.Popen(
             command,
             cwd=context.REPO_ROOT,
+            env=child_env,
             stdout=fp,
             stderr=subprocess.STDOUT,
             text=True,

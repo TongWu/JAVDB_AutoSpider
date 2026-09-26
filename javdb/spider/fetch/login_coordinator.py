@@ -34,7 +34,9 @@ from javdb.proxy.coordinator.login_state_client import (
 )
 from javdb.spider.fetch.session import (
     _publish_login_state_to_do,
+    _sync_refreshed_cookie_to_explicit_api_store,
     attempt_login_refresh,
+    persist_refreshed_cookie_to_config_file,
     verify_login_via_fixed_pages,
 )
 from javdb.spider.runtime.config import (
@@ -718,7 +720,16 @@ class LoginCoordinator:
             explicit_proxy_name=proxy_name,
             spider_uses_proxy=True,
             publish_to_do=False,
+            persist_api_store=False,
+            persist_config_file=False,
             runtime=self._runtime,
+        )
+
+    @staticmethod
+    def _persist_accepted_cookie(cookie: str) -> str:
+        """Commit durable cookie sinks only after coordinator acceptance."""
+        return persist_refreshed_cookie_to_config_file(
+            cookie, reload_runtime_config=False
         )
 
     def _login_and_verify(self, worker, *, defer_publish: bool = False) -> tuple[bool, str | None]:
@@ -746,6 +757,13 @@ class LoginCoordinator:
         worker._handler.config.javdb_session_cookie = new_cookie
 
         if not LOGIN_VERIFICATION_URLS:
+            new_cookie = self._persist_accepted_cookie(new_cookie)
+            worker._handler.config.javdb_session_cookie = new_cookie
+            if not _sync_refreshed_cookie_to_explicit_api_store(new_cookie):
+                logger.error(
+                    "Verified refreshed session cookie was not persisted to API store; "
+                    "continuing with the current-run cookie"
+                )
             if not defer_publish:
                 if self._runtime is None:
                     _publish_login_state_to_do(worker.proxy_name, new_cookie)
@@ -760,6 +778,13 @@ class LoginCoordinator:
             urls=LOGIN_VERIFICATION_URLS,
         )
         if verified:
+            new_cookie = self._persist_accepted_cookie(new_cookie)
+            worker._handler.config.javdb_session_cookie = new_cookie
+            if not _sync_refreshed_cookie_to_explicit_api_store(new_cookie):
+                logger.error(
+                    "Verified refreshed session cookie was not persisted to API store; "
+                    "continuing with the current-run cookie"
+                )
             if not defer_publish:
                 if self._runtime is None:
                     _publish_login_state_to_do(worker.proxy_name, new_cookie)

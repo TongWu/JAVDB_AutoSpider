@@ -570,6 +570,79 @@ For self-hosting **without Docker**, put the Web API / Admin Console values in
 | `READONLY_PASSWORD` | `str` | *(none)* | Optional read-only user password. |
 | `SECRETS_ENCRYPTION_KEY` | `str` | *(none)* | Fernet key for encrypting sensitive config values at rest. Generate with: `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. |
 
+#### Saved API overrides and local task launches
+
+The API saves only fields explicitly changed through its configuration endpoint
+in `reports/api_config_store.json`; it never regenerates `config.py`. The file
+uses a versioned explicit-override envelope (`version`, `overrides`, and
+optional `legacy`). If the next sparse API save encounters an older unversioned
+dense snapshot, it retains that snapshot under `legacy` but activates only the
+fields changed by that save. This deliberately stops ambiguous old snapshots
+from silently overriding `config.py` in a child; it does not discard their
+stored values. A present unsupported `version` is not legacy: the API validates
+the store before `Popen`, and an opted-in child's `cfg()` raises a sanitized
+error rather than falling back to `config.py` or defaults. Readers and writers
+reject that store without modifying its bytes. To keep a previously API-managed
+deployment bootable, the API
+can read only its declared authentication keys (`API_SECRET_KEY`, administrator
+or read-only names, passwords, and password hashes) from `legacy` as a
+read-only fallback. Those values and unrelated dense defaults are never
+promoted into child `overrides`. Encrypted supported authentication values use
+the same `SECRETS_ENCRYPTION_KEY` Fernet semantics as child configuration; an
+invalid key or ciphertext fails closed rather than falling through as a value.
+Only a genuinely absent explicitly selected store takes the documented sparse
+fallback. Once the selected path exists, an OS read failure, invalid JSON, a
+non-mapping top-level value, or a version-1 `overrides` or `legacy` member that
+is present but not a mapping is a corrupt store: parent launch validation and
+an opted-in child both raise the
+same sanitized stable error before reading `config.py` or defaults, and the
+source bytes remain untouched.
+`cfg()` reads that store only when the process is explicitly given
+`JAVDB_API_CONFIG_STORE_PATH`. This limits store-first precedence to a
+pipeline or spider child launched by the Python API; manual CLIs and the API
+process continue to read `config.py` unless they explicitly opt in. Fields
+not saved through the API — including custom fields outside the API schema —
+continue to come from `config.py`.
+
+An opted-in child resolves one store snapshot when it first calls `cfg()` and
+uses that snapshot for the rest of its process lifetime, so related reads never
+mix two store generations. Its core runtime-config accessor uses the same
+snapshot when no application provider exists; a lazy cookie synchronization
+therefore cannot install a live store reader and change network settings during
+that job. A later API-launched job is a new process and reads the current
+generation.
+
+Every Python child launched by the API, including the public
+`POST /api/jobs/spider` route, pipeline tasks, and health-check/login CLIs,
+receives only the protected store path, not a configuration snapshot or secret
+values in its command line. An owner-only cross-process lock covers every complete
+read-modify-write transaction, including API configuration changes, direct
+cookie saves, and a child refresh; sparse updates cannot overwrite one another.
+On POSIX the lock uses `flock`; on Windows it uses `msvcrt` byte-range locking.
+If neither platform primitive is available, writes fail closed rather than
+acknowledging an unsafe update. The store is written atomically with owner-only
+permissions. A non-empty invalid
+`SECRETS_ENCRYPTION_KEY` rejects only sensitive fields added or replaced by the
+current request, rather than creating an unreadable child-only ciphertext.
+Unrelated sparse saves preserve existing plaintext, legacy entries, and opaque
+encrypted ciphertext. An entry is encrypted whenever it contains an `enc` key,
+not only when that payload is truthy: malformed falsy payloads remain opaque
+and byte-exact through an unrelated sparse save, and the next opted-in child
+continues to fail closed. This local Python-launch contract does not change the separate Worker backend,
+storage backend selection, API auth precedence (`env > config.py > override
+store > default`), or the API configuration-response redaction policy.
+
+If an API-spawned parallel pipeline or spider refreshes its JavDB session,
+the coordinator updates either durable cookie sink (`config.py` and its
+explicit store override) through the protected sparse write only after every
+fixed login-verification page succeeds. A failed verification clears the
+current-run handlers and never persists the rejected cookie, so a later child
+cannot reload it ahead of a repaired `config.py`.
+A manually launched CLI without `JAVDB_API_CONFIG_STORE_PATH` continues to
+update only `config.py`. If a permitted store write fails, the successful login
+logs a sanitized diagnostic but still installs and returns the new cookie for
+the active run, retaining the existing `config.py` update/direct-cookie fallback.
+
 #### Docker Cron Schedules
 
 All cron expressions use the standard five-field format:

@@ -13,8 +13,12 @@ from __future__ import annotations
 import importlib
 import json
 import sys
+from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
+
+from javdb.infra.api_config_store import make_store
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +41,24 @@ def _reload_auth_module():
     if "apps.api.infra.auth" in sys.modules:
         del sys.modules["apps.api.infra.auth"]
     return importlib.import_module("apps.api.infra.auth")
+
+
+def _redirect_bootstrap_store(monkeypatch, source):
+    """Make a re-import read a temporary store at the production path seam."""
+    production_path = Path(__file__).resolve().parents[2] / "reports" / "api_config_store.json"
+    original_exists = Path.exists
+    original_read_text = Path.read_text
+
+    def redirected_exists(path):
+        return original_exists(source) if path == production_path else original_exists(path)
+
+    def redirected_read_text(path, *args, **kwargs):
+        if path == production_path:
+            return original_read_text(source, *args, **kwargs)
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", redirected_exists)
+    monkeypatch.setattr(Path, "read_text", redirected_read_text)
 
 
 def test_env_wins_over_config(monkeypatch):
@@ -111,7 +133,8 @@ def test_resolve_falls_back_to_override_store(monkeypatch, tmp_path):
     are seen by auth.py after BE restart."""
     store_path = tmp_path / "api_config_store.json"
     store_path.write_text(
-        json.dumps({"ADMIN_USERNAME": "from-store"}), encoding="utf-8"
+        json.dumps(make_store({"ADMIN_USERNAME": "from-store"}, {})),
+        encoding="utf-8",
     )
 
     import apps.api.infra.auth as auth_mod
@@ -122,6 +145,42 @@ def test_resolve_falls_back_to_override_store(monkeypatch, tmp_path):
     monkeypatch.setattr(_cfg, "_config_module", type("FakeCfg", (), {}))
 
     assert auth_mod._resolve("ADMIN_USERNAME", "fallback") == "from-store"
+
+
+def test_versioned_legacy_keeps_only_authentication_fallbacks(monkeypatch, tmp_path):
+    """A dense upgrade retains API auth without reviving unrelated defaults."""
+    store_path = tmp_path / "api_config_store.json"
+    api_secret = "s" * 40
+    store_path.write_text(
+        json.dumps(
+            make_store(
+                {},
+                {
+                    "API_SECRET_KEY": api_secret,
+                    "ADMIN_USERNAME": "legacy-admin",
+                    "ADMIN_PASSWORD": "legacy-admin-password",
+                    "ADMIN_PASSWORD_HASH": "legacy-admin-hash",
+                    "QB_URL": "https://dense-default.invalid",
+                },
+            )
+        ),
+        encoding="utf-8",
+    )
+    import apps.api.infra.auth as auth_mod
+    import javdb.infra.config as core_config
+
+    monkeypatch.setattr(auth_mod, "_STORE_PATH", store_path)
+    monkeypatch.setattr(core_config, "_config_module", type("Config", (), {}))
+    monkeypatch.delenv("API_SECRET_KEY", raising=False)
+    monkeypatch.delenv("ADMIN_USERNAME", raising=False)
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("ADMIN_PASSWORD_HASH", raising=False)
+
+    assert auth_mod._resolve("API_SECRET_KEY") == api_secret
+    assert auth_mod._resolve("ADMIN_USERNAME") == "legacy-admin"
+    assert auth_mod._resolve("ADMIN_PASSWORD") == "legacy-admin-password"
+    assert auth_mod._resolve("ADMIN_PASSWORD_HASH") == "legacy-admin-hash"
+    assert auth_mod._read_store_value("QB_URL") is None
 
 
 def test_resolve_config_py_wins_over_store(monkeypatch, tmp_path):
@@ -136,6 +195,10 @@ def test_resolve_config_py_wins_over_store(monkeypatch, tmp_path):
 
     monkeypatch.delenv("ADMIN_USERNAME", raising=False)
     import javdb.infra.config as _cfg
+    monkeypatch.delenv("JAVDB_API_CONFIG_STORE_PATH", raising=False)
+    monkeypatch.setattr(
+        _cfg, "_DEFAULT_API_CONFIG_STORE_PATH", store_path, raising=False
+    )
     monkeypatch.setattr(
         _cfg,
         "_config_module",
@@ -159,22 +222,123 @@ def test_resolve_store_absent_returns_default(monkeypatch, tmp_path):
     assert auth_mod._resolve("ADMIN_USERNAME", "fallback-default") == "fallback-default"
 
 
-def test_resolve_encrypted_blob_in_store_treated_as_absent(monkeypatch, tmp_path):
-    """Encrypted blobs ({"enc": "..."}) in the store cannot be decrypted by
-    auth.py (no Fernet instance), so _resolve() treats them as absent and
-    falls through to the default."""
+def test_resolve_decrypts_encrypted_auth_override(monkeypatch, tmp_path):
+    """Auth bootstrap decrypts an explicit encrypted API override."""
     store_path = tmp_path / "api_config_store.json"
+    encryption_key = Fernet.generate_key().decode("utf-8")
     store_path.write_text(
-        json.dumps({"ADMIN_USERNAME": {"enc": "unreadable-ciphertext"}}),
+        json.dumps(
+            make_store(
+                {
+                    "ADMIN_USERNAME": {
+                        "enc": Fernet(encryption_key.encode("utf-8")).encrypt(
+                            json.dumps("encrypted-admin").encode("utf-8")
+                        ).decode("utf-8")
+                    }
+                },
+                {},
+            )
+        ),
         encoding="utf-8",
     )
 
     import apps.api.infra.auth as auth_mod
     monkeypatch.setattr(auth_mod, "_STORE_PATH", store_path)
+    monkeypatch.setenv("SECRETS_ENCRYPTION_KEY", encryption_key)
 
     monkeypatch.delenv("ADMIN_USERNAME", raising=False)
     import javdb.infra.config as _cfg
     monkeypatch.setattr(_cfg, "_config_module", type("FakeCfg", (), {}))
+
+    assert auth_mod._resolve("ADMIN_USERNAME", "fallback") == "encrypted-admin"
+
+
+def test_restart_bootstrap_decrypts_encrypted_auth_overrides(monkeypatch, tmp_path):
+    """A fresh API import can authenticate from encrypted sparse overrides."""
+    encryption_key = Fernet.generate_key().decode("utf-8")
+    cipher = Fernet(encryption_key.encode("utf-8"))
+    store_path = tmp_path / "api_config_store.json"
+    api_secret = "encrypted-api-secret-" + "s" * 32
+    store_path.write_text(
+        json.dumps(
+            make_store(
+                {
+                    "API_SECRET_KEY": {"enc": cipher.encrypt(json.dumps(api_secret).encode()).decode()},
+                    "ADMIN_USERNAME": {"enc": cipher.encrypt(json.dumps("encrypted-admin").encode()).decode()},
+                    "ADMIN_PASSWORD": {"enc": cipher.encrypt(json.dumps("encrypted-password").encode()).decode()},
+                },
+                {},
+            )
+        ),
+        encoding="utf-8",
+    )
+    import javdb.infra.config as core_config
+
+    core_config._reset_api_override_snapshot_for_tests()
+    monkeypatch.setattr(core_config, "_config_module", type("Config", (), {}))
+    for name in ("API_SECRET_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD", "ADMIN_PASSWORD_HASH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("JAVDB_API_CONFIG_STORE_PATH", raising=False)
+    monkeypatch.setenv("SECRETS_ENCRYPTION_KEY", encryption_key)
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    _redirect_bootstrap_store(monkeypatch, store_path)
+
+    auth = _reload_auth_module()
+
+    assert auth.API_SECRET_KEY == api_secret
+    assert auth.ADMIN_USERNAME == "encrypted-admin"
+    assert auth.PASSWORD_CTX.verify("encrypted-password", auth.ADMIN_PASSWORD_HASH)
+
+
+def test_restart_bootstrap_fails_closed_for_invalid_encrypted_auth_key(monkeypatch, tmp_path):
+    """Bad encryption material cannot turn an encrypted API secret into a fallback."""
+    encryption_key = Fernet.generate_key().decode("utf-8")
+    store_path = tmp_path / "api_config_store.json"
+    store_path.write_text(
+        json.dumps(
+            make_store(
+                {
+                    "API_SECRET_KEY": {
+                        "enc": Fernet(encryption_key.encode("utf-8")).encrypt(
+                            json.dumps("valid-but-unreadable-" + "s" * 32).encode()
+                        ).decode()
+                    }
+                },
+                {},
+            )
+        ),
+        encoding="utf-8",
+    )
+    import javdb.infra.config as core_config
+
+    core_config._reset_api_override_snapshot_for_tests()
+    monkeypatch.setattr(core_config, "_config_module", type("Config", (), {}))
+    for name in ("API_SECRET_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD", "ADMIN_PASSWORD_HASH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("JAVDB_API_CONFIG_STORE_PATH", raising=False)
+    monkeypatch.setenv("SECRETS_ENCRYPTION_KEY", "not-a-valid-fernet-key")
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    _redirect_bootstrap_store(monkeypatch, store_path)
+
+    with pytest.raises(RuntimeError, match="API_SECRET_KEY is required"):
+        _reload_auth_module()
+
+
+def test_resolve_rejects_malformed_encrypted_auth_ciphertext(monkeypatch, tmp_path):
+    """Malformed encrypted bootstrap data cannot become an auth value."""
+    store_path = tmp_path / "api_config_store.json"
+    store_path.write_text(
+        json.dumps(make_store({"ADMIN_USERNAME": {"enc": "not-a-fernet-token"}}, {})),
+        encoding="utf-8",
+    )
+    import apps.api.infra.auth as auth_mod
+    import javdb.infra.config as core_config
+
+    core_config._reset_api_override_snapshot_for_tests()
+    monkeypatch.setattr(auth_mod, "_STORE_PATH", store_path)
+    monkeypatch.setattr(core_config, "_config_module", type("Config", (), {}))
+    monkeypatch.delenv("ADMIN_USERNAME", raising=False)
+    monkeypatch.setenv("SECRETS_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
 
     assert auth_mod._resolve("ADMIN_USERNAME", "fallback") == "fallback"
 

@@ -85,6 +85,7 @@ async def run_health_check_payload(payload: Any, username: str) -> Dict[str, Any
     proc = subprocess.run(
         command,
         cwd=context.REPO_ROOT,
+        env=context.build_api_child_env(),
         capture_output=True,
         text=True,
         timeout=180,
@@ -101,6 +102,7 @@ async def refresh_javdb_session_payload(username: str) -> Dict[str, Any]:
     proc = subprocess.run(
         ["python3", "-m", "apps.cli.login"],
         cwd=context.REPO_ROOT,
+        env=context.build_api_child_env(),
         capture_output=True,
         text=True,
         timeout=300,

@@ -6,13 +6,34 @@ import importlib
 import json
 import os
 import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Dict
 
-from cryptography.fernet import Fernet, InvalidToken
+try:  # POSIX advisory file locks.
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - exercised by Windows import control.
+    _fcntl = None
+
+try:  # Windows byte-range file locks.
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - exercised by POSIX hosts.
+    _msvcrt = None
+
+from cryptography.fernet import Fernet
 from fastapi import HTTPException
 
 from apps.api.services import context
 from javdb.infra.masking import mask_full, mask_proxy_url
+from javdb.infra.api_config_store import (
+    MalformedAPIConfigStoreError,
+    UnsupportedStoreVersionError,
+    decrypt_encrypted_store_value,
+    locked_store,
+    make_store,
+    split_store,
+)
 from javdb.infra.config_generator import (
     get_env_bool,
     get_env_float,
@@ -29,46 +50,150 @@ def _build_fernet() -> Fernet | None:
     try:
         return Fernet(raw.encode("utf-8"))
     except Exception:
-        key = Fernet.generate_key()
-        context.logger.warning("Invalid SECRETS_ENCRYPTION_KEY, generated runtime key.")
-        return Fernet(key)
+        context.logger.error("Invalid SECRETS_ENCRYPTION_KEY; sensitive saves are disabled.")
+        return None
 
 
 FERNET = _build_fernet()
+_STORE_MUTATION_HOOK = None  # Test-only deterministic interleaving seam.
 
 
-def load_store() -> Dict[str, Any]:
-    if not context.STORE_PATH.exists():
-        return {}
-    data = json.loads(context.STORE_PATH.read_text(encoding="utf-8"))
-    values: Dict[str, Any] = {}
-    for key, item in data.items():
-        if isinstance(item, dict) and item.get("enc") and FERNET:
-            try:
-                values[key] = json.loads(
-                    FERNET.decrypt(item["enc"].encode()).decode()
-                )
-            except InvalidToken:
+class _OpaqueEncryptedValue:
+    """A stored ciphertext retained when this process cannot decrypt it."""
+
+    def __init__(self, persisted: Dict[str, Any]) -> None:
+        self.persisted = persisted
+
+
+@contextmanager
+def _store_lock(path: Path):
+    """Serialize every cross-process read-modify-write of one store."""
+    with locked_store(path, fcntl_backend=_fcntl, msvcrt_backend=_msvcrt):
+        yield
+
+
+def _read_store(path: Path) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    if not path.exists():
+        return {}, {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        overrides, legacy, _versioned = split_store(data)
+    except UnsupportedStoreVersionError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Unsupported API config store version; refusing to rewrite it.",
+        ) from exc
+    except MalformedAPIConfigStoreError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Malformed API config override store.",
+        ) from exc
+    return overrides, legacy
+
+
+def _decode_store(
+    values: Dict[str, Any], *, preserve_opaque: bool
+) -> Dict[str, Any]:
+    decoded: Dict[str, Any] = {}
+    for key, item in values.items():
+        if isinstance(item, dict) and "enc" in item:
+            decrypted, value = decrypt_encrypted_store_value(item, fernet=FERNET)
+            if decrypted:
+                decoded[key] = value
+            else:
                 context.logger.warning("Unable to decrypt key from store: %s", key)
+                if preserve_opaque:
+                    decoded[key] = _OpaqueEncryptedValue(dict(item))
         else:
-            values[key] = item
-    return values
+            decoded[key] = item
+    return decoded
 
 
-def save_store(values: Dict[str, Any]) -> None:
+def load_store(
+    *, preserve_opaque: bool = False, store_path: Path | None = None
+) -> Dict[str, Any]:
+    path = store_path if store_path is not None else context.STORE_PATH
+    overrides, _legacy = _read_store(path)
+    return _decode_store(overrides, preserve_opaque=preserve_opaque)
+
+
+def _save_store_unlocked(
+    values: Dict[str, Any],
+    *,
+    legacy: Dict[str, Any],
+    changed_keys: set[str],
+    path: Path,
+) -> None:
+    configured_key = os.getenv("SECRETS_ENCRYPTION_KEY", "").strip()
+    if configured_key and FERNET is None and any(key in context.SENSITIVE_KEYS for key in changed_keys):
+        raise HTTPException(
+            status_code=500,
+            detail="A valid SECRETS_ENCRYPTION_KEY is required to save sensitive configuration.",
+        )
     persisted: Dict[str, Any] = {}
     for key, value in values.items():
-        if key in context.SENSITIVE_KEYS and FERNET:
+        if isinstance(value, _OpaqueEncryptedValue):
+            persisted[key] = value.persisted
+        elif key in context.SENSITIVE_KEYS and FERNET:
             plaintext = json.dumps(value, ensure_ascii=False).encode("utf-8")
             persisted[key] = {
                 "enc": FERNET.encrypt(plaintext).decode("utf-8")
             }
         else:
             persisted[key] = value
-    context.STORE_PATH.write_text(
-        json.dumps(persisted, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+        text=True,
     )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), 0o600)
+            else:  # Windows: retain the best local permission restriction available.
+                os.chmod(temp_path, 0o600)
+            json.dump(make_store(persisted, legacy), handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def save_store(
+    values: Dict[str, Any],
+    *,
+    store_path: Path | None = None,
+    changed_keys: set[str] | None = None,
+) -> None:
+    """Persist explicitly supplied overrides as a versioned store envelope."""
+    path = store_path if store_path is not None else context.STORE_PATH
+    with _store_lock(path):
+        _overrides, legacy = _read_store(path)
+        _save_store_unlocked(
+            values,
+            legacy=legacy,
+            changed_keys=set(values) if changed_keys is None else changed_keys,
+            path=path,
+        )
+
+
+def _mutate_store(path: Path, changes: Dict[str, Any]) -> None:
+    """Apply one sparse change set under the shared lock."""
+    with _store_lock(path):
+        overrides, legacy = _read_store(path)
+        values = _decode_store(overrides, preserve_opaque=True)
+        if _STORE_MUTATION_HOOK is not None:
+            _STORE_MUTATION_HOOK()
+        values.update(changes)
+        _save_store_unlocked(
+            values,
+            legacy=legacy,
+            changed_keys=set(changes),
+            path=path,
+        )
 
 
 def load_runtime_config() -> Dict[str, Any]:
@@ -236,15 +361,15 @@ def update_config_payload(config_updates: Dict[str, Any], username: str) -> Dict
     # config.py snapshot and amplified any single bad value into a
     # permanent override — e.g. an accidental "QB_URL = <ADHOC_URL>"
     # entered once in the wizard would then mask config.py forever.
-    store_data = load_store()
+    changes: Dict[str, Any] = {}
     changed_keys: list[str] = []
     for key, value in config_updates.items():
         coerced = coerce_value(key, value)
         if coerced == "__UNCHANGED__":
             continue
-        store_data[key] = coerced
+        changes[key] = coerced
         changed_keys.append(key)
-    save_store(store_data)
+    _mutate_store(context.STORE_PATH, changes)
     # NOTE: do NOT call run_config_generator() here. It rewrites config.py
     # from CONFIG_MAP only, dropping every field not registered there —
     # including ADMIN_*, API_SECRET_KEY, READONLY_*, QB_URL_ADHOC, and any
@@ -265,9 +390,7 @@ def set_javdb_session_cookie(cookie: str, username: str) -> Dict[str, str]:
     # Sparse store-write: only the cookie key is persisted. See the note
     # on update_config_payload above for why we don't write the full
     # merged config back to the store.
-    store_data = load_store()
-    store_data["JAVDB_SESSION_COOKIE"] = cookie.strip()
-    save_store(store_data)
+    _mutate_store(context.STORE_PATH, {"JAVDB_SESSION_COOKIE": cookie.strip()})
     # NOTE: do NOT call run_config_generator() here — same data-loss reason
     # as update_config_payload above. The session cookie is stored in the
     # override store and picked up by load_runtime_config() on the next read.

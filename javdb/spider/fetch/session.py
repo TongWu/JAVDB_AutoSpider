@@ -1,5 +1,6 @@
 """Login / session-cookie management for the spider."""
 
+import os
 from typing import Iterable, Optional
 
 from javdb.infra.logging import get_logger, log_section
@@ -20,6 +21,50 @@ from javdb.spider.runtime.config import (
 logger = get_logger(__name__)
 
 DIRECT_LOGIN_PROXY_NAME = "direct"
+
+
+def persist_refreshed_cookie_to_config_file(
+    cookie: str, *, reload_runtime_config: bool = True
+) -> str:
+    """Persist an accepted cookie to ``config.py`` without exposing it in logs.
+
+    Coordinated API children defer this until fixed-page verification. They do
+    not reload ``config`` afterwards, because their launch configuration is
+    intentionally immutable for the process lifetime.
+    """
+    from javdb.spider.auth.login import update_config_file
+
+    if not update_config_file(cookie):
+        logger.warning("Failed to update config.py, using cookie directly for this run")
+        return cookie
+    logger.info("✓ Updated config.py with new session cookie")
+    if not reload_runtime_config:
+        return cookie
+    import importlib
+    import config
+
+    importlib.reload(config)
+    refreshed = getattr(config, "JAVDB_SESSION_COOKIE", cookie)
+    logger.info("✓ Reloaded config.py with new session cookie")
+    return refreshed
+
+
+def _sync_refreshed_cookie_to_explicit_api_store(cookie: str) -> bool:
+    """Persist a refreshed cookie only for an API-spawned child process."""
+    configured_path = os.getenv("JAVDB_API_CONFIG_STORE_PATH", "").strip()
+    if not configured_path:
+        return True
+    try:
+        from javdb.infra.api_config_store import (
+            synchronize_explicit_session_cookie,
+        )
+        from pathlib import Path
+
+        synchronize_explicit_session_cookie(cookie, Path(configured_path))
+        return True
+    except Exception:  # noqa: BLE001
+        logger.error("Failed to synchronize refreshed session cookie to API store")
+        return False
 
 
 def _resolve_runtime(runtime=None):
@@ -144,6 +189,7 @@ def resolve_login_proxy_endpoints():
 
 def attempt_login_refresh(explicit_proxies=None, explicit_proxy_name=None,
                           *, spider_uses_proxy=True, publish_to_do=True,
+                          persist_api_store=True, persist_config_file=True,
                           runtime=None):
     """Attempt to refresh session cookie by logging in via login.py.
 
@@ -171,6 +217,12 @@ def attempt_login_refresh(explicit_proxies=None, explicit_proxy_name=None,
         publish_to_do: Whether to publish the cookie immediately. Parallel
             login coordination disables this and publishes only after fixed-page
             verification succeeds.
+        persist_api_store: Whether an API-spawned child persists the refreshed
+            cookie immediately. Parallel login coordination disables this and
+            persists only after fixed-page verification succeeds.
+        persist_config_file: Whether the refreshed cookie updates ``config.py``
+            immediately. Parallel login coordination disables this so every
+            durable sink follows fixed-page verification.
 
     Returns:
         tuple: (success: bool, new_cookie: str or None, proxy_name: str or None)
@@ -253,7 +305,7 @@ def attempt_login_refresh(explicit_proxies=None, explicit_proxy_name=None,
     login_ctx.login_attempted = True
 
     try:
-        from javdb.spider.auth.login import login_with_retry, update_config_file
+        from javdb.spider.auth.login import login_with_retry
 
         success, session_cookie, message = login_with_retry(
             JAVDB_USERNAME, JAVDB_PASSWORD, max_retries=10, proxies=login_proxies,
@@ -271,35 +323,30 @@ def attempt_login_refresh(explicit_proxies=None, explicit_proxy_name=None,
             if used_proxy_name:
                 login_ctx.login_failures_per_proxy[used_proxy_name] = 0
 
-            if update_config_file(session_cookie):
-                logger.info("✓ Updated config.py with new session cookie")
-                import importlib
-                import config
-                importlib.reload(config)
-                new_cookie = getattr(config, 'JAVDB_SESSION_COOKIE', session_cookie)
-                login_ctx.refreshed_session_cookie = new_cookie
-                logger.info("✓ Reloaded config.py with new session cookie")
-                request_handler = services.request_handler
-                if request_handler:
-                    request_handler.config.javdb_session_cookie = new_cookie
-                    logger.info("✓ Updated request handler with new session cookie")
-                if publish_to_do:
-                    _publish_login_state_to_do(
-                        used_proxy_name, new_cookie, runtime=runtime,
-                    )
-                return True, new_cookie, used_proxy_name
-            else:
-                logger.warning("Failed to update config.py, using cookie directly for this run")
-                login_ctx.refreshed_session_cookie = session_cookie
-                request_handler = services.request_handler
-                if request_handler:
-                    request_handler.config.javdb_session_cookie = session_cookie
-                    logger.info("✓ Updated request handler with new session cookie")
-                if publish_to_do:
-                    _publish_login_state_to_do(
-                        used_proxy_name, session_cookie, runtime=runtime,
-                    )
-                return True, session_cookie, used_proxy_name
+            if (
+                persist_api_store
+                and not _sync_refreshed_cookie_to_explicit_api_store(session_cookie)
+            ):
+                logger.error(
+                    "Refreshed session cookie was not persisted to API store; "
+                    "continuing with the current-run cookie"
+                )
+
+            new_cookie = (
+                persist_refreshed_cookie_to_config_file(session_cookie)
+                if persist_config_file
+                else session_cookie
+            )
+            login_ctx.refreshed_session_cookie = new_cookie
+            request_handler = services.request_handler
+            if request_handler:
+                request_handler.config.javdb_session_cookie = new_cookie
+                logger.info("✓ Updated request handler with new session cookie")
+            if publish_to_do:
+                _publish_login_state_to_do(
+                    used_proxy_name, new_cookie, runtime=runtime,
+                )
+            return True, new_cookie, used_proxy_name
         else:
             logger.error(f"✗ Login failed: {message}")
             return False, None, None

@@ -89,6 +89,7 @@ def _run_spider_job(job_id: str, cli_args: list[str]) -> None:
     try:
         process = subprocess.Popen(
             cmd,
+            env=context.build_api_child_env(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

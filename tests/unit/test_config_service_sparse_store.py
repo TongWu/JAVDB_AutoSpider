@@ -37,15 +37,10 @@ def _setup_writers(monkeypatch, initial_store: Dict[str, Any]):
     """
     captured: Dict[str, Any] = dict(initial_store)
 
-    def _load() -> Dict[str, Any]:
-        return dict(captured)
+    def _mutate(_path, changes: Dict[str, Any]) -> None:
+        captured.update(changes)
 
-    def _save(values: Dict[str, Any]) -> None:
-        captured.clear()
-        captured.update(values)
-
-    monkeypatch.setattr(config_service, "load_store", _load)
-    monkeypatch.setattr(config_service, "save_store", _save)
+    monkeypatch.setattr(config_service, "_mutate_store", _mutate)
     return captured
 
 
