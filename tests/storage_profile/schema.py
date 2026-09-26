@@ -16,7 +16,8 @@ TABLES = {
 }
 ADDITIONS = {
     "history": (),
-    "reports": ("2026_05_29_add_pipeline_event.sql", "2026_06_03_add_reports_committed_at.sql"),
+    "reports": ("2026_05_29_add_pipeline_event.sql", "2026_06_03_add_reports_committed_at.sql",
+                "2026_09_21_add_run_event_summary_idempotency.sql"),
     "operations": (),
 }
 

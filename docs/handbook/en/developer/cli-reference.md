@@ -868,7 +868,7 @@ proof of the emit → consume → replay loop; it does not touch the authoritati
 
 | Argument | Description | Default |
 |----------|-------------|---------|
-| `--replay` | Reset the consumer cursor and clear the projection, then rebuild it from `seq` 0. | `False` |
+| `--replay` | For `run_event_summary`, atomically fence stale consumers, reset the cursor and clear the projection, then rebuild it from `seq` 0. | `False` |
 | `--batch` | Number of events to read per `read_since` page. Must be `>= 1`. | `500` |
 | `--log-level` | Logging level. Choices: `DEBUG`, `INFO`, `WARNING`, `ERROR`. | `INFO` |
 
@@ -883,6 +883,36 @@ python3 -m apps.cli.ops.events
 # Rebuild the projection from scratch (idempotent — same result)
 python3 -m apps.cli.ops.events --replay
 ```
+
+`run_event_summary` records each contribution by consumer generation and event
+sequence before rebuilding the additive summary rows of the page's sessions. Concurrent normal consumers
+therefore deduplicate the same event and cannot move the cursor backwards; a
+summary replay changes generation so a consumer that read before the reset
+cannot publish stale work. This is replay-safe across D1 HTTP requests, not a
+claim that independent requests form one transaction.
+
+Under `STORAGE_BACKEND=dual`, D1 stays authoritative. If a summary write fails
+on D1 and the dual connection only records it as drift, the run raises before
+rebuilding the summary or advancing the cursor, and SQLite rolls back. Re-run
+the command; contributions that already reached D1 are deduplicated.
+`--replay` commits its reset before rebuilding, so a failed rebuild leaves D1
+and the SQLite mirror on the same generation; re-run `--replay` to rebuild both
+from `seq` 0. A mirror already left behind D1's generation rejoins on the next
+`--replay`. The consumer reads its cursor, generation and events from D1 only:
+a failed D1 read aborts the run instead of falling back to the SQLite mirror.
+
+Before deploying this consumer upgrade, apply
+`javdb/migrations/d1/2026_09_21_add_run_event_summary_idempotency.sql` to
+`javdb-reports` (Wrangler or `POST /api/migrations/{migration_id}/run`). It
+backfills the current-generation ledger from `PipelineEvent` through the
+existing `run_event_summary` cursor, so the first ordinary incremental page
+retains the historical summary without requiring `--replay`; a count inflated
+before the upgrade is corrected when its session is next rebuilt, or everywhere
+by `--replay`. Both consumers write the `generation` cursor column it adds, so
+apply it before running either.
+Do not run the pre-upgrade consumer between the migration and the deployment: it
+advances the cursor without ledger rows, so the next rebuild of those sessions
+would drop its contributions. If it did run, run `--replay` once after deploying.
 
 ---
 

@@ -582,6 +582,7 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_event_type
 CREATE TABLE IF NOT EXISTS EventConsumerCursor (
     consumer   TEXT PRIMARY KEY,
     last_seq   INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT
 );
 
@@ -591,6 +592,17 @@ CREATE TABLE IF NOT EXISTS RunEventSummary (
     count       INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, event_type)
 );
+
+CREATE TABLE IF NOT EXISTS RunEventSummaryAppliedEvent (
+    consumer   TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    event_seq  INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    PRIMARY KEY (consumer, generation, event_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_run_event_summary_applied_session
+    ON RunEventSummaryAppliedEvent(consumer, generation, session_id, event_type);
 
 -- Site-Contract Drift Sentinel (ADR-035 Phase 1). Mirrors
 -- javdb/migrations/d1/2026_05_29_add_parse_run_field_fill.sql so a fresh local
@@ -2124,6 +2136,40 @@ def _migrate_single_to_split():
 # ── Init functions ──────────────────────────────────────────────────────
 
 
+def _ensure_event_summary_idempotency(conn: sqlite3.Connection) -> None:
+    """Bring SQLite's additive ADR-036 summary projection up to BFR-047."""
+    if not _has_table(conn, "EventConsumerCursor"):
+        return
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(EventConsumerCursor)")}
+    if "generation" not in columns:
+        conn.execute(
+            "ALTER TABLE EventConsumerCursor "
+            "ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+        )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS RunEventSummaryAppliedEvent ("
+        "consumer TEXT NOT NULL, generation INTEGER NOT NULL, event_seq INTEGER NOT NULL, "
+        "session_id TEXT NOT NULL, event_type TEXT NOT NULL, "
+        "PRIMARY KEY (consumer, generation, event_seq))"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_run_event_summary_applied_session "
+        "ON RunEventSummaryAppliedEvent(consumer, generation, session_id, event_type)"
+    )
+    # Mirror the D1 migration's data upgrade.  The existing cursor identifies
+    # the old summary's consumed prefix; seeding it keeps an ordinary
+    # post-upgrade page from rebuilding a session from only its new suffix.
+    conn.execute(
+        "INSERT OR IGNORE INTO RunEventSummaryAppliedEvent "
+        "(consumer, generation, event_seq, session_id, event_type) "
+        "SELECT 'run_event_summary', cursor.generation, event.seq, "
+        "event.session_id, event.event_type "
+        "FROM PipelineEvent AS event JOIN EventConsumerCursor AS cursor "
+        "ON cursor.consumer='run_event_summary' "
+        "WHERE event.seq <= cursor.last_seq"
+    )
+
+
 def _init_single_db(db_path: str, ddl: str, *, force: bool = False):
     """Initialise one database file: create tables and set schema version."""
     if not force:
@@ -2165,6 +2211,7 @@ def _init_single_db(db_path: str, ddl: str, *, force: bool = False):
         _dedupe_session_keyed_stats_rows(conn)
 
         conn.executescript(ddl)
+        _ensure_event_summary_idempotency(conn)
 
         # Forward-compat migration: add FailedMovies to SpiderStats
         try:
@@ -2219,6 +2266,7 @@ def _init_single_legacy_db(db_path: str, *, force: bool = False):
         _ensure_additive_columns(conn)
 
         conn.executescript(_TABLES_SQL)
+        _ensure_event_summary_idempotency(conn)
 
         # Forward-compat migration: add FailedMovies to SpiderStats
         try:

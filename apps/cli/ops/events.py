@@ -59,16 +59,19 @@ def main(argv: list[str] | None = None) -> int:
             shadow_repo = AcquisitionOutcomeShadowRepo(conn)
             consumer = AcquisitionOutcomeShadowConsumer(shadow_repo)
             if args.replay:
-                event_repo.advance_cursor(consumer.name, 0)
+                event_repo.reset_cursor(consumer.name)
                 shadow_repo.reset()
                 logger.info("Replay: cursor + shadow projection reset")
         else:
             summary_repo = RunEventSummaryRepo(conn)
             consumer = RunEventSummaryConsumer(summary_repo)
             if args.replay:
-                event_repo.advance_cursor(consumer.name, 0)
-                summary_repo.reset()
-                logger.info("Replay: cursor + projection reset")
+                summary_repo.reset_for_replay(consumer.name)
+                # Commit the reset on its own. D1 keeps it once sent, so a later
+                # page failure must not roll the dual-mode SQLite mirror back to
+                # a generation that fences out every later mirror write.
+                conn.commit()
+                logger.info("Replay: cursor generation + projection reset")
         total = 0
         while True:
             n = consumer.run_once(event_repo=event_repo, batch=args.batch)

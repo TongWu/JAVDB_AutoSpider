@@ -88,8 +88,6 @@ def fail_cursor(**context):
     raise InjectedFailure("cursor progress failed before execution")
 
 
-@pytest.mark.xfail(strict=True, raises=B11DuplicateProjection,
-                   reason="#293 / B11: persisted projection is incremented again after cursor failure")
 def test_b11_retry_after_cursor_failure_counts_once(profile):
     events, summary, consumer = consumer_setup(profile)
     profile.controls.once("before_execute", fail_cursor, logical_db="reports",

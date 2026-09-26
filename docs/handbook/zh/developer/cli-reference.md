@@ -849,7 +849,7 @@ python3 -m apps.cli.ops.actor_age clear --href /actors/EvkJ   # 删除缓存行
 
 | 参数 | 说明 | 默认值 |
 |------|------|--------|
-| `--replay` | 重置消费者游标并清空投影，然后从 `seq` 0 重建。 | `False` |
+| `--replay` | 对 `run_event_summary`，原子地栅栏化过期消费者、重置游标并清空投影，然后从 `seq` 0 重建。 | `False` |
 | `--batch` | 每次 `read_since` 分页读取的事件数。必须 `>= 1`。 | `500` |
 | `--log-level` | 日志级别。可选：`DEBUG`、`INFO`、`WARNING`、`ERROR`。 | `INFO` |
 
@@ -864,6 +864,12 @@ python3 -m apps.cli.ops.events
 # 从头重建投影（幂等 —— 结果一致）
 python3 -m apps.cli.ops.events --replay
 ```
+
+`run_event_summary` 会先按 consumer generation 和事件序号记录每条贡献，再重建本页所涉 session 的附加型摘要行。因此正常的并发消费者会去重同一事件且不能使游标倒退；摘要 replay 会变更 generation，使重置前读取事件的消费者无法发布过期工作。这保证了跨 D1 HTTP 请求的安全重放，并不宣称独立请求组成一个事务。
+
+在 `STORAGE_BACKEND=dual` 下 D1 仍是权威。若某次摘要写入在 D1 失败，而双写连接只将其记录为漂移，本次运行会在重建摘要或推进游标之前抛出异常，并回滚 SQLite。重新运行该命令即可；已写入 D1 的贡献会被去重。`--replay` 会在重建前提交重置，因此重建失败后 D1 与 SQLite 镜像处于相同 generation；重新执行 `--replay` 即可从 `seq` 0 重建两者。已落后于 D1 generation 的镜像会在下一次 `--replay` 时重新对齐。消费者只从 D1 读取其游标、generation 与事件：D1 读取失败会中止本次运行，而不会回退到 SQLite 镜像。
+
+部署此消费者升级前，请先将 `javdb/migrations/d1/2026_09_21_add_run_event_summary_idempotency.sql` 应用到 `javdb-reports`（使用 Wrangler 或 `POST /api/migrations/{migration_id}/run`）。它会从 `PipelineEvent` 回填到已有 `run_event_summary` 游标为止的当前 generation 账本，因此首个普通增量页无需 `--replay` 即可保留历史摘要；升级前多计的计数会在其 session 下次重建时纠正，或通过 `--replay` 全部纠正。两个消费者都会写入该迁移新增的 `generation` 游标列，因此运行任一消费者前都需先应用它。在迁移与部署之间不得运行升级前的消费者：它推进游标却不写账本行，下一次重建这些 session 时会丢失其贡献。若它已运行，请在部署后执行一次 `--replay`。
 
 ---
 

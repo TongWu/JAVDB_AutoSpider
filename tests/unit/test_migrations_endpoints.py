@@ -1166,6 +1166,59 @@ class TestRunMigration:
             == "migrations.drop_table_unsupported"
         )
 
+    def test_real_event_summary_idempotency_migration_applies_to_reports(
+        self, admin_client, monkeypatch
+    ):
+        """PR #310 review: the BFR-047 migration shipped without a wrangler
+        header, so the runner refused it as target_db_unresolved and D1 never
+        got the ledger the upgraded consumer writes. It must route to
+        javdb-reports and survive the runner's statement splitter intact."""
+        import apps.api.routers.migrations as migrations_module
+
+        d1_dir = Path(__file__).resolve().parents[2] / "javdb/migrations/d1"
+        # The TestClient runs this sync endpoint on a worker thread.
+        reports = sqlite3.connect(":memory:", check_same_thread=False)
+        reports.executescript((d1_dir / "2026_05_29_add_pipeline_event.sql").read_text())
+        reports.executescript(
+            "INSERT INTO PipelineEvent (session_id, event_type, entity_type, created_at) "
+            "VALUES ('S1', 'RunStarted', 'session', 't'), "
+            "('S1', 'SessionCommitted', 'session', 't');"
+            "INSERT INTO EventConsumerCursor (consumer, last_seq) "
+            "VALUES ('run_event_summary', 1);"
+        )
+
+        class _Conn:
+            def batch_execute(self, statements):
+                with reports:
+                    return [reports.execute(sql, params) for sql, params in statements]
+
+        monkeypatch.setattr(migrations_module, "_read_applied_migrations", lambda: {})
+        monkeypatch.setattr(
+            migrations_module, "_claim_migration", lambda mid, at: "claimed"
+        )
+        monkeypatch.setattr(
+            "javdb.storage.d1_client.make_d1_connection",
+            lambda logical: _FakeD1(logical, _Conn()),
+        )
+        monkeypatch.setattr("javdb.infra.config.storage_backend", lambda: "d1")
+
+        resp = admin_client.post(
+            "/api/migrations/2026_09_21_add_run_event_summary_idempotency/run",
+            json={"dry_run": False, "acknowledge_unrecorded": True},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["statements"] == 4
+        assert _FakeD1.last_logical == "reports"
+        # The cursor-bounded backfill ran: only the consumed prefix is seeded.
+        assert reports.execute(
+            "SELECT consumer, generation, event_seq FROM RunEventSummaryAppliedEvent"
+        ).fetchall() == [("run_event_summary", 0, 1)]
+        # Scoped summary rebuilds aggregate one page's sessions through this index.
+        assert [row[2] for row in reports.execute(
+            "PRAGMA index_info(idx_run_event_summary_applied_session)"
+        )] == ["consumer", "generation", "session_id", "event_type"]
+        reports.close()
+
     def test_short_batch_result_is_not_reported_as_applied(
         self, admin_client, migrations_dir, monkeypatch
     ):
@@ -1612,3 +1665,19 @@ class TestStatementSplitting:
 
         with pytest.raises(ValueError, match="unterminated"):
             _statements("INSERT INTO T VALUES ('oops;")
+
+
+class TestShippedMigrationHeaders:
+    """The runner resolves a target only from the `wrangler d1 execute
+    javdb-<db>` header and refuses a file without one, so every shipped
+    migration must name exactly one database."""
+
+    @pytest.mark.parametrize(
+        "path",
+        sorted((Path(__file__).resolve().parents[2] / "javdb/migrations/d1").glob("*.sql")),
+        ids=lambda p: p.stem,
+    )
+    def test_shipped_migration_names_exactly_one_target_db(self, path):
+        from apps.api.routers.migrations import _target_logical_db
+
+        assert _target_logical_db(path.read_text()) is not None

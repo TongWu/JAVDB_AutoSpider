@@ -32,9 +32,9 @@ python -m pytest tests/storage_profile/test_audit_scenarios.py --runxfail -ra
 
 ## 结构权威与扩展
 
-`tests/storage_profile/schema.py` 是覆盖清单。它从维护中的 D1 `2026_05_13_session_id_to_text_{history,reports,operations}.sql` 提取指定 CREATE TABLE/INDEX，将重建目标改为最终表名，忽略历史 DML 和退役审计表，然后原样执行 reports 事件主干和 CommittedAt 迁移。不包含从 SQLite 初始化复制的列定义。
+`tests/storage_profile/schema.py` 是覆盖清单。它从维护中的 D1 `2026_05_13_session_id_to_text_{history,reports,operations}.sql` 提取指定 CREATE TABLE/INDEX，将重建目标改为最终表名，忽略历史 DML 和退役审计表，然后原样执行 reports 事件主干、CommittedAt 和 BFR-047 摘要幂等迁移。不包含从 SQLite 初始化复制的列定义。
 
-支持范围包括 history/pending 表；ReportSessions、ReportMovies 和会话统计；DedupRecords、PikpakHistory 和 InventoryAlignNoExactMatch；PipelineEvent、EventConsumerCursor 和 RunEventSummary。这不是完整生产结构或历史升级演练。测试新仓库前，先将表和影响它的后续迁移纳入清单，并保留对应结构断言。不要通过复制本地 SQLite 初始化补列。
+支持范围包括 history/pending 表；ReportSessions、ReportMovies 和会话统计；DedupRecords、PikpakHistory 和 InventoryAlignNoExactMatch；PipelineEvent、EventConsumerCursor、RunEventSummary 和 RunEventSummaryAppliedEvent。这不是完整生产结构或历史升级演练。测试新仓库前，先将表和影响它的后续迁移纳入清单，并保留对应结构断言。不要通过复制本地 SQLite 初始化补列。
 
 ## 编写故障场景
 
@@ -65,7 +65,7 @@ def test_projection_boundary(profile):
 | B11 / [#293](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/293) | 增量投影 | 游标失败后重试，每个事件只计数一次 |
 | B03 / [#285](https://github.com/TongWu/JAVDB_AutoSpider_CICD/issues/285) | 守护权威提交的诊断日志 | 已完成追加在轮转后保留，真实恢复门卫继续阻塞 |
 
-起始主线版本尚未修复这些缺陷。仅这三个探针采用关联 Issue 的严格 xfail 标记和专用不变量异常类型。初始化错误、超时和无关异常正常失败。未注入故障/交错的正向对照通过。`--runxfail` 必须展示真实缺陷。对应生产修复落地后应移除标记：意外通过会让 CI 失败。如果修复改变接缝，按其同步契约调整调度，同时保留原始失败不变量和因果证据。B03 已修复，其探针不再带标记：轮转接缝处压缩器持有 outbox 锁时，另一线程的真实追加必须等待该锁；未串行化的接缝仍会复现追加丢失。不得添加宽泛 xfail 或将初始化错误视为已知缺陷。
+起始主线版本尚未修复这些缺陷：当时仅这三个探针采用关联 Issue 的严格 xfail 标记和专用不变量异常类型，`--runxfail` 可展示真实缺陷。初始化错误、超时和无关异常正常失败。未注入故障/交错的正向对照通过。对应生产修复落地后应移除标记：意外通过会让 CI 失败。如果修复改变接缝，按其同步契约调整调度，同时保留原始失败不变量和因果证据。三个缺陷现均已修复，因此所有探针都不再带标记，作为普通回归测试运行。B09 与 B11 的原始场景保持不变。B03 的调度已调整：轮转接缝处压缩器持有 outbox 锁时，另一线程的真实追加必须等待该锁；未串行化的接缝仍会复现追加丢失。不得添加宽泛 xfail 或将初始化错误视为已知缺陷。
 
 ## 能力边界
 

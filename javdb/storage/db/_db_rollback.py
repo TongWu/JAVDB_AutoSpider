@@ -91,6 +91,7 @@ ROLLBACK_HISTORY_PENDING_TABLES = {
 ROLLBACK_PRESERVED_TABLES = frozenset({
     'PipelineEvent',             # ADR-036 append-only event spine (SessionFailed)
     'RunEventSummary',           # ADR-036 projection OF that append-only spine
+    'RunEventSummaryAppliedEvent',  # BFR-047 idempotency ledger; replay-rebuildable
     'AcquisitionOutcomeShadow',  # ADR-036 P2 shadow projection OF the append-only
                                  # spine (cross-validation only; rebuilt by replay)
     'ParseRunFieldFill',         # ADR-035 enrichment, off the Pending->Commit path

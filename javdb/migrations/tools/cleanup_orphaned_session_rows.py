@@ -31,6 +31,7 @@ Deleting them would drop the failed run's own record or orphan a live
 external resource from its tracker:
     reports     PipelineEvent     (ADR-036 append-only event spine; SessionFailed)
                 RunEventSummary   (ADR-036 projection of that spine)
+                RunEventSummaryAppliedEvent (BFR-047 replay-rebuildable ledger)
                 ParseRunFieldFill (ADR-035 enrichment, off the commit path)
                 OpsIncidents      (ADR-035/026 the run's own failure diagnosis)
     operations  AcquisitionOutcome      (ADR-033 D10 bypasses session/rollback;
@@ -58,6 +59,7 @@ import sys
 import requests
 
 import config
+from javdb.storage.db._db_rollback import ROLLBACK_PRESERVED_TABLES
 
 _ACCOUNT = config.CLOUDFLARE_ACCOUNT_ID
 _TOKEN = config.CLOUDFLARE_API_TOKEN
@@ -92,6 +94,7 @@ HISTORY_FLAT = [
 EXCLUDED_APPEND_ONLY = [
     (REPORTS, "PipelineEvent", "session_id"),
     (REPORTS, "RunEventSummary", "session_id"),
+    (REPORTS, "RunEventSummaryAppliedEvent", "session_id"),
     (REPORTS, "AcquisitionOutcomeShadow", "session_id"),
     (REPORTS, "ParseRunFieldFill", "session_id"),
     (REPORTS, "OpsIncidents", "session_id"),
@@ -99,6 +102,19 @@ EXCLUDED_APPEND_ONLY = [
     (OPERATIONS, "AcquisitionOutcome", "session_id"),
     (OPERATIONS, "EmailNotificationHistory", "SessionId"),
 ]
+
+_CLEANUP_MANAGED_PRESERVED = {"MovieHistory", "TorrentHistory"}
+
+
+def _assert_exclusion_matches_rollback_policy() -> None:
+    """Keep the provenance inventory synchronized with rollback ownership."""
+    expected = set(ROLLBACK_PRESERVED_TABLES) - _CLEANUP_MANAGED_PRESERVED
+    actual = {table for _db_id, table, _column in EXCLUDED_APPEND_ONLY}
+    if actual != expected:
+        raise RuntimeError(
+            "EXCLUDED_APPEND_ONLY drifted from ROLLBACK_PRESERVED_TABLES: "
+            f"missing={sorted(expected - actual)}, extra={sorted(actual - expected)}"
+        )
 
 # D1 caps bound SQL variables per statement; chunk IN-lists.
 _CHUNK = 90
@@ -211,6 +227,7 @@ def _count_report_torrents(orphan_movie_sids: list[str]) -> int:
 
 
 def main(argv=None) -> int:
+    _assert_exclusion_matches_rollback_policy()
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )

@@ -333,6 +333,24 @@ def test_read_policy_is_not_forwarded_to_d1(sqlite_conn):
     assert fake_d1.executed[-1] == ("SELECT COUNT(*) AS n FROM t", [], None)
 
 
+def test_authoritative_read_raises_instead_of_falling_back_to_sqlite(sqlite_conn):
+    class FailingReadD1(FakeD1Connection):
+        def execute(self, sql, params=(), *, policy=None):
+            if _is_read(sql):
+                raise RuntimeError("simulated D1 read failure")
+            return super().execute(sql, params, policy=policy)
+
+    dual = DualConnection(sqlite_conn, FailingReadD1())
+
+    # The plain read path answers from SQLite; the authoritative one must not.
+    assert dual.execute("SELECT COUNT(*) AS n FROM t").fetchone()["n"] == 0
+    with pytest.raises(RuntimeError, match="simulated D1 read failure"):
+        dual.execute_authoritative("SELECT COUNT(*) AS n FROM t")
+    with pytest.raises(ValueError):
+        dual.execute_authoritative("INSERT INTO t (v) VALUES ('x')")
+    assert sqlite_conn.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 0
+
+
 def test_write_policy_is_forwarded_to_d1(sqlite_conn):
     fake_d1 = FakeD1Connection()
     dual = DualConnection(sqlite_conn, fake_d1)

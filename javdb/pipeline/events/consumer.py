@@ -36,8 +36,14 @@ class RunEventSummaryConsumer(Consumer):
     def __init__(self, summary_repo: RunEventSummaryRepo) -> None:
         self._summary = summary_repo
 
-    def handle(self, event: PipelineEventRecord) -> None:
-        self._summary.bump(event.session_id, event.event_type)
+    def run_once(self, *, event_repo, batch: int = 500) -> int:
+        last, generation = event_repo.ensure_cursor_state(self.name)
+        events = event_repo.read_since(last, limit=batch)
+        if not events:
+            return 0
+        self._summary.apply(events, consumer=self.name, generation=generation)
+        event_repo.advance_cursor(self.name, events[-1].seq, generation=generation)
+        return len(events)
 
 
 class AcquisitionOutcomeShadowConsumer(Consumer):
