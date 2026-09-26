@@ -58,8 +58,13 @@
 
 ## 5. Docker 一体化检查
 
+- 仅适用于全新部署：已有 `javdb-api` 部署必须先按
+  [Docker 迁移指南](../self-hoster/docker-deploy.md#迁移现有-reports-绑定挂载)迁移 reports 与 logs
+  并完成切换，然后才能执行任何 Compose 命令。
+- 从仓库根目录准备绑定源：`./docker/prepare-runtime-directories.sh`
 - 启动：
   - `docker compose -f docker/docker-compose.fullstack.yml up -d --build`
+- 缺失源目录时会按设计失败（`create_host_path: false`）。
 - 验证：
   - `http://localhost:8088` 打开前端
   - `http://localhost:8100/api/health` 返回正常

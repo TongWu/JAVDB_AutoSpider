@@ -50,7 +50,12 @@ The frontend lives in a separate repo: [`javdb-autospider-web`](https://github.c
 
 ## 5. Docker Fullstack
 
+- New deployments only: for an existing `javdb-api` deployment, migrate reports and logs with the
+  [Docker migration guide](../self-hoster/docker-deploy.md#migrate-an-existing-reports-bind-mount)
+  and cut over before running any Compose command.
+- Prepare bind sources from the repository root: `./docker/prepare-runtime-directories.sh`
 - Start: `docker compose -f docker/docker-compose.fullstack.yml up -d --build`
+- Missing sources intentionally fail (`create_host_path: false`).
 - Verify:
   - `http://localhost:8088` — frontend loads
   - `http://localhost:8100/api/health` — returns ok

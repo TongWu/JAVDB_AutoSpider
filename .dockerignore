@@ -37,6 +37,7 @@ env/
 # Project specific - don't include in image
 Ad Hoc/
 Daily Report/
+/.docker-runtime/
 parsed_movies_history.csv
 logs/
 reports/

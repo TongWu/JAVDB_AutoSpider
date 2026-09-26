@@ -59,9 +59,21 @@ services:
 
 主仓库包含一体化编排文件：
 
+> **仅适用于全新部署。** 已有 `javdb-api` 部署必须先按
+> [Docker 迁移指南](docker-deploy.md#迁移现有-reports-绑定挂载)迁移 reports 与 logs 并完成切换，
+> 然后才能执行任何 Compose 命令。
+
 ```bash
+# 在 Compose 启动前以 UID/GID 10001 创建被忽略的绑定挂载源目录。
+# 该命令既适用于具有 sudo 的操作者，也适用于没有 sudo 的 root 托管主机。
+./docker/prepare-runtime-directories.sh
+
 docker compose -f docker/docker-compose.fullstack.yml up -d --build
 ```
+
+一体化 Compose 文件会拒绝自行创建这些绑定挂载源目录。不要跳过准备步骤：源目录缺失时，
+Compose 会因绑定源错误而失败。现有源目录必须可由非 root 的 API（UID/GID `10001`）写入；
+准备脚本不会修复现有后代项。
 
 - Web: `http://localhost:8088`
 - API: `http://localhost:8100`
