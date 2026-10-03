@@ -75,7 +75,14 @@ The system follows a strict preference hierarchy within each category:
 
 ## Release Date Filtering
 
-By default, the spider filters entries based on release date tags ("今日新種" = today's new torrents, "昨日新種" = yesterday's new torrents).
+By default, the spider filters entries based on release date tags. JavDB shows two kinds per day, and an entry carries at most one of them:
+
+| Tag | Meaning |
+| --- | --- |
+| `今日新種` / `昨日新種` | An existing movie gained a magnet today / yesterday |
+| `今日首種` / `昨日首種` | The movie had no resource before; its first magnet appeared today / yesterday |
+
+Simplified Chinese (`今日新种`, `今日首种`, …) and English (`Today`, `Yesterday`, `1st Today`, `1st Yest.`) variants are matched too. `今日新評` (new comment today) is unrelated and ignored.
 
 ### Override via Command-Line (Recommended)
 

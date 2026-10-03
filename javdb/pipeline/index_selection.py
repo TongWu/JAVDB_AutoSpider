@@ -15,13 +15,21 @@ logger = logging.getLogger(__name__)
 
 _SUBTITLE_TAGS = frozenset(['含中字磁鏈', '含中字磁链', 'CnSub DL'])
 _MAGNET_TAGS = frozenset(['含磁鏈', '含磁链', 'DL'])
-_TODAY_TAGS = frozenset(['今日新種', '今日新种', 'Today'])
-_YESTERDAY_TAGS = frozenset(['昨日新種', '昨日新种', 'Yesterday'])
-_RELEASE_DATE_TAGS = frozenset([
-    '今日新種', '昨日新種',
-    '今日新种', '昨日新种',
-    'Today', 'Yesterday',
+# JavDB splits the freshness badge in two: ``新種`` (an existing movie gained a
+# magnet) and ``首種`` (the movie had no resource before — its first magnet).
+# The two are mutually exclusive on a card, so both must count as today /
+# yesterday or every first-magnet movie is invisible to selection and to the
+# dynamic page scan. ``今日新評`` ("new comment today") is a different signal
+# and deliberately absent.
+_TODAY_TAGS = frozenset([
+    '今日新種', '今日新种', 'Today',
+    '今日首種', '今日首种', '1st Today',
 ])
+_YESTERDAY_TAGS = frozenset([
+    '昨日新種', '昨日新种', 'Yesterday',
+    '昨日首種', '昨日首种', '1st Yest.',
+])
+_RELEASE_DATE_TAGS = _TODAY_TAGS | _YESTERDAY_TAGS
 
 
 def _has_subtitle(tags: Iterable[str]) -> bool:

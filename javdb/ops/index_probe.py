@@ -108,6 +108,7 @@ _SUBTITLE_TAGS = frozenset(['含中字磁鏈', '含中字磁链', 'CnSub DL'])
 
 _HTML_MARKERS = (
     '今日新種', '今日新种', '昨日新種', '昨日新种', 'Today', 'Yesterday',
+    '今日首種', '今日首种', '昨日首種', '昨日首种', '1st Today', '1st Yest.',
     '含磁鏈', '含中字磁鏈', 'tags has-addons', 'movie-list',
     # Login state: the badges may only render for a signed-in session.
     '/users/logout', '/login',

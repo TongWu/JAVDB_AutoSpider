@@ -5,8 +5,16 @@ badges, not on how many entries survive the phase gates — a page can be 100%
 fresh and still select nothing.
 """
 
+import pytest
+
+from javdb.parsing import parse_index_page
 from javdb.parsing.models import IndexPageResult, MovieIndexEntry
-from javdb.pipeline.index_selection import count_new_release_entries
+from javdb.pipeline.index_selection import (
+    _is_today_release,
+    _is_yesterday_release,
+    count_new_release_entries,
+    select_index_entries,
+)
 
 
 def _page(*tag_lists, has_movie_list=True):
@@ -49,3 +57,81 @@ def test_page_without_movie_list_is_zero():
 
 def test_none_page_is_zero():
     assert count_new_release_entries(None) == 0
+
+
+# --- first-magnet badges (今日首種 / 昨日首種) ---------------------------------
+#
+# JavDB split its freshness badge: 新種 = an existing movie gained a magnet,
+# 首種 = the movie's first-ever magnet. They never share a card, so a page of
+# first-magnet movies read as "not fresh" until 首種 joined the badge sets.
+
+_TODAY_FIRST = ['今日首種', '今日首种', '1st Today']
+_YESTERDAY_FIRST = ['昨日首種', '昨日首种', '1st Yest.']
+
+
+@pytest.mark.parametrize('badge', _TODAY_FIRST + _YESTERDAY_FIRST)
+def test_first_magnet_badges_count_as_fresh(badge):
+    assert count_new_release_entries(_page(['含磁鏈', badge], ['含磁鏈'])) == 1
+
+
+@pytest.mark.parametrize('badge', _TODAY_FIRST)
+def test_first_magnet_today_badge_is_today_not_yesterday(badge):
+    assert _is_today_release([badge])
+    assert not _is_yesterday_release([badge])
+
+
+@pytest.mark.parametrize('badge', _YESTERDAY_FIRST)
+def test_first_magnet_yesterday_badge_is_yesterday_not_today(badge):
+    assert _is_yesterday_release([badge])
+    assert not _is_today_release([badge])
+
+
+def test_new_comment_badge_is_not_a_magnet_freshness_signal():
+    # 今日新評 = "new comment today"; it says nothing about magnets.
+    assert count_new_release_entries(_page(['含磁鏈', '今日新評'])) == 0
+
+
+# Card markup copied from live javdb.com (zh-TW, 2026-10): the badges carry
+# extra classes (`is-first-torrent`, `is-light`) and a title attribute.
+_LIVE_INDEX_HTML = """
+<div class="movie-list h cols-4 vcols-8">
+  <div class="item"><a href="/v/OXqvev" class="box" title="t1">
+    <div class="video-title"><strong>VRPRD-204</strong> t1</div>
+    <div class="score"><span class="value">4.0分, 由14人評價</span></div>
+    <div class="meta">2026-09-02</div>
+    <div class="tags has-addons">
+      <span class="tag is-warning">含中字磁鏈</span>
+      <span class="tag is-first-torrent" title="本片此前無資源，今天首次有磁鏈">今日首種</span>
+    </div></a></div>
+  <div class="item"><a href="/v/AaBbCc" class="box" title="t2">
+    <div class="video-title"><strong>AGMX-271</strong> t2</div>
+    <div class="score"><span class="value">4.0分, 由14人評價</span></div>
+    <div class="meta">2026-08-25</div>
+    <div class="tags has-addons">
+      <span class="tag is-warning">含中字磁鏈</span>
+      <span class="tag is-first-torrent is-light" title="本片此前無資源，昨天首次有磁鏈">昨日首種</span>
+    </div></a></div>
+  <div class="item"><a href="/v/DdEeFf" class="box" title="t3">
+    <div class="video-title"><strong>OLD-001</strong> t3</div>
+    <div class="score"><span class="value">4.0分, 由14人評價</span></div>
+    <div class="meta">2020-01-01</div>
+    <div class="tags has-addons">
+      <span class="tag is-warning">含中字磁鏈</span>
+    </div></a></div>
+</div>
+"""
+
+
+def test_first_magnet_cards_flow_through_phase1_selection():
+    page = parse_index_page(_LIVE_INDEX_HTML, page_num=1)
+
+    assert count_new_release_entries(page) == 2
+
+    selected = select_index_entries(page, page_num=1, phase=1)
+    by_code = {e['video_code']: e for e in selected}
+
+    assert set(by_code) == {'VRPRD-204', 'AGMX-271'}
+    assert by_code['VRPRD-204']['is_today_release'] is True
+    assert by_code['VRPRD-204']['is_yesterday_release'] is False
+    assert by_code['AGMX-271']['is_today_release'] is False
+    assert by_code['AGMX-271']['is_yesterday_release'] is True
