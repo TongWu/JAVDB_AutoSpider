@@ -221,7 +221,9 @@ echo -n "$TOKEN" | npx wrangler secret put PROXY_COORDINATOR_TOKEN
 
 **Token 用途**：Worker 的 `/lease` `/report` `/state` 端点都要求
 `Authorization: Bearer <TOKEN>` header；Python 端会自动加。`/health`
-不需要 token，方便监控探活。
+不需要 token，方便监控探活。启动时 Python 客户端最多探测 `/health` 3 次
+（退避 1 s、2 s）才判定 Worker 不可用，因此单次探测丢包不会让
+`STORAGE_BACKEND=d1` 的运行失败。
 
 ---
 

@@ -223,7 +223,9 @@ echo -n "$TOKEN" | npx wrangler secret put PROXY_COORDINATOR_TOKEN
 **Token purpose**: The Worker's `/lease`, `/report`, and `/state` endpoints all
 require an `Authorization: Bearer <TOKEN>` header; the Python side adds it
 automatically. `/health` does not require a token, making it convenient for
-monitoring health checks.
+monitoring health checks. At startup the Python clients probe `/health` up to
+3 times (1 s, then 2 s backoff) before treating the Worker as unavailable, so a
+single dropped probe does not fail a `STORAGE_BACKEND=d1` run.
 
 ---
 

@@ -31,6 +31,7 @@ import pytest
 import tempfile
 import shutil
 import javdb.infra.config as _cfg_mod
+import javdb.proxy.coordinator.do_client_base as _do_client_base_mod
 import javdb.spider.services.dedup_store as _dedup_store_mod
 import javdb.storage.db as _db_pkg
 import javdb.storage.db._db_connection as _db_conn_mod
@@ -41,6 +42,12 @@ import javdb.storage.db._db_migrations as _db_migrations_mod
 import javdb.storage.db._db_operations as _db_operations_mod
 import javdb.storage.db._db_rollback as _db_rollback_mod
 import javdb.storage.db._db_stats as _db_stats_mod
+
+
+@pytest.fixture(autouse=True)
+def _no_health_backoff(monkeypatch):
+    """Failing /health probes retry; don't really sleep between attempts."""
+    monkeypatch.setattr(_do_client_base_mod, "_HEALTH_BACKOFF_SEC", 0.0)
 
 
 @pytest.fixture

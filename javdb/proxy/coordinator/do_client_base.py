@@ -11,7 +11,8 @@ protocol with identical conventions:
 * Bearer-token auth via the ``Authorization`` header.
 * One-shot blocking calls; never retry — callers treat the per-client
   ``*Unavailable`` exception as a fail-open signal.
-* ``GET /health`` is the unauthenticated liveness probe.
+* ``GET /health`` is the unauthenticated liveness probe; unlike the calls
+  above it is retried a few times (see :meth:`BaseDOClient.health_check`).
 * Responses encode the server-side clock via either ``server_time_ms``
   (preferred) or legacy ``server_time``.
 
@@ -24,6 +25,7 @@ domain-specific exception type they already know.
 
 from __future__ import annotations
 
+import time
 from typing import Optional
 
 import requests
@@ -36,6 +38,10 @@ logger = get_logger(__name__)
 
 _DEFAULT_TIMEOUT_SEC = 5.0
 _DEFAULT_USER_AGENT = "javdb-do-client/1.0"
+# One dropped startup probe must not fail a STORAGE_BACKEND=d1 run (the
+# MovieClaim coordinator is mandatory there), so /health gets a few tries.
+_HEALTH_ATTEMPTS = 3
+_HEALTH_BACKOFF_SEC = 1.0  # doubled per retry: 1s, 2s
 # The spider runs one worker thread per configured proxy (~30 in production)
 # and they all share a single client instance on the hot path
 # (``lease`` per request, ``claim`` per movie).  urllib3's default
@@ -111,8 +117,8 @@ class BaseDOClient:
             return int(data["server_time_ms"])
         return int(data.get("server_time", 0) or 0)
 
-    def health_check(self) -> bool:
-        """Return ``True`` if ``GET /health`` returns 200, else ``False``.
+    def _probe_health(self) -> bool:
+        """One ``GET /health`` attempt: ``True`` iff it returns 200.
 
         Default implementation: simple status-code check, swallow all
         exceptions. Subclasses (e.g. :class:`ProxyCoordinatorClient`)
@@ -126,6 +132,21 @@ class BaseDOClient:
             return resp.status_code == 200
         except Exception:  # noqa: BLE001 — health probe must never raise
             return False
+
+    def health_check(self) -> bool:
+        """Return ``True`` if ``/health`` answers 200 within a few attempts.
+
+        Retries any failure (timeout, connection error, non-200) with
+        exponential backoff; never raises.
+        """
+        # shortcut: deterministic 4xx (bad URL/WAF) is retried too, costing
+        # ~3s on a misconfigured deploy; split by status if that ever hurts.
+        for attempt in range(_HEALTH_ATTEMPTS):
+            if attempt:
+                time.sleep(_HEALTH_BACKOFF_SEC * 2 ** (attempt - 1))
+            if self._probe_health():
+                return True
+        return False
 
     def _close_session(self) -> None:
         """Internal session-only cleanup. Always safe; never raises.
