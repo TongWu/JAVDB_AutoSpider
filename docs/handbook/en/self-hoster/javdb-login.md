@@ -45,25 +45,47 @@ python3 -m apps.cli.pipeline --url "https://javdb.com/actors/RdEb4"
 
 ## Captcha Handling
 
-JavDB shows a distorted image captcha on the login form. The script solves it
-automatically by sending the image to an OpenAI-compatible vision model
-(`GPT_API_URL` + `GPT_API_KEY`). There is no manual-entry fallback — if the GPT
-API is not configured, login cannot proceed.
+JavDB shows a distorted 5-letter image captcha on the login form. The script
+solves it automatically, preferring a local OCR model (`ddddocr`) and falling
+back to an OpenAI-compatible vision model (`GPT_API_URL` + `GPT_API_KEY`).
+There is no manual-entry fallback. `GPT_API_URL` + `GPT_API_KEY` must still be
+configured, because they gate the login feature.
 
 ### How it works
 
 1. The script downloads the captcha image from the login page.
-2. It sends the image to the configured model (`CAPTCHA_MODEL`) with a prompt
-   asking for the characters only.
-3. The reply is sanitized (code fences / quotes / whitespace stripped, then
-   lowercased — JavDB's comparison is case-sensitive against a lowercase code).
-4. The candidate is submitted. A wrong captcha is retried with a fresh image up
+2. **Local OCR (if `ddddocr` is installed):** two ddddocr models read the
+   image. If they agree on 5 letters, that answer is used. Otherwise the
+   script fetches a new image (a cheap GET that does not count as a login
+   attempt), up to 20 times. On the last image it settles for any 5-letter
+   reading.
+3. **AI fallback:** if `ddddocr` is not installed, or gives no 5-letter answer,
+   the image goes to the configured model (`CAPTCHA_MODEL`). The reply is
+   sanitized: code fences, quotes and whitespace are stripped, then it is
+   lowercased.
+4. The answer is submitted. A wrong captcha is retried with a fresh image up
    to `LOGIN_MAX_RETRIES` times.
+
+### Local OCR (ddddocr)
+
+```bash
+pip install -r requirements-captcha.txt
+```
+
+- The GitHub Actions spider jobs install it automatically.
+- It is kept out of `requirements.txt` because it is large: onnxruntime +
+  opencv, about 190MB to download and 400MB installed.
+- It is cheap to run: about 20ms per image (both models) on one CPU core, with about 140MB
+  peak memory.
+- In a live 2026-11 test (fake account, so only the captcha was judged), each
+  login attempt was correct 12 of 15 times (about 80%). When both models
+  agreed, the answer was correct 12 of 14 times.
 
 ### Why retries matter
 
-Single-shot accuracy on JavDB's distorted captcha is inherently low (~25% for
-the best models in a 720-attempt benchmark), so the script relies on retries:
+With the AI solver alone, single-shot accuracy is low (~25% for the best
+models in a 720-attempt benchmark; local OCR raises it to ~80%), so the script
+relies on retries:
 overall success `= 1 - (1 - p)^n`. At `p≈0.25`, 8 retries lifts login success
 to roughly 90%. If logins often fail, raise `LOGIN_MAX_RETRIES`.
 

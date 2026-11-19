@@ -55,6 +55,7 @@ except ImportError:
 # Import configuration
 from javdb.infra.config import cfg
 from javdb.infra.paths import atomic_write
+from javdb.spider.auth import captcha_ocr
 
 JAVDB_USERNAME = cfg('JAVDB_USERNAME', None)
 JAVDB_PASSWORD = cfg('JAVDB_PASSWORD', None)
@@ -472,55 +473,83 @@ def solve_captcha_with_ai(image_data, proxies=None):
         return None
 
 
+# Re-roll budget for the local solver. Both ddddocr models agree on ~15% of
+# images, so 20 fetches yield a confident answer ~95% of the time; each fetch
+# is a ~17KB GET (~0.5s) and does not consume a login attempt.
+LOCAL_CAPTCHA_MAX_FETCHES = 20
+
+
+def _save_captcha_for_debug(image_data):
+    # P1: write the captcha image into the OS temp directory
+    # instead of the current working directory. Previously this
+    # landed as ``javdb_captcha.png`` in whatever folder the CLI
+    # was launched from — usually the repo root — which polluted
+    # ``git status`` and, if forgotten, could have been committed.
+    import tempfile
+    captcha_dir = os.environ.get(
+        "JAVDB_CAPTCHA_DIR"
+    ) or tempfile.gettempdir()
+    try:
+        os.makedirs(captcha_dir, exist_ok=True)
+    except OSError:
+        captcha_dir = tempfile.gettempdir()
+    save_captcha_image(image_data, os.path.join(captcha_dir, 'javdb_captcha.png'))
+
+
 def get_captcha_from_user(captcha_url, session, headers, use_auto_solve=True, proxies=None):
     """
-    Download captcha image and solve it using AI.
-    
+    Download the captcha image and solve it.
+
+    Prefers the local ddddocr solver (``captcha_ocr``): every GET of the
+    captcha URL issues a new code bound to the session, so the image is
+    re-fetched until both models agree. Only the LAST fetched image's code is
+    valid, so any answer returned belongs to that image. Falls back to the AI
+    solver (on the last image) when ddddocr is missing or never produced a
+    5-letter answer.
+
     Works with both ``requests.Session`` and ``curl_cffi.requests.Session``.
     """
     try:
+        use_local = use_auto_solve and captcha_ocr.available()
+        fetches = LOCAL_CAPTCHA_MAX_FETCHES if use_local else 1
+        image = None
         logger.info("Fetching captcha image...")
-        captcha_response = session.get(captcha_url, headers=headers, timeout=30, proxies=proxies)
+        for attempt in range(1, fetches + 1):
+            captcha_response = session.get(captcha_url, headers=headers, timeout=30, proxies=proxies)
+            if captcha_response.status_code != 200:
+                logger.warning(f"Failed to fetch captcha (status: {captcha_response.status_code})")
+                return None
+            image = captcha_response.content
+            if not use_local:
+                break
+            answer, confident = captcha_ocr.solve(image)
+            if confident or (answer and attempt == fetches):
+                logger.info(
+                    "Local OCR solved captcha (fetch %d/%d, models agree: %s)",
+                    attempt, fetches, confident,
+                )
+                _save_captcha_for_debug(image)
+                return answer
 
-        if captcha_response.status_code == 200:
-            logger.info("Captcha image downloaded")
+        logger.info("Captcha image downloaded")
+        _save_captcha_for_debug(image)
 
-            # P1: write the captcha image into the OS temp directory
-            # instead of the current working directory. Previously this
-            # landed as ``javdb_captcha.png`` in whatever folder the CLI
-            # was launched from — usually the repo root — which polluted
-            # ``git status`` and, if forgotten, could have been committed.
-            import tempfile
-            captcha_dir = os.environ.get(
-                "JAVDB_CAPTCHA_DIR"
-            ) or tempfile.gettempdir()
-            try:
-                os.makedirs(captcha_dir, exist_ok=True)
-            except OSError:
-                captcha_dir = tempfile.gettempdir()
-            captcha_file = os.path.join(captcha_dir, 'javdb_captcha.png')
-            save_captcha_image(captcha_response.content, captcha_file)
-
-            if use_auto_solve:
-                if GPT_API_AVAILABLE:
-                    captcha_code = solve_captcha_with_ai(captcha_response.content, proxies=proxies)
-                    if captcha_code:
-                        return captcha_code
-                    logger.warning("AI captcha solving failed")
-                    return None
-                else:
-                    logger.warning("GPT API not configured, cannot solve captcha")
-                    return None
-
+        if not use_auto_solve:
             return None
-        else:
-            logger.warning(f"Failed to fetch captcha (status: {captcha_response.status_code})")
+        if not GPT_API_AVAILABLE:
+            logger.warning("GPT API not configured, cannot solve captcha")
             return None
+        if use_local:
+            logger.info("Local OCR gave no 5-letter answer; falling back to AI")
+        captcha_code = solve_captcha_with_ai(image, proxies=proxies)
+        if captcha_code:
+            return captcha_code
+        logger.warning("AI captcha solving failed")
+        return None
 
     except Exception as e:
         logger.warning(f"Error processing captcha: {e}")
         return None
-
 
 # ---------------------------------------------------------------------------
 # Core login logic

@@ -17,9 +17,8 @@ cryptography>=50.0.0
 # Optional dependencies
 # For SOCKS5 proxy support (optional):
 #   pip install requests[socks]
-# For OCR-based captcha solving (optional):
-#   pip install pytesseract Pillow
-#   Also requires: tesseract-ocr system package
+# For local captcha OCR at login (optional, ~400MB installed):
+#   pip install -r requirements-captcha.txt
 
 # --- Test / dev dependencies (optional for CI and local testing) ---
 pytest>=7.0.0

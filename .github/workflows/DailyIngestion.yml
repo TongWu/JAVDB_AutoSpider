@@ -403,6 +403,13 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Install local captcha OCR (ddddocr)
+        # Login can run mid-spider. ddddocr (~190MB download, ~400MB
+        # installed) stays out of requirements.txt so other jobs don't pay
+        # for it. Best-effort: without it login falls back to the AI solver.
+        continue-on-error: true
+        run: pip install -r requirements-captcha.txt
+
       - name: Restore encrypted config
         uses: ./.github/actions/restore-encrypted-config
         with:
