@@ -278,6 +278,57 @@ def extract_csrf_token(html_content):
     return None
 
 
+def find_captcha_url(soup):
+    """Return the absolute captcha image URL on the login page, or None.
+
+    JavDB's auth panel (2026-11) renders ``<img class="auth-captcha-image">``
+    with no ``src``; its Stimulus controller sets
+    ``src = data-auth-captcha-url-value + '?t=' + Date.now()`` client-side.
+    The ``_rucaptcha`` input is the reliable marker that a captcha is required.
+    """
+    if not soup.find('input', attrs={'name': '_rucaptcha'}):
+        return None
+    img = soup.find('img', class_='auth-captcha-image')
+    if img and img.get('src'):
+        return urljoin(BASE_URL, img.get('src'))
+    panel = soup.find(attrs={'data-auth-captcha-url-value': True})
+    base = panel.get('data-auth-captcha-url-value') if panel else '/rucaptcha/'
+    return urljoin(BASE_URL, f"{base}?t={int(time.time() * 1000)}")
+
+
+def find_signin_action(soup):
+    """Return the sign-in form's POST path (``/auth/signin`` on the 2026-11 page)."""
+    form = soup.find('form', attrs={'data-auth-view': 'signin'})
+    return (form.get('action') if form else None) or '/auth/signin'
+
+
+def parse_signin_response(response):
+    """Map the JSON sign-in reply to ``(ok, message)``; ``None`` if unrecognised.
+
+    The endpoint answers ``{"ok": true, "redirect_to": ...}`` on success and
+    HTTP 422 ``{"ok": false, "errors": {"captcha"|"base"|...: msg}}`` on
+    failure. The captcha message keeps the ``captcha`` keyword so
+    ``login_with_retry`` retries it with a fresh image.
+    """
+    try:
+        data = response.json()  # HTML (e.g. an error page) raises ValueError
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get('ok'), bool):
+        return None
+    if data['ok']:
+        if not 200 <= response.status_code < 300:
+            return None
+        return True, "Login successful"
+    errors = data.get('errors') or {}
+    if not isinstance(errors, dict):
+        return None
+    if 'captcha' in errors:
+        return False, f"Login failed: Incorrect captcha code (验证码错误): {errors['captcha']}"
+    detail = '; '.join(f"{k}: {v}" for k, v in errors.items()) or data.get('message') or data.get('code')
+    return False, f"Login failed: {detail or 'unknown error'}"
+
+
 def save_captcha_image(image_data, filename='captcha.png'):
     """Save captcha image to file"""
     try:
@@ -614,13 +665,9 @@ def login_javdb(username, password, proxies=None):
         logger.info("Step 2: Checking for captcha...")
         soup = BeautifulSoup(response.text, 'html.parser')
 
-        captcha_img = (soup.find('img', id='captcha') or
-                       soup.find('img', class_='captcha') or
-                       soup.find('img', attrs={'alt': 'captcha'}) or
-                       soup.find('img', src=re.compile(r'captcha', re.I)))
+        captcha_url = find_captcha_url(soup)
 
-        if captcha_img and captcha_img.get('src'):
-            captcha_url = urljoin(BASE_URL, captcha_img.get('src'))
+        if captcha_url:
             logger.info(f"Captcha detected: {captcha_url}")
 
             captcha_code = get_captcha_from_user(captcha_url, session, headers, proxies=proxies)
@@ -634,13 +681,14 @@ def login_javdb(username, password, proxies=None):
         # Step 3: Submit login form
         # ==================================================================
         logger.info("Step 3: Submitting login credentials...")
-        login_url = urljoin(BASE_URL, '/user_sessions')
+        signin_path = find_signin_action(soup)
+        login_url = urljoin(BASE_URL, signin_path)
 
         login_data = {
+            'page': '1',
             'email': username,
             'password': password,
             'remember': '1',
-            'commit': '登入'
         }
 
         if captcha_code:
@@ -649,14 +697,17 @@ def login_javdb(username, password, proxies=None):
         if csrf_token:
             login_data['authenticity_token'] = csrf_token
 
+        # Mirror the auth panel's fetch(): CSRF in a header, JSON reply.
         post_headers = headers.copy()
         post_headers.update({
             'Content-Type': 'application/x-www-form-urlencoded',
+            'Accept': 'application/json',
+            'X-CSRF-Token': csrf_token or '',
             'Origin': BASE_URL,
             'Referer': login_page_url,
         })
 
-        logger.info("Submitting to: /user_sessions")
+        logger.info(f"Submitting to: {signin_path}")
 
         login_response = session.post(login_url, data=login_data, headers=post_headers,
                                       timeout=30, allow_redirects=True, proxies=proxies)
@@ -669,41 +720,23 @@ def login_javdb(username, password, proxies=None):
             )
 
         logger.info(f"Login request submitted (status: {login_response.status_code})")
-        logger.info(f"Final URL: {login_response.url}")
 
         # ==================================================================
-        # Check login result
+        # Check login result (JSON; failures come back as HTTP 422)
         # ==================================================================
-        if login_response.status_code == 200:
-            if '/login' in login_response.url or 'user_sessions' in login_response.url:
-                soup = BeautifulSoup(login_response.text, 'html.parser')
-
-                error_div = (soup.find('div', class_='alert-danger') or
-                             soup.find('div', class_='alert-error') or
-                             soup.find('div', class_='error') or
-                             soup.find('div', class_='notice') or
-                             soup.find('p', class_='error-message'))
-                if error_div:
-                    error_msg = error_div.get_text(strip=True)
-                    return False, None, f"Login failed: {error_msg}"
-
-                if '验证码' in login_response.text or '驗證碼' in login_response.text:
-                    return False, None, "Login failed: Incorrect captcha code (验证码错误). Please try again."
-
-                if '密码' in login_response.text or '密碼' in login_response.text:
-                    if '错误' in login_response.text or '錯誤' in login_response.text:
-                        return False, None, "Login failed: Incorrect username or password."
-
-                return False, None, "Login failed: Still on login page. Check username/password and captcha."
-            else:
-                logger.info("Login successful (redirected away from login page)")
-        elif login_response.status_code in (302, 303):
-            logger.info("Login successful (got redirect)")
-        else:
+        result = parse_signin_response(login_response)
+        if result is None:
             if login_response.status_code == 403:
                 logger.error("HTTP 403 Forbidden - Access denied by JavDB during login")
                 logger.error("This may indicate IP blocking. If using proxy, ensure 'spider' is in PROXY_MODULES config.")
-            return False, None, f"Login failed: Unexpected status code {login_response.status_code}"
+            return False, None, (
+                f"Login failed: Unrecognised sign-in response (HTTP {login_response.status_code}) "
+                f"from {signin_path}; the JavDB login flow may have changed"
+            )
+        ok, result_message = result
+        if not ok:
+            return False, None, result_message
+        logger.info("Login successful")
 
         # ==================================================================
         # Step 4: Extract session cookie
