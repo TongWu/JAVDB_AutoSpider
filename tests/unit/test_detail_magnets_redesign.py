@@ -1,0 +1,50 @@
+"""Detail-page magnets on JavDB's 2026-11 markup (``<div class="item " data-files=...>``).
+
+Before the fix both parsers matched only ``item columns is-desktop`` and returned
+zero magnets, so every movie logged "No suitable magnet found".
+"""
+import os
+
+import pytest
+
+FIXTURE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "fixtures", "parser", "detail_magnets_redesign_2026_11.html",
+)
+
+
+def _html():
+    with open(FIXTURE, encoding="utf-8") as f:
+        return f.read()
+
+
+def _parsers():
+    from javdb.parsing.fallback.detail_parser import parse_detail_page as py_parse
+    yield pytest.param(py_parse, id="python")
+    try:
+        from javdb.rust_core import parse_detail_page as rust_parse
+    except ImportError:
+        return
+    yield pytest.param(rust_parse, id="rust")
+
+
+@pytest.mark.parametrize("parse", list(_parsers()))
+def test_redesigned_magnet_items_are_parsed(parse):
+    detail = parse(_html())
+    magnets = detail.magnets
+    assert [m.name for m in magnets] == ["ABC-123-C.torrent", "ABC-123-UC.无码破解.torrent"]
+    assert [m.size for m in magnets] == ["5.55GB", "9.69GB"]
+    # File count now comes from data-files (meta text only has the size).
+    assert [m.file_count for m in magnets] == [0, 5]
+    assert magnets[0].tags == ["高清", "字幕"]
+    assert magnets[1].timestamp == "2026-02-25"
+
+
+def test_redesigned_page_yields_categorised_magnets():
+    from javdb.parsing import parse_detail_page
+    from javdb.parsing.magnet_categorize import categorize
+
+    detail = parse_detail_page(_html())
+    result = categorize(detail.get_magnets_as_legacy())
+    assert result["subtitle"].startswith("magnet:?xt=urn:btih:aaaa")
+    assert result["hacked_subtitle"].startswith("magnet:?xt=urn:btih:bbbb")
