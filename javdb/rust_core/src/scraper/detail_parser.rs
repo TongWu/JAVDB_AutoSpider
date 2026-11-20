@@ -237,6 +237,10 @@ fn parse_magnets(document: &Html) -> (Vec<MagnetInfo>, bool) {
         };
 
         let magnet_href = magnet_a.value().attr("href").unwrap_or("").to_string();
+        if !magnet_href.starts_with("magnet:") {
+            // The list also carries ed2k:// rows (2026-11); qBittorrent can't add them.
+            continue;
+        }
         let name = magnet_a
             .select(&SEL_NAME_SPAN)
             .next()

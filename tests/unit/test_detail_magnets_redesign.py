@@ -29,6 +29,13 @@ def _parsers():
 
 
 @pytest.mark.parametrize("parse", list(_parsers()))
+def test_ed2k_rows_are_not_magnets(parse):
+    # qBittorrent rejects ed2k:// (HTTP 409); a 13.85GB ed2k row would
+    # otherwise win the size ranking and replace a real magnet.
+    assert all(m.href.startswith("magnet:") for m in parse(_html()).magnets)
+
+
+@pytest.mark.parametrize("parse", list(_parsers()))
 def test_redesigned_magnet_items_are_parsed(parse):
     detail = parse(_html())
     magnets = detail.magnets
@@ -46,5 +53,6 @@ def test_redesigned_page_yields_categorised_magnets():
 
     detail = parse_detail_page(_html())
     result = categorize(detail.get_magnets_as_legacy())
+    assert result["no_subtitle"] == ""  # the only no-subtitle row is ed2k
     assert result["subtitle"].startswith("magnet:?xt=urn:btih:aaaa")
     assert result["hacked_subtitle"].startswith("magnet:?xt=urn:btih:bbbb")

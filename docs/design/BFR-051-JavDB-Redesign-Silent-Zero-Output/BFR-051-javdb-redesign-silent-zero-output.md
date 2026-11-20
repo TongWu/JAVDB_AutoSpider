@@ -46,9 +46,15 @@
 | Magnet parsing | #326 | Match the `item` class token; read the file count from `data-files` |
 | Dedup rules | #327 | One 中字 copy per family (有码 / 无码); a 中字 torrent replaces only 无字 copies of its own family; no torrents ⇒ no candidates; the rclone skip requires 中字 in both families |
 | Magnet selection | #328 | Rank resolution > size > date; `-UC`-style names are never 有码中字 |
-| Backfill | this BFR's PR | `apps.cli.ops.backfill_hrefs` + spider `--href-file` + `DailyIngestion` `backfill_*` inputs |
+| Backfill | #329 | `apps.cli.ops.backfill_hrefs` + spider `--href-file` + `DailyIngestion` `backfill_*` inputs |
+| ed2k rows | (follow-up PR) | The detail page also lists `ed2k://` rows. Both parsers now keep only `magnet:` hrefs; `2026_11_20_delete_ed2k_torrent_history.sql` removes the ed2k links Daily #393 committed to TorrentHistory |
 
 ## Side Effects
+
+- **Daily #393 (2026-11-20), the first run with the fixes, hit a new redesign artefact.**
+  - The magnet list now also contains `ed2k://` rows. The parser took them as magnets, and the size-first ranking picked them: 70 of 168 picks were ed2k.
+  - qBittorrent rejected all 70 with HTTP 409.
+  - Re-download upgrades whose replacement was ed2k purged **7 folders**: ABF-120 有码-无字, SSIS-349 无码破解-无字, and MXGS-346 / RKI-736 / SSNI-319 / IPTD-607 / REAL-799 有码-无字.
 
 - Spider-time dedup no longer deletes across families. Cleanup that used to happen as a side effect of the wrong "Sensor upgrade" rule now happens only through the weekly folder dedup.
 - The magnet pick is now the best quality rather than the newest. Re-download thresholds compare against history sizes recorded under the old pick.
@@ -56,6 +62,23 @@
 ## Follow-Up
 
 - [ ] Restore the 121 purged folders from the Google Drive trash (owner, in progress). Then re-sync `RcloneInventory` / `DedupRecords` in D1.
+- [ ] Restore the 7 folders Daily #393 purged for ed2k replacements.
+- [ ] Recover the ed2k-affected categories, in this order, after the parser filter is merged. Run every step while no ingestion is in flight: no `DailyIngestion` / `AdHocIngestion` running, and no session left `in_progress` or `finalizing`.
+  1. Export the affected movies **before** deleting anything. Backfill batches only select movies with no TorrentHistory at all, so a movie that keeps other rows would otherwise never be revisited.
+     ```sql
+     SELECT DISTINCT m.Href, m.VideoCode
+     FROM MovieHistory m JOIN TorrentHistory t ON t.MovieHistoryId = m.Id
+     WHERE t.MagnetUri LIKE 'ed2k:%';
+     ```
+  2. Apply `2026_11_20_delete_ed2k_torrent_history.sql` to `javdb-history`.
+  3. Write the export as `<href>\t<video_code>` lines and run `python3 -m apps.cli.spider --href-file <file>`, then upload as usual. This re-picks the cleared categories from real magnets. Leave dedup off here, because dedup still deletes before qBittorrent accepts the replacement (see the item below).
+  4. Check the uploader log of that run for `Failed to add torrent` / `Error adding torrent` lines. Pending history writes are committed even when qBittorrent rejects the add (see the item below), so each rejected magnet is now in `TorrentHistory` and would block a retry of its category.
+     - The log line names only the title, `<video_code> [<label>]`. Take the magnet from the CSV that run wrote: the row with that `video_code`, column `hacked_subtitle` / `hacked_no_subtitle` / `subtitle` / `no_subtitle` for label `Hacked+Subtitle` / `Hacked-NoSubtitle` / `Subtitle` / `NoSubtitle`.
+     - Delete exactly that row: `DELETE FROM TorrentHistory WHERE MagnetUri = '<magnet from the CSV>';`.
+     - Repeat steps 3–4 for those movies until a run logs no rejected adds. A movie still rejected after a retry goes on an explicit not-recovered list in this BFR instead of being retried forever.
+     - Finally compare the run logs against the export: every movie should be processed, skipped with a reason, or on the not-recovered list.
+- [ ] Make dedup deletions wait until the replacement torrent is actually accepted by qBittorrent. Today a folder is purged even when its replacement fails to add.
+- [ ] Commit `TorrentHistory` only for torrents qBittorrent accepted. Today `PendingTorrentHistoryWrites` rows are committed at session end whether or not the add succeeded, so a rejected magnet blocks its category on later runs.
 - [ ] Run the backfill batches (`DailyIngestion` with `backfill_after_id=0`, 300 per batch) until the summary reports nothing left.
 - [ ] Alert when a run finds movies but extracts zero torrents, instead of reporting success.
 - [ ] Configure `SENTINEL_CANARY_ANCHORS` so the site-contract sentinel detects markup changes.

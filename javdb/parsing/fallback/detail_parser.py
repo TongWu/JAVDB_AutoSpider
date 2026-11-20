@@ -233,6 +233,9 @@ def _parse_magnets(soup: BeautifulSoup) -> tuple:
             continue
 
         magnet_href = magnet_a.get('href', '')
+        if not magnet_href.startswith('magnet:'):
+            # The list also carries ed2k:// rows (2026-11); qBittorrent can't add them.
+            continue
         name_span = magnet_a.find('span', class_='name')
         name = name_span.get_text(strip=True) if name_span else ''
 

@@ -1,0 +1,23 @@
+-- 2026-11-20: Remove ed2k:// links recorded as downloaded torrents (BFR-051).
+--
+-- Apply with:
+--   wrangler d1 execute javdb-history --remote \
+--     --file=javdb/migrations/d1/2026_11_20_delete_ed2k_torrent_history.sql
+--
+-- JavDB's detail page now lists ed2k:// rows next to the magnets. The parser
+-- accepted them (fixed in the same PR: only magnet: hrefs are kept), and the
+-- size-first selection then picked them, e.g. a 13.85GB ed2k 4K file over the
+-- magnets. qBittorrent rejects ed2k (HTTP 409), so Daily #393 (2026-11-20)
+-- added none of the 70 ed2k picks, yet the pending session committed them to
+-- TorrentHistory as downloaded. Left in place they make the history filter
+-- treat those categories as already owned, so the real magnet is never fetched.
+--
+-- Run only after the parser filter is merged and while no ingestion is in
+-- flight (no Daily/AdHoc running, no session in_progress/finalizing).
+-- Export the affected movies first (query in BFR-051 Follow-Up), then delete:
+-- the backfill only revisits zero-torrent movies. Deleting the rows lets the
+-- next visit pick the category up again. A movie
+-- whose only torrent was ed2k becomes zero-torrent and is covered by the
+-- backfill batches (apps.cli.ops.backfill_hrefs). Idempotent: matches on the
+-- URI scheme only, so re-running touches nothing new.
+DELETE FROM TorrentHistory WHERE MagnetUri LIKE 'ed2k:%';

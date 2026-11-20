@@ -46,9 +46,15 @@
 | 磁链解析 | #326 | 改为匹配 `item` 这个 class；文件数改从 `data-files` 读取 |
 | 去重规则 | #327 | 有码、无码每个家族各保留一份中字；中字种子只替换本家族的无字副本；没有种子就不产生删除候选；rclone 跳过要求两个家族都已有中字 |
 | 选种 | #328 | 按分辨率 > 体积 > 日期排序；`-UC` 这类命名不再被归入有码中字 |
-| 回填 | 本 BFR 所在 PR | `apps.cli.ops.backfill_hrefs` + spider `--href-file` + `DailyIngestion` 的 `backfill_*` 输入 |
+| 回填 | #329 | `apps.cli.ops.backfill_hrefs` + spider `--href-file` + `DailyIngestion` 的 `backfill_*` 输入 |
+| ed2k 条目 | （后续 PR） | 详情页还会列出 `ed2k://` 条目；两个解析器现在只保留 `magnet:` 链接；`2026_11_20_delete_ed2k_torrent_history.sql` 删除 Daily #393 写入 TorrentHistory 的 ed2k 记录 |
 
 ## 副作用
+
+- **Daily #393（2026-11-20）是修复后的第一次运行，遇到了改版带来的新问题。**
+  - 磁链列表里现在还有 `ed2k://` 条目。解析器把它们当成磁链，按体积优先排序时又选中了它们：168 个选中项里有 70 个是 ed2k。
+  - qBittorrent 以 HTTP 409 拒绝了全部 70 个。
+  - 替代品是 ed2k 的"重新下载升级"删除了 **7 个目录**：ABF-120 有码-无字、SSIS-349 无码破解-无字，以及 MXGS-346 / RKI-736 / SSNI-319 / IPTD-607 / REAL-799 的有码-无字。
 
 - 爬虫时的去重不再跨家族删除。过去作为错误 "Sensor upgrade" 规则副作用顺带完成的清理，现在只由每周的目录去重完成。
 - 选种从"最新"改为"画质最好"。重新下载的阈值比较的是旧规则下记录在历史里的体积。
@@ -56,6 +62,23 @@
 ## 后续工作
 
 - [ ] 从 Google Drive 回收站恢复被删的 121 个目录（用户进行中），之后重新同步 D1 中的 `RcloneInventory` / `DedupRecords`。
+- [ ] 恢复 Daily #393 因 ed2k 替代品而删除的 7 个目录。
+- [ ] 解析器过滤合并后，按以下顺序恢复受 ed2k 影响的类别。每一步都要在没有抓取任务运行时执行：没有正在运行的 `DailyIngestion` / `AdHocIngestion`，也没有停留在 `in_progress` 或 `finalizing` 的会话。
+  1. **先导出**受影响的影片，再做任何删除。回填批次只选择完全没有 TorrentHistory 记录的影片，所以还留有其他记录的影片否则永远不会被重新访问。
+     ```sql
+     SELECT DISTINCT m.Href, m.VideoCode
+     FROM MovieHistory m JOIN TorrentHistory t ON t.MovieHistoryId = m.Id
+     WHERE t.MagnetUri LIKE 'ed2k:%';
+     ```
+  2. 对 `javdb-history` 执行 `2026_11_20_delete_ed2k_torrent_history.sql`。
+  3. 把导出结果写成 `<href>\t<video_code>` 格式的行，运行 `python3 -m apps.cli.spider --href-file <文件>`，再照常上传。这样会从真正的磁链里重新选出被清掉的类别。这一步不要开去重，因为去重目前仍会在 qBittorrent 接受替代种子之前就删除旧目录（见下一项）。
+  4. 检查这次运行的上传器日志中的 `Failed to add torrent` / `Error adding torrent` 行。即使 qBittorrent 拒绝添加，待提交的历史写入也会被提交（见下文对应事项），所以每个被拒绝的磁链现在都在 `TorrentHistory` 里，会阻止该类别重试。
+     - 日志行只有标题 `<video_code> [<label>]`。磁链从这次运行写出的 CSV 中取：找到该 `video_code` 的行，标签 `Hacked+Subtitle` / `Hacked-NoSubtitle` / `Subtitle` / `NoSubtitle` 分别对应列 `hacked_subtitle` / `hacked_no_subtitle` / `subtitle` / `no_subtitle`。
+     - 只删除这一行：`DELETE FROM TorrentHistory WHERE MagnetUri = '<CSV 中的磁链>';`。
+     - 对这些影片重复第 3–4 步，直到某次运行的日志中不再有被拒绝的添加。重试后仍被拒绝的影片记入本 BFR 中明确的未恢复清单，不要无限重试。
+     - 最后把运行日志与导出清单对照：每部影片都应被处理、带原因被跳过，或在未恢复清单中。
+- [ ] 让去重删除等到替代种子真正被 qBittorrent 接受之后再执行。目前即使替代种子添加失败，旧目录也会被删。
+- [ ] 只为 qBittorrent 已接受的种子提交 `TorrentHistory`。目前 `PendingTorrentHistoryWrites` 的行在会话结束时无论添加是否成功都会提交，被拒绝的磁链会在之后的运行中挡住它的类别。
 - [ ] 运行回填批次（`DailyIngestion`，`backfill_after_id=0`，每批 300 部），直到摘要显示已无剩余。
 - [ ] 当一次运行找到了影片却提取到 0 个种子时告警，而不是报告成功。
 - [ ] 配置 `SENTINEL_CANARY_ANCHORS`，让网站结构监测能发现页面结构变化。
