@@ -22,6 +22,17 @@ def test_should_skip_from_rclone_behavior():
             )
         ]
     }
+    # Only the 有码 family has 中字, so the 无码 family is still wanted.
+    assert should_skip_from_rclone("ABC-123", inventory, enable_dedup=False) is False
+    inventory["ABC-123"].append(RcloneEntry(
+        video_code="ABC-123",
+        sensor_category="无码破解",
+        subtitle_category="中字",
+        folder_path="/x/z",
+        folder_size=1,
+        file_count=1,
+        scan_datetime="2026-01-01 00:00:00",
+    ))
     assert should_skip_from_rclone("ABC-123", inventory, enable_dedup=False) is True
     assert should_skip_from_rclone("ABC-123", inventory, enable_dedup=True) is False
 

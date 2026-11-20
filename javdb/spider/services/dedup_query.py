@@ -5,10 +5,7 @@ from typing import Dict, List, Optional, Set
 
 from javdb.infra.logging import get_logger
 from javdb.parsing.common import normalise_code
-from javdb.spider.contracts import (
-    get_uncensored_priority,
-    is_uncensored_category,
-)
+from javdb.spider.contracts import is_uncensored_category
 from javdb.spider.magnet_extractor import _parse_size
 from javdb.spider.services.dedup_types import DedupRecord, RcloneEntry
 
@@ -63,7 +60,6 @@ logger = get_logger(__name__)
 
 # Priority aliases — delegated to javdb.spider.contracts
 _is_wuma_category = is_uncensored_category
-_get_wuma_priority = get_uncensored_priority
 
 
 def is_in_rclone_inventory(video_code: str, inventory: Dict[str, List[RcloneEntry]]) -> bool:
@@ -81,7 +77,8 @@ def should_skip_from_rclone(
 
     When dedup is enabled, we never skip purely based on rclone inventory
     because we still want to detect potential upgrades.  When dedup is
-    disabled, we skip if any entry for this code already has 中字.
+    disabled, we skip only when BOTH families (有码 and 无码) already have a
+    中字 copy: a 有码中字 alone must not stop us from fetching 无码中字.
     """
     code = normalise_code(video_code)
     entries = inventory.get(code)
@@ -93,6 +90,7 @@ def should_skip_from_rclone(
         [
             {
                 'video_code': e.video_code,
+                'sensor_category': e.sensor_category,
                 'subtitle_category': e.subtitle_category,
             }
             for e in entries
@@ -105,7 +103,11 @@ def should_skip_from_rclone(
     if enable_dedup:
         return False
 
-    return any(entry.subtitle_category == '中字' for entry in entries)
+    zhongzi = [e for e in entries if e.subtitle_category == '中字']
+    return (
+        any(e.sensor_category == '有码' for e in zhongzi)
+        and any(_is_wuma_category(e.sensor_category) for e in zhongzi)
+    )
 
 
 def check_dedup_upgrade(
@@ -119,9 +121,14 @@ def check_dedup_upgrade(
     ``new_torrent_types`` is a dict like:
         {'subtitle': True, 'hacked_subtitle': False, ...}
 
-    Upgrade rules:
-      - Subtitle upgrade: GDrive has 无字, spider found 中字 torrent
-      - Sensor upgrade: GDrive has 无码破解, spider found 无码 or 无码流出
+    Each code keeps one 中字 copy per family: 有码 and 无码 (any uncensored
+    sensor). Spider torrents map to families as subtitle/no_subtitle -> 有码
+    and hacked_subtitle/hacked_no_subtitle -> 无码破解.
+
+    Upgrade rule (the only one): a new 中字 torrent replaces 无字 entries of
+    its OWN family. A torrent never deletes the other family, and a 无字
+    torrent never deletes anything here (same-category quality upgrades go
+    through ``check_redownload_dedup_upgrade``, which compares sizes).
     """
     rust_records = rust_check_dedup_upgrade(
         video_code,
@@ -157,48 +164,31 @@ def check_dedup_upgrade(
     records: List[DedupRecord] = []
     now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-    has_subtitle = new_torrent_types.get('subtitle', False) or new_torrent_types.get('hacked_subtitle', False)
+    new_youma_zhongzi = bool(new_torrent_types.get('subtitle', False))
+    new_wuma_zhongzi = bool(new_torrent_types.get('hacked_subtitle', False))
 
     for entry in rclone_entries:
-        reason: Optional[str] = None
+        if entry.subtitle_category != '无字':
+            continue
+        if entry.sensor_category == '有码' and new_youma_zhongzi:
+            new_category = '中字'
+        elif _is_wuma_category(entry.sensor_category) and new_wuma_zhongzi:
+            new_category = '中字-破解'
+        else:
+            continue
 
-        # Subtitle upgrade
-        if has_subtitle and entry.subtitle_category == '无字':
-            reason = "Subtitle upgrade (中字 found, replacing 无字)"
-
-        # Sensor upgrade: only relevant within 无码 family
-        if _is_wuma_category(entry.sensor_category):
-            existing_prio = _get_wuma_priority(entry.sensor_category)
-            # Check if the new torrent indicates a higher-priority sensor category
-            # Spider torrent types don't directly encode the sensor category,
-            # but we can infer: non-hacked subtitle/no_subtitle = 无码 or higher
-            if not new_torrent_types.get('hacked_subtitle', False) and not new_torrent_types.get('hacked_no_subtitle', False):
-                inferred_prio = _get_wuma_priority('无码')
-                if inferred_prio > existing_prio:
-                    sensor_reason = f"Sensor upgrade (无码 > {entry.sensor_category})"
-                    reason = f"{reason}; {sensor_reason}" if reason else sensor_reason
-
-        if reason:
-            new_cat_parts = []
-            if new_torrent_types.get('subtitle') or new_torrent_types.get('hacked_subtitle'):
-                new_cat_parts.append('中字')
-            else:
-                new_cat_parts.append('无字')
-            if new_torrent_types.get('hacked_subtitle') or new_torrent_types.get('hacked_no_subtitle'):
-                new_cat_parts.append('破解')
-
-            records.append(DedupRecord(
-                video_code=video_code.upper(),
-                existing_sensor=entry.sensor_category,
-                existing_subtitle=entry.subtitle_category,
-                existing_gdrive_path=entry.folder_path,
-                existing_folder_size=entry.folder_size,
-                new_torrent_category='-'.join(new_cat_parts),
-                deletion_reason=reason,
-                detect_datetime=now_str,
-                is_deleted='False',
-                delete_datetime='',
-            ))
+        records.append(DedupRecord(
+            video_code=video_code.upper(),
+            existing_sensor=entry.sensor_category,
+            existing_subtitle=entry.subtitle_category,
+            existing_gdrive_path=entry.folder_path,
+            existing_folder_size=entry.folder_size,
+            new_torrent_category=new_category,
+            deletion_reason=f"Subtitle upgrade (中字 found, replacing {entry.sensor_category} 无字)",
+            detect_datetime=now_str,
+            is_deleted='False',
+            delete_datetime='',
+        ))
 
     return records
 

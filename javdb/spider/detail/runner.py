@@ -1114,7 +1114,7 @@ def prepare_detail_entries(
             logger.info(
                 f"[{i}/{total_entries}] [Page {page_num}] "
                 f"Skipping {entry['video_code']} - already exists in "
-                "rclone inventory with 中字"
+                "rclone inventory with 中字 in both 有码 and 无码"
             )
             skipped_history += 1
             continue
