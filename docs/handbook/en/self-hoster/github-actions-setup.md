@@ -262,6 +262,22 @@ To verify:
 | `email-notification` | Sends result email, runs alert-and-pause on critical pending alerts |
 | `commit-results` | Commits CSV reports and database files back to the repo |
 
+### Backfill Batches (DailyIngestion dispatch)
+
+A manual `DailyIngestion` dispatch with `backfill_after_id` set runs a **backfill batch** instead of the index scan. It exports zero-torrent movies via `apps.cli.ops.backfill_hrefs` and passes them to the spider with `--href-file`. Everything else is the normal Daily pipeline: same rules, same qBittorrent category, same concurrency group as the cron.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `backfill_after_id` | (empty) | Empty = normal daily run. Otherwise process movies with `MovieHistory.Id` greater than this value; start at `0` |
+| `backfill_limit` | `300` | Movies per batch |
+| `backfill_since` | `2026-09-07` | Only movies updated on/after this date |
+
+How to run it:
+
+- Each run writes its own `Javdb_Backfill_after<ID>_<UTC time>.csv`.
+- The run summary prints the next `backfill_after_id` to use. Dispatch again with that value.
+- Stop when the summary says nothing is left.
+
 ### AdHocIngestion Workflow
 
 Triggered only by **manual dispatch** (workflow_dispatch). Requires a target URL input.

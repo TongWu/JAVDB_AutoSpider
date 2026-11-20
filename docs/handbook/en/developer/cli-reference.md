@@ -41,6 +41,7 @@ Extracts torrent links from javdb.com. Operates in two modes:
 
 - **Daily mode** (default) — scrapes the main index pages for today/yesterday releases.
 - **Ad-hoc mode** — activated by `--url`; scrapes an arbitrary URL (actor page, search query, etc.).
+- **Backfill (href list)** — activated by `--href-file`; skips index pages and processes the listed detail pages under daily rules. See [Backfill](#backfill-href-list).
 
 ### Basic Options
 
@@ -150,6 +151,20 @@ python3 -m apps.cli.spider --max-movies-phase2 5
 # Quick test run with limited pages
 python3 -m apps.cli.spider --start-page 1 --end-page 3 --dry-run
 ```
+
+### Backfill (href list)
+
+`--href-file` skips the index pages and sends every listed movie straight to the detail stage as a phase-1 entry. Daily rules still apply: history filter, rclone filter and dedup. It cannot be combined with `--url`. The file has one movie per line, `<href><TAB><video_code>`. The video code is required, because the rclone filter and dedup look movies up by it; lines without one are skipped. Blank lines and `#` comments are ignored.
+
+`apps.cli.ops.backfill_hrefs` exports one batch of movies that own no TorrentHistory row (for example the 2026-09-07 – 2026-11-19 window, when the detail parser found no magnets). It reads them in `Id` order and prints `count=` and `next_after_id=`; `count=0` means the backfill is done.
+
+```bash
+# Export the first batch, then run it
+python3 -m apps.cli.ops.backfill_hrefs --output hrefs.tsv --after-id 0 --limit 300 --since 2026-09-07
+python3 -m apps.cli.spider --href-file hrefs.tsv --output-file Javdb_Backfill.csv --enable-dedup
+```
+
+In GitHub Actions, dispatch `DailyIngestion.yml` with `backfill_after_id` set instead (see the GitHub Actions setup guide).
 
 ### Complete Examples
 
@@ -1145,6 +1160,7 @@ All arguments accepted by `apps.cli.spider`:
 | `--max-movies-phase1` | int | Limit phase 1 movies (testing) | `None` | `--max-movies-phase1 10` |
 | `--max-movies-phase2` | int | Limit phase 2 movies (testing) | `None` | `--max-movies-phase2 5` |
 | `--no-rclone-filter` | flag | Disable rclone inventory filter (do not skip entries already in rclone inventory) | `False` | `--no-rclone-filter` |
+| `--href-file` | path | Backfill: process the detail pages listed in the file instead of index pages (daily rules; not with `--url`) | `None` | `--href-file hrefs.tsv` |
 | `--disable-all-filters` | flag | Disable all filters (history, rclone inventory, release date) -- process every entry from index | `False` | `--disable-all-filters` |
 | `--enable-dedup` | flag | Enable rclone dedup detection (compare against rclone inventory) | `False` | `--enable-dedup` |
 | `--enable-redownload` | flag | Enable torrent re-download when a same-category torrent is significantly larger | `ENABLE_REDOWNLOAD` config | `--enable-redownload` |

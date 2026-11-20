@@ -260,6 +260,22 @@ GitHub Actions 的 cron 在高负载时可能延迟最多 15 分钟。cron 仅�
 | `email-notification` | 发送结果邮件，对关键 pending 警报运行告警并暂停 |
 | `commit-results` | 将 CSV 报告和数据库文件提交回仓库 |
 
+### 回填批次（手动触发 DailyIngestion）
+
+手动触发 `DailyIngestion` 时如果设置了 `backfill_after_id`，就会运行一个**回填批次**，而不是扫描索引页。它先用 `apps.cli.ops.backfill_hrefs` 导出 0 种子的影片，再通过 `--href-file` 交给爬虫。其余都和平时的 Daily 流水线一样：同样的规则、同样的 qBittorrent 分类，并与定时任务共用同一个并发组。
+
+| 输入 | 默认值 | 含义 |
+|---|---|---|
+| `backfill_after_id` | （空） | 留空 = 正常的每日运行；否则处理 `MovieHistory.Id` 大于该值的影片，从 `0` 开始 |
+| `backfill_limit` | `300` | 每批的影片数量 |
+| `backfill_since` | `2026-09-07` | 只处理在该日期当天或之后更新过的影片 |
+
+运行方式：
+
+- 每次运行都会单独写出 `Javdb_Backfill_after<ID>_<UTC 时间>.csv`。
+- 运行摘要会给出下一批要填的 `backfill_after_id`，用这个值再次手动触发即可。
+- 摘要显示已没有待回填的影片时停止。
+
 ### AdHocIngestion 工作流
 
 仅通过**手动触发**（workflow_dispatch）启动。需要输入目标 URL。

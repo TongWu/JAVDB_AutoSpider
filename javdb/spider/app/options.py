@@ -33,6 +33,7 @@ class SpiderRunOptions:
     sequential: bool = False
     no_rclone_filter: bool = False
     disable_all_filters: bool = False
+    href_file: str | None = None
     cancel_event: Event | None = None
 
 
@@ -65,4 +66,5 @@ def spider_options_from_args(args) -> SpiderRunOptions:
         sequential=bool(getattr(args, "sequential", False)),
         no_rclone_filter=bool(getattr(args, "no_rclone_filter", False)),
         disable_all_filters=bool(getattr(args, "disable_all_filters", False)),
+        href_file=getattr(args, "href_file", None),
     )

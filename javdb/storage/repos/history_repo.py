@@ -873,6 +873,28 @@ class HistoryRepo:
         return int(row["cnt"] if not isinstance(row, dict) else row.get("cnt", 0))
 
     @staticmethod
+    def list_zero_torrent_movies(
+        conn, *, since: str, after_id: int = 0, limit: int = 300,
+    ) -> list[dict]:
+        """Movies touched since ``since`` that own no TorrentHistory row.
+
+        Backfill source for runs whose detail parser yielded no magnets
+        (2026-09-07 .. 2026-11-19). Ordered by ``Id`` so batches advance with
+        an ``after_id`` cursor: a movie the rerun skips (e.g. already on GDrive)
+        still stays zero-torrent, so "still zero" cannot mark progress.
+        """
+        rows = conn.execute(
+            "SELECT m.Id AS Id, m.Href AS Href, m.VideoCode AS VideoCode "
+            "FROM MovieHistory m "
+            "WHERE m.Id > ? "
+            "AND COALESCE(m.DateTimeUpdated, m.DateTimeCreated, '') >= ? "
+            "AND NOT EXISTS (SELECT 1 FROM TorrentHistory t WHERE t.MovieHistoryId = m.Id) "
+            "ORDER BY m.Id LIMIT ?",
+            [int(after_id), since, int(limit)],
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
     def list_pending_movie_writes(conn, session_id: str) -> list[dict]:
         """Return active pending movie-history rows for *session_id*."""
         rows = conn.execute(

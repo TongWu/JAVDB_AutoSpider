@@ -83,6 +83,21 @@ on:
         required: false
         default: '0.30'
         type: string
+      backfill_after_id:
+        description: 'BACKFILL: instead of index pages, process zero-torrent movies with MovieHistory Id > this value (empty = normal daily run). Start at 0; each run prints the next value in its summary.'
+        required: false
+        default: ''
+        type: string
+      backfill_limit:
+        description: 'BACKFILL: movies per batch'
+        required: false
+        default: '300'
+        type: string
+      backfill_since:
+        description: 'BACKFILL: only movies updated on/after this date (YYYY-MM-DD)'
+        required: false
+        default: '2026-09-07'
+        type: string
   # schedule: # DISABLED FOR PUBLIC REPO
     # Run daily at 12:00 UTC (20:00 Beijing Time)
     # - cron: '00 12 * * *'
@@ -452,9 +467,40 @@ jobs:
             fi
           fi
 
+      - name: Export backfill batch
+        id: backfill
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.backfill_after_id != '' }}
+        env:
+          INPUT_BACKFILL_AFTER_ID: ${{ inputs.backfill_after_id }}
+          INPUT_BACKFILL_LIMIT: ${{ inputs.backfill_limit }}
+          INPUT_BACKFILL_SINCE: ${{ inputs.backfill_since }}
+        run: |
+          set -euo pipefail
+          HREF_FILE="$RUNNER_TEMP/backfill-hrefs.tsv"
+          python3 -m apps.cli.ops.backfill_hrefs \
+            --output "$HREF_FILE" \
+            --after-id "$INPUT_BACKFILL_AFTER_ID" \
+            --limit "${INPUT_BACKFILL_LIMIT:-300}" \
+            --since "${INPUT_BACKFILL_SINCE:-2026-09-07}" | tee "$RUNNER_TEMP/backfill.out"
+          echo "href_file=$HREF_FILE" >> "$GITHUB_OUTPUT"
+          COUNT=$(sed -n 's/^count=//p' "$RUNNER_TEMP/backfill.out")
+          NEXT=$(sed -n 's/^next_after_id=//p' "$RUNNER_TEMP/backfill.out")
+          {
+            echo "### Backfill batch"
+            echo "- after_id: \`$INPUT_BACKFILL_AFTER_ID\`, since: \`${INPUT_BACKFILL_SINCE:-2026-09-07}\`"
+            echo "- movies in this batch: **$COUNT**"
+            if [ "$COUNT" = "0" ]; then
+              echo "- ✅ Nothing left to backfill."
+            else
+              echo "- ▶ Next batch: \`backfill_after_id=$NEXT\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Step 1 - Run Spider
         id: spider
         env:
+          BACKFILL_HREF_FILE: ${{ steps.backfill.outputs.href_file }}
+          BACKFILL_AFTER_ID: ${{ inputs.backfill_after_id }}
           INPUT_DISABLE_ALL_FILTERS: ${{ inputs.disable_all_filters }}
           INPUT_ENABLE_RCLONE_FILTER: ${{ inputs.enable_rclone_filter }}
           INPUT_ENABLE_DEDUP: ${{ inputs.enable_dedup }}
@@ -469,6 +515,12 @@ jobs:
           SPIDER_RESULT_JSON="$RUNNER_TEMP/spider-result.json"
           rm -f "$SPIDER_RESULT_JSON"
           SPIDER_CMD+=(--result-json "$SPIDER_RESULT_JSON")
+          if [ -n "$BACKFILL_HREF_FILE" ]; then
+            # Backfill: detail pages from the exported batch, own CSV so the
+            # day's regular Daily report is never overwritten.
+            SPIDER_CMD+=(--href-file "$BACKFILL_HREF_FILE" --output-file "Javdb_Backfill_after${BACKFILL_AFTER_ID}_$(date -u +%Y%m%d%H%M).csv")
+            echo "📦 BACKFILL batch from $BACKFILL_HREF_FILE"
+          fi
           if [ "$INPUT_DISABLE_ALL_FILTERS" = "true" ]; then
             SPIDER_CMD+=(--disable-all-filters)
             echo "⚠️ ALL FILTERS DISABLED: history, rclone inventory, release date filters are all bypassed"

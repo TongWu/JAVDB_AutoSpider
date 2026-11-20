@@ -41,6 +41,7 @@ python3 -m apps.cli.<command> [options]
 
 - **每日模式**（默认）— 抓取主索引页面中今日/昨日发布的内容。
 - **Ad-hoc 模式** — 通过 `--url` 激活；抓取任意 URL（演员页面、搜索查询等）。
+- **回填（href 列表）** — 通过 `--href-file` 激活；跳过索引页，按每日模式的规则直接处理列出的详情页。见[回填](#回填href-列表)。
 
 ### 基本选项
 
@@ -150,6 +151,20 @@ python3 -m apps.cli.spider --max-movies-phase2 5
 # 快速测试运行，限制页面数
 python3 -m apps.cli.spider --start-page 1 --end-page 3 --dry-run
 ```
+
+### 回填（href 列表）
+
+`--href-file` 跳过索引页，把列出的每部影片直接作为 Phase 1 条目交给详情页阶段处理。每日模式的规则照常生效：历史过滤、rclone 过滤和去重。不能与 `--url` 同时使用。文件每行一部影片，格式为 `<href><TAB><video_code>`。番号是必填的，因为 rclone 过滤和去重要靠番号来查找影片；缺少番号的行会被跳过。空行和 `#` 注释会被忽略。
+
+`apps.cli.ops.backfill_hrefs` 导出一批没有任何 TorrentHistory 记录的影片（例如 2026-09-07 – 2026-11-19 期间详情页解析拿不到磁链的那批）。它按 `Id` 顺序读取，并输出 `count=` 和 `next_after_id=`；`count=0` 表示回填已完成。
+
+```bash
+# 导出第一批，然后运行
+python3 -m apps.cli.ops.backfill_hrefs --output hrefs.tsv --after-id 0 --limit 300 --since 2026-09-07
+python3 -m apps.cli.spider --href-file hrefs.tsv --output-file Javdb_Backfill.csv --enable-dedup
+```
+
+在 GitHub Actions 中，改为手动触发 `DailyIngestion.yml` 并设置 `backfill_after_id`（见 GitHub Actions 配置指南）。
 
 ### 完整示例
 
@@ -1083,6 +1098,7 @@ python3 -m apps.cli.ops.config_generator --github-actions
 | `--max-movies-phase1` | 整数 | 限制 Phase 1 电影数量（测试用） | `None` | `--max-movies-phase1 10` |
 | `--max-movies-phase2` | 整数 | 限制 Phase 2 电影数量（测试用） | `None` | `--max-movies-phase2 5` |
 | `--no-rclone-filter` | 标志 | 禁用 rclone 库存过滤（不跳过已在 rclone 库存中的条目） | `False` | `--no-rclone-filter` |
+| `--href-file` | 路径 | 回填：处理文件中列出的详情页而不是索引页（按每日模式规则；不能与 `--url` 同用） | `None` | `--href-file hrefs.tsv` |
 | `--disable-all-filters` | 标志 | 禁用所有过滤器（历史记录、rclone 库存、发布日期）— 处理索引中的每一个条目 | `False` | `--disable-all-filters` |
 | `--enable-dedup` | 标志 | 启用 rclone 去重检测（与 rclone 库存对比） | `False` | `--enable-dedup` |
 | `--enable-redownload` | 标志 | 当同类别种子显著更大时启用重新下载 | `ENABLE_REDOWNLOAD` 配置值 | `--enable-redownload` |

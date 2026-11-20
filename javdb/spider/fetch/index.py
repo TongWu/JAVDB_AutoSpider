@@ -83,6 +83,60 @@ def _empty_index_result(
     }
 
 
+def load_href_file_entries(path: str) -> list[dict]:
+    """Read detail-page entries for an ``--href-file`` (backfill) run.
+
+    One movie per line: ``<href><TAB><video_code>``. ``href`` may be the
+    ``/v/xxx`` path or a full javdb URL; blank lines and ``#`` comments are
+    skipped, duplicates keep their first occurrence. ``video_code`` is
+    required: the rclone filter and dedup look movies up by it before the
+    detail page is fetched, so a line without one is skipped. The entries
+    carry no index tags, so none is treated as a today/yesterday release.
+    """
+    entries: list[dict] = []
+    seen: set[str] = set()
+    with open(path, encoding='utf-8') as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith('#'):
+                continue
+            href, _, video_code = line.partition('\t')
+            href, video_code = href.strip(), video_code.strip()
+            if '://' in href:
+                href = '/' + href.split('://', 1)[1].split('/', 1)[-1]
+            if not href.startswith('/v/') or not video_code or href in seen:
+                logger.warning(
+                    f"[href-file] Skipping line (needs '/v/<id><TAB><video_code>', no duplicates): {line!r}"
+                )
+                continue
+            seen.add(href)
+            entries.append({
+                'href': href,
+                'video_code': video_code,
+                'page': 0,
+                'actor': '',
+                'rate': '',
+                'comment_number': '',
+                'is_today_release': False,
+                'is_yesterday_release': False,
+            })
+    return entries
+
+
+def href_file_index_result(
+    path: str, csv_path: str, use_proxy: bool, use_cf_bypass: bool, end_page: int,
+) -> dict:
+    """Index-stage result for ``--href-file``: no pages are fetched; every
+    listed movie goes to the detail stage as a phase-1 entry."""
+    result = _empty_index_result(csv_path, use_proxy, use_cf_bypass, end_page)
+    result['all_index_results_phase1'] = load_href_file_entries(path)
+    logger.info(
+        f"[href-file] Loaded {len(result['all_index_results_phase1'])} movies from {path}; "
+        "index pages are not fetched"
+    )
+    return result
+
+
 def build_page_scan_policy(
     *, end_page: int, parse_all: bool, custom_url: Optional[str],
     ignore_release_date: bool,

@@ -43,7 +43,7 @@ from javdb.spider.services.dedup_store import load_rclone_inventory
 from javdb.spider.app.cli import parse_arguments, OUTPUT_CSV
 from javdb.spider.app.options import SpiderRunOptions, spider_options_from_args
 from javdb.spider.runtime.sleep import ensure_sleep_runtime, movie_sleep_mgr
-from javdb.spider.fetch.index import fetch_all_index_pages
+from javdb.spider.fetch.index import fetch_all_index_pages, href_file_index_result
 from javdb.spider.fetch.page_scan import POLICY_DERIVED_STOP_REASONS, STOP_FLOOR
 from javdb.spider.detail.parallel_mode import build_parallel_detail_backend
 from javdb.spider.detail.runner import load_content_filter_rules, process_detail_entries
@@ -465,19 +465,24 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
     # Fetch all index pages
     # ======================================================================
     try:
-        idx_result = _fetch_index_for_runtime(
-            runtime=state.get_active_runtime(),
-            session=session, start_page=start_page, end_page=end_page,
-            parse_all=parse_all, phase_mode=phase_mode, custom_url=custom_url,
-            ignore_release_date=ignore_release_date, use_proxy=use_proxy,
-            use_cf_bypass=use_cf_bypass, max_consecutive_empty=max_consecutive_empty,
-            output_csv=output_csv, output_dated_dir=output_dated_dir,
-            csv_path=csv_path, user_specified_output=bool(options.output_file),
-            parsed_movies_history_phase1=parsed_movies_history_phase1,
-            parsed_movies_history_phase2=parsed_movies_history_phase2,
-            use_parallel=use_parallel,
-            cancel_event=options.cancel_event,
-        )
+        if options.href_file:
+            idx_result = href_file_index_result(
+                options.href_file, csv_path, use_proxy, use_cf_bypass, end_page,
+            )
+        else:
+            idx_result = _fetch_index_for_runtime(
+                runtime=state.get_active_runtime(),
+                session=session, start_page=start_page, end_page=end_page,
+                parse_all=parse_all, phase_mode=phase_mode, custom_url=custom_url,
+                ignore_release_date=ignore_release_date, use_proxy=use_proxy,
+                use_cf_bypass=use_cf_bypass, max_consecutive_empty=max_consecutive_empty,
+                output_csv=output_csv, output_dated_dir=output_dated_dir,
+                csv_path=csv_path, user_specified_output=bool(options.output_file),
+                parsed_movies_history_phase1=parsed_movies_history_phase1,
+                parsed_movies_history_phase2=parsed_movies_history_phase2,
+                use_parallel=use_parallel,
+                cancel_event=options.cancel_event,
+            )
     except AdhocLoginFailedError as e:
         logger.error(f"ADHOC SPIDER FAILED: Login failed during index page fetch — {e}")
         logger.error("Aborting spider run. Please check your session cookie or login credentials.")
