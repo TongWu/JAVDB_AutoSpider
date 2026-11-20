@@ -71,6 +71,8 @@ The system follows a strict preference hierarchy within each category:
 
 **Complete collection goal:** Each movie should ideally have both category groups represented (one hacked variant + one subtitle variant).
 
+**Pick within a category:** when several magnets fall into the same category, the best quality wins: highest resolution first (8K > 4K > 2K > 1080p > 720p, the higher of what the tags and the file name indicate), then the largest size, then the newest upload date as a tie-break. A name with any hacked marker (`-U`, `-UC`, `.无码破解`, …) is never counted as `subtitle`/`no_subtitle`, even when it carries a 字幕 tag.
+
 ---
 
 ## Release Date Filtering

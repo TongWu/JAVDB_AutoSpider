@@ -96,8 +96,9 @@ class TestExtractMagnets:
         assert result['no_subtitle'] == 'magnet:?xt=urn:btih:abc1234k'
         assert result['size_no_subtitle'] == '8.5GB'
     
-    def test_sort_by_timestamp_then_size(self):
-        """Test that magnets are sorted by timestamp first, then by size."""
+    def test_larger_preferred_over_newer_at_same_resolution(self):
+        """Best quality first: at equal resolution the larger torrent wins,
+        even when another one was uploaded more recently."""
         magnets = [
             {
                 'href': 'magnet:?xt=urn:btih:older',
@@ -115,9 +116,48 @@ class TestExtractMagnets:
             }
         ]
         result = extract_magnets(magnets, index=1)
-        
-        # Newer timestamp should be preferred even if size is smaller
-        assert result['subtitle'] == 'magnet:?xt=urn:btih:newer'
+
+        assert result['subtitle'] == 'magnet:?xt=urn:btih:older'
+
+    def test_resolution_beats_size(self):
+        magnets = [
+            {'href': 'magnet:?xt=urn:btih:big1080', 'name': 'ABC-123.torrent',
+             'tags': ['高清', '字幕'], 'size': '12GB', 'timestamp': '2024-01-15'},
+            {'href': 'magnet:?xt=urn:btih:small4k', 'name': 'ABC-123-4K.torrent',
+             'tags': ['字幕'], 'size': '8GB', 'timestamp': '2024-01-10'},
+        ]
+        result = extract_magnets(magnets, index=1)
+        assert result['subtitle'] == 'magnet:?xt=urn:btih:small4k'
+
+    def test_generic_hd_tag_does_not_mask_4k_in_name(self):
+        """A 高清 tag means 1080 only when the name says nothing higher."""
+        magnets = [
+            {'href': 'magnet:?xt=urn:btih:big1080', 'name': 'ABC-123.torrent',
+             'tags': ['高清', '字幕'], 'size': '12GB', 'timestamp': '2024-01-15'},
+            {'href': 'magnet:?xt=urn:btih:small4k', 'name': 'ABC-123-4K.torrent',
+             'tags': ['高清', '字幕'], 'size': '8GB', 'timestamp': '2024-01-10'},
+        ]
+        assert extract_magnets(magnets, index=1)['subtitle'] == 'magnet:?xt=urn:btih:small4k'
+
+    def test_newest_breaks_exact_ties(self):
+        magnets = [
+            {'href': 'magnet:?xt=urn:btih:old', 'name': 'ABC-123.torrent',
+             'tags': ['字幕'], 'size': '5GB', 'timestamp': '2024-01-10'},
+            {'href': 'magnet:?xt=urn:btih:new', 'name': 'ABC-123.torrent',
+             'tags': ['字幕'], 'size': '5GB', 'timestamp': '2024-01-15'},
+        ]
+        assert extract_magnets(magnets, index=1)['subtitle'] == 'magnet:?xt=urn:btih:new'
+
+    def test_hacked_name_with_subtitle_tag_is_not_youma_subtitle(self):
+        """'ABC-123-UC' carrying a 字幕 tag is 无码破解中字 only, never 有码中字."""
+        magnets = [
+            {'href': 'magnet:?xt=urn:btih:uc', 'name': 'ABC-123-UC.torrent',
+             'tags': ['字幕'], 'size': '6GB', 'timestamp': '2024-01-15'},
+        ]
+        result = extract_magnets(magnets, index=1)
+        assert result['hacked_subtitle'] == 'magnet:?xt=urn:btih:uc'
+        assert result['subtitle'] == ''
+        assert result['no_subtitle'] == ''
     
     def test_empty_magnets(self):
         """Test with empty magnets list."""

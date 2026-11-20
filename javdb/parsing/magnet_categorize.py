@@ -78,31 +78,24 @@ def categorize(magnets, index=None):
 def infer_resolution(name, tags):
     """Infer video resolution from torrent tags and filename.
 
-    Returns an int (720, 1080, 2560, 3840, 7680) or None.
+    Returns an int (720, 1080, 2560, 3840, 7680) or None. Tags and file name
+    are read independently and the higher value wins, so a generic 高清 tag
+    (1080) cannot mask an explicit "4K" in the file name.
     """
     tag_text = ' '.join(tags) if tags else ''
-    if '8K' in tag_text:
-        return 7680
-    if '4K' in tag_text:
-        return 3840
-    if '2K' in tag_text:
-        return 2560
-    if '高清' in tag_text:
-        return 1080
-
-    if name:
-        low = name.lower()
-        if '8k' in low:
-            return 7680
-        if '4k' in low:
-            return 3840
-        if '2k' in low:
-            return 2560
-        if '1080p' in low or '1080' in low:
-            return 1080
-        if '720p' in low or '720' in low:
-            return 720
-    return None
+    from_tags = next(
+        (res for needle, res in (('8K', 7680), ('4K', 3840), ('2K', 2560), ('高清', 1080))
+         if needle in tag_text),
+        None,
+    )
+    low = (name or '').lower()
+    from_name = next(
+        (res for needle, res in (('8k', 7680), ('4k', 3840), ('2k', 2560), ('1080', 1080), ('720', 720))
+         if needle in low),
+        None,
+    )
+    candidates = [r for r in (from_tags, from_name) if r]
+    return max(candidates) if candidates else None
 
 
 def _parse_size(size_str):
@@ -119,7 +112,24 @@ def _parse_size(size_str):
 
 
 def _sort_key(m):
-    return (m.get('timestamp', ''), _parse_size(m.get('size', '')))
+    """Best-quality-first key (sort with reverse=True): resolution, then size,
+    then the newest upload date as the final tie-break."""
+    return (
+        infer_resolution(m.get('name', ''), m.get('tags', [])) or 0,
+        _parse_size(m.get('size', '')),
+        m.get('timestamp', ''),
+    )
+
+
+def _is_youma_subtitle(m):
+    """有码中字: a subtitle tag and no hacked (无码破解) naming at all.
+
+    Excluding only '.无码破解' let e.g. 'ABC-123-UC.torrent' with a 字幕 tag
+    count as 有码中字 as well as 无码破解中字."""
+    return (
+        any('字幕' in tag or 'Subtitle' in tag for tag in m['tags'])
+        and not any(p in m['name'] for p in _HACKED_PATTERNS_ALL)
+    )
 
 
 # ADR-024 IMP-10: the four production categories, in a stable order.
@@ -146,17 +156,14 @@ def _bucket_magnets(magnets, index=None):
     would categorise them.
 
     Predicates mirror ``_python_categorize`` verbatim:
-    - subtitle: has 字幕/Subtitle tag AND .无码破解 not in name
+    - subtitle: has 字幕/Subtitle tag AND no hacked pattern in name
     - hacked_subtitle: name contains any of -UC/-CU/-C.无码破解/-U-C/-C-U
     - hacked_no_subtitle: name contains -U or .无码破解 (but not hacked_subtitle)
-    - no_subtitle: not subtitle and not any hacked pattern; 4K (4k in name) first
+    - no_subtitle: not subtitle and not any hacked pattern
+    Every bucket is ordered best quality first (``_sort_key``).
     """
-    # --- subtitle (mirrors _python_categorize: exclude only .无码破解) ---
-    subtitle = [
-        m for m in magnets
-        if any('字幕' in tag or 'Subtitle' in tag for tag in m['tags'])
-        and '.无码破解' not in m['name']
-    ]
+    # --- subtitle (mirrors _python_categorize) ---
+    subtitle = [m for m in magnets if _is_youma_subtitle(m)]
     subtitle.sort(key=_sort_key, reverse=True)
 
     # --- hacked (mirrors _python_categorize predicate exactly) ---
@@ -171,21 +178,12 @@ def _bucket_magnets(magnets, index=None):
     hacked_subtitle.sort(key=_sort_key, reverse=True)
     hacked_no_subtitle.sort(key=_sort_key, reverse=True)
 
-    # --- no_subtitle (prefer 4K via '4k' in name.lower(); mirrors _python_categorize) ---
-    k4 = []
-    normal = []
-    for m in magnets:
-        name = m['name']
-        is_subtitle = any('字幕' in tag for tag in m['tags']) and '.无码破解' not in name
-        is_hacked = any(p in name for p in _HACKED_PATTERNS_ALL)
-        if not is_subtitle and not is_hacked:
-            if '4k' in name.lower():
-                k4.append(m)
-            else:
-                normal.append(m)
-    k4.sort(key=_sort_key, reverse=True)
-    normal.sort(key=_sort_key, reverse=True)
-    no_subtitle = k4 + normal
+    # --- no_subtitle (mirrors _python_categorize) ---
+    no_subtitle = [
+        m for m in magnets
+        if not _is_youma_subtitle(m) and not any(p in m['name'] for p in _HACKED_PATTERNS_ALL)
+    ]
+    no_subtitle.sort(key=_sort_key, reverse=True)
 
     return {
         "subtitle": subtitle,
@@ -241,11 +239,7 @@ def _python_categorize(magnets, index=None):
     prefix = f"[{index}]" if index is not None else ""
 
     # --- subtitle ---
-    subtitle_magnets = [
-        m for m in magnets
-        if any('字幕' in tag or 'Subtitle' in tag for tag in m['tags'])
-        and '.无码破解' not in m['name']
-    ]
+    subtitle_magnets = [m for m in magnets if _is_youma_subtitle(m)]
     if subtitle_magnets:
         subtitle_magnets.sort(key=_sort_key, reverse=True)
         best = subtitle_magnets[0]
@@ -282,35 +276,19 @@ def _python_categorize(magnets, index=None):
         result['resolution_hacked_no_subtitle'] = infer_resolution(best['name'], best.get('tags', []))
         logger.debug(f"{prefix} Found hacked_no_subtitle magnet: {best['name']} (size: {best['size']}, time: {best['timestamp']})")
 
-    # --- no_subtitle (prefer 4k) ---
-    k4_magnets = []
-    normal_magnets = []
-    for m in magnets:
-        name = m['name']
-        is_subtitle = any('字幕' in tag for tag in m['tags']) and '.无码破解' not in name
-        is_hacked = any(p in name for p in ('-UC', '-CU', '-C.无码破解', '-U-C', '-C-U', '-U', '.无码破解'))
-        if not is_subtitle and not is_hacked:
-            if '4k' in name.lower():
-                k4_magnets.append(m)
-            else:
-                normal_magnets.append(m)
-
-    if k4_magnets:
-        k4_magnets.sort(key=_sort_key, reverse=True)
-        best = k4_magnets[0]
+    # --- no_subtitle (best quality first; resolution ranks 4K above 1080p) ---
+    no_subtitle_magnets = [
+        m for m in magnets
+        if not _is_youma_subtitle(m) and not any(p in m['name'] for p in _HACKED_PATTERNS_ALL)
+    ]
+    if no_subtitle_magnets:
+        no_subtitle_magnets.sort(key=_sort_key, reverse=True)
+        best = no_subtitle_magnets[0]
         result['no_subtitle'] = best['href']
         result['size_no_subtitle'] = best['size']
         result['file_count_no_subtitle'] = best.get('file_count', 0)
         result['resolution_no_subtitle'] = infer_resolution(best['name'], best.get('tags', []))
-        logger.debug(f"{prefix} Found 4K magnet for no_subtitle: {best['name']} (size: {best['size']}, time: {best['timestamp']})")
-    elif normal_magnets:
-        normal_magnets.sort(key=_sort_key, reverse=True)
-        best = normal_magnets[0]
-        result['no_subtitle'] = best['href']
-        result['size_no_subtitle'] = best['size']
-        result['file_count_no_subtitle'] = best.get('file_count', 0)
-        result['resolution_no_subtitle'] = infer_resolution(best['name'], best.get('tags', []))
-        logger.debug(f"{prefix} Found normal magnet for no_subtitle: {best['name']} (size: {best['size']}, time: {best['timestamp']})")
+        logger.debug(f"{prefix} Found no_subtitle magnet: {best['name']} (size: {best['size']}, time: {best['timestamp']})")
 
     if not any(result[k] for k in ('subtitle', 'hacked_subtitle', 'hacked_no_subtitle', 'no_subtitle')):
         logger.warning(f"{prefix} No suitable magnet found")

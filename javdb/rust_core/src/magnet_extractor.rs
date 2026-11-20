@@ -31,8 +31,30 @@ fn parse_size(size_str: &str) -> f64 {
     }
 }
 
-fn sort_key(m: &MagnetInput) -> (String, i64) {
-    (m.timestamp.clone(), parse_size(&m.size) as i64)
+/// Mirrors Python `infer_resolution`: tags and file name are read independently
+/// and the higher value wins, so a generic 高清 tag cannot mask "4K" in the name.
+fn infer_resolution(name: &str, tags: &[String]) -> u32 {
+    let tag_text = tags.join(" ");
+    let from_tags = [("8K", 7680), ("4K", 3840), ("2K", 2560), ("高清", 1080)]
+        .iter()
+        .find(|(needle, _)| tag_text.contains(needle))
+        .map_or(0, |(_, res)| *res);
+    let low = name.to_lowercase();
+    let from_name = [("8k", 7680), ("4k", 3840), ("2k", 2560), ("1080", 1080), ("720", 720)]
+        .iter()
+        .find(|(needle, _)| low.contains(needle))
+        .map_or(0, |(_, res)| *res);
+    from_tags.max(from_name)
+}
+
+/// Best-quality-first (sorted descending): resolution, then size, then the
+/// newest upload date as the final tie-break. Mirrors Python `_sort_key`.
+fn sort_key(m: &MagnetInput) -> (u32, i64, String) {
+    (
+        infer_resolution(&m.name, &m.tags),
+        parse_size(&m.size) as i64,
+        m.timestamp.clone(),
+    )
 }
 
 fn sort_magnets(magnets: &mut [MagnetInput]) {
@@ -87,7 +109,9 @@ pub fn extract_magnets(magnets: Vec<MagnetInput>) -> HashMap<String, String> {
     // --- subtitle ---
     let mut subtitle_magnets: Vec<MagnetInput> = magnets
         .iter()
-        .filter(|m| has_subtitle_tag(&m.tags) && !m.name.contains(".无码破解"))
+        // 有码中字 excludes every hacked naming, not just ".无码破解": otherwise
+        // e.g. "ABC-123-UC.torrent" with a 字幕 tag lands in both buckets.
+        .filter(|m| has_subtitle_tag(&m.tags) && !is_hacked(&m.name))
         .cloned()
         .collect();
 
@@ -116,29 +140,15 @@ pub fn extract_magnets(magnets: Vec<MagnetInput>) -> HashMap<String, String> {
         result.insert("size_hacked_no_subtitle".into(), best.size);
     }
 
-    // --- no_subtitle (prefer 4k) ---
-    let mut k4: Vec<MagnetInput> = Vec::new();
-    let mut normal: Vec<MagnetInput> = Vec::new();
-
-    for m in &magnets {
-        let is_sub = has_subtitle_tag(&m.tags) && !m.name.contains(".无码破解");
-        if is_sub || is_hacked(&m.name) {
-            continue;
-        }
-        if m.name.to_lowercase().contains("4k") {
-            k4.push(m.clone());
-        } else {
-            normal.push(m.clone());
-        }
-    }
-
-    if let Some(best) = best_from(&mut k4) {
-        result.insert("no_subtitle".into(), best.href);
-        result.insert("size_no_subtitle".into(), best.size);
-    } else if let Some(best) = best_from(&mut normal) {
+    // --- no_subtitle (resolution in sort_key ranks 4K first) ---
+    let mut no_sub: Vec<MagnetInput> = magnets
+        .iter()
+        .filter(|m| !has_subtitle_tag(&m.tags) && !is_hacked(&m.name))
+        .cloned()
+        .collect();
+    if let Some(best) = best_from(&mut no_sub) {
         result.insert("no_subtitle".into(), best.href);
         result.insert("size_no_subtitle".into(), best.size);
     }
-
     result
 }
