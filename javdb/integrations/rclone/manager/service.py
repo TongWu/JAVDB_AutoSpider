@@ -26,7 +26,7 @@ import re
 import csv
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
 from javdb.infra.config import cfg, use_db_storage
@@ -1134,6 +1134,83 @@ def _write_dedup_csv_rows(path: str, rows: List[Dict[str, str]], fieldnames: Lis
         raise
 
 
+# Spider dedup records name the torrent that replaces the old folder; map
+# that to the uploader's AcquisitionOutcome.category. Inventory dedup
+# (weekly duplicates already on GDrive) leaves NewTorrentCategory empty.
+_REPLACEMENT_CATEGORY = {
+    '中字': 'subtitle',
+    '中字-破解': 'hacked_subtitle',
+    'subtitle': 'subtitle',
+    'no_subtitle': 'no_subtitle',
+    'hacked_subtitle': 'hacked_subtitle',
+    'hacked_no_subtitle': 'hacked_no_subtitle',
+}
+
+
+def _replacement_accepted(row: Dict[str, str], repo_factory: Callable) -> bool:
+    """True when *row* may be purged now.
+
+    A spider record replaces the old folder with a new torrent, so the folder
+    may only go once qBittorrent has accepted that torrent (BFR-051: purging
+    first lost folders whose replacement qB rejected). Unknown categories or
+    detect times are held rather than guessed.
+    """
+    new_category = (row.get('NewTorrentCategory', row.get('new_torrent_category')) or '').strip()
+    if not new_category:
+        return True
+    category = _REPLACEMENT_CATEGORY.get(new_category)
+    detected = row.get('DateTimeDetected', row.get('detect_datetime')) or ''
+    try:
+        # Written with naive datetime.now() / chrono::Local on the same runner.
+        since = datetime.strptime(detected, '%Y-%m-%d %H:%M:%S').astimezone(timezone.utc)
+    except ValueError:
+        return False
+    if not category:
+        return False
+    video_code = row.get('VideoCode', row.get('video_code')) or ''
+    return repo_factory().has_accepted_since(
+        video_code, category, since.strftime('%Y-%m-%dT%H:%M:%S'),
+    )
+
+
+def _filter_accepted_replacements(pending: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Drop pending rows whose replacement torrent qB has not accepted yet.
+
+    Held rows stay pending in the DB and are re-checked on the next run.
+    """
+    from contextlib import ExitStack
+    from javdb.ops.reconcile.persistence import open_outcome_repo
+
+    ready: List[Dict[str, str]] = []
+    held = 0
+    with ExitStack() as stack:
+        repo = None
+
+        def repo_factory():
+            nonlocal repo
+            if repo is None:
+                repo = stack.enter_context(open_outcome_repo())
+            return repo
+
+        for row in pending:
+            try:
+                ok = _replacement_accepted(row, repo_factory)
+            except Exception as e:
+                logger.warning("Replacement check failed, holding %s: %s",
+                               row.get('VideoCode', row.get('video_code', '?')), e)
+                ok = False
+            if ok:
+                ready.append(row)
+            else:
+                held += 1
+    if held:
+        logger.info(
+            "Held %s dedup record(s): replacement torrent not yet accepted by qBittorrent",
+            held,
+        )
+    return ready
+
+
 def _execute_dedup_purge(
     dedup_csv: str,
     dry_run: bool = False,
@@ -1242,14 +1319,14 @@ def _execute_dedup_purge(
     drive_name = get_configured_drive_name()
     root = get_configured_root_folder()
 
-    unique_paths: Dict[str, bool] = {}
+    unique_paths: Dict[str, List[Dict[str, str]]] = {}
     for row in pending:
         folder_path = row.get('ExistingGdrivePath', row.get('existing_gdrive_path', ''))
         if not folder_path:
             logger.warning(f"Skipping record with empty path: {row.get('VideoCode', row.get('video_code', '?'))}")
             skip_count += 1
             continue
-        unique_paths.setdefault(folder_path, True)
+        unique_paths.setdefault(folder_path, []).append(row)
 
     _assert_remote_drive_resolved(
         drive_name, unique_paths.keys(), context='dedup execute',
@@ -1282,6 +1359,14 @@ def _execute_dedup_purge(
                 )
                 break
             next_renew_at = time.monotonic() + DEDUP_LEASE_RENEW_INTERVAL_SECONDS
+        # Checked right before deleting, so a replacement reconcile marked
+        # 'failed' mid-run is caught. Every pending row for the path must
+        # pass: one unaccepted row keeps the folder and all its rows pending.
+        # Inventory rows pass without a lookup.
+        path_rows = unique_paths[folder_path]
+        if len(_filter_accepted_replacements(path_rows)) != len(path_rows):
+            skip_count += 1
+            continue
         full_path = to_full_remote_path(folder_path, drive=drive_name, root=root)
         ok = rclone_purge(full_path, dry_run=dry_run)
         if ok:
@@ -1317,7 +1402,7 @@ def _execute_dedup_purge(
     logger.info("=" * 60)
     logger.info("DEDUP EXECUTOR COMPLETE")
     logger.info(f"Pending rows: {len(pending)}, unique paths: {total_unique}")
-    logger.info(f"Purged: {success_count}, failed: {fail_count}, skipped (empty path): {skip_count}")
+    logger.info(f"Purged: {success_count}, failed: {fail_count}, skipped (empty path or held): {skip_count}")
     logger.info("=" * 60)
 
     if lease_lost and from_file_only:

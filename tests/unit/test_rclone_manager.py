@@ -1313,7 +1313,7 @@ class TestExecuteMode:
     def test_dry_run_does_not_update_csv(self, mock_run, _mock_dn, tmp_path):
         mock_run.return_value = MagicMock(returncode=0)
         path = str(tmp_path / 'dedup.csv')
-        r = DedupRecord('A-001', 's', 'sub', '/p', 100, 'cat', 'r', 't', 'False', '')
+        r = DedupRecord('A-001', 's', 'sub', '/p', 100, '', 'r', 't', 'False', '')
         append_dedup_record(path, r)
 
         result = run_execute_from_csv(path, dry_run=True)
@@ -1333,7 +1333,7 @@ class TestExecuteMode:
     def test_run_execute_live(self, mock_run, mock_export, _mock_dn, tmp_path):
         mock_run.return_value = MagicMock(returncode=0)
         path = str(tmp_path / 'dedup.csv')
-        r = DedupRecord('A-001', 's', 'sub', '/test/path', 100, 'cat', 'r', 't', 'False', '')
+        r = DedupRecord('A-001', 's', 'sub', '/test/path', 100, '', 'r', 't', 'False', '')
         append_dedup_record(path, r)
 
         result = run_execute_from_csv(path, dry_run=False)
@@ -1362,7 +1362,7 @@ class TestExecuteMode:
         r = DedupRecord(
             'A-001', 's', 'sub',
             '剧集/不可以色色/JAV-Sync/2012/Actor/A-001 [有码-无字]',
-            100, 'cat', 'r', 't', 'False', '',
+            100, '', 'r', 't', 'False', '',
         )
         append_dedup_record(path, r)
 
@@ -1386,7 +1386,7 @@ class TestExecuteMode:
         r = DedupRecord(
             'A-001', 's', 'sub',
             'gdrive:剧集/不可以色色/JAV-Sync/2012/Actor/A-001 [有码-无字]',
-            100, 'cat', 'r', 't', 'False', '',
+            100, '', 'r', 't', 'False', '',
         )
         append_dedup_record(path, r)
 

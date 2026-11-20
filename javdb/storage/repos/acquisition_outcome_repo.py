@@ -177,3 +177,19 @@ class AcquisitionOutcomeRepo:
         params = [[landed_at, landed_at, landed_at, landed_at, h] for h in qb_hashes]
         self._conn.executemany(self._MARK_IN_LIBRARY_SQL, params)
         return len(params)
+
+    def has_accepted_since(self, video_code: str, category: str, since: str) -> bool:
+        """True when qB accepted a *category* torrent for *video_code* at or after *since*.
+
+        *since* is a UTC ``YYYY-MM-DDTHH:MM:SS`` string. ``queued_at`` carries
+        fractional seconds and a ``Z`` suffix, so a prefix-length *since*
+        compares <= any timestamp in the same second. A row that later went
+        'failed' does not count: the replacement never arrived.
+        """
+        row = self._conn.execute(
+            "SELECT 1 FROM AcquisitionOutcome "
+            "WHERE UPPER(video_code) = UPPER(?) AND category = ? "
+            "AND state != 'failed' AND queued_at >= ? LIMIT 1",
+            [video_code, category, since],
+        ).fetchone()
+        return row is not None

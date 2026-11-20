@@ -71,13 +71,13 @@
      WHERE t.MagnetUri LIKE 'ed2k:%';
      ```
   2. Apply `2026_11_20_delete_ed2k_torrent_history.sql` to `javdb-history`.
-  3. Write the export as `<href>\t<video_code>` lines and run `python3 -m apps.cli.spider --href-file <file>`, then upload as usual. This re-picks the cleared categories from real magnets. Leave dedup off here, because dedup still deletes before qBittorrent accepts the replacement (see the item below).
+  3. Write the export as `<href>\t<video_code>` lines and run `python3 -m apps.cli.spider --href-file <file>`, then upload as usual. This re-picks the cleared categories from real magnets. Leave dedup off here: the goal is only to restore the cleared categories, not to replace existing folders.
   4. Check the uploader log of that run for `Failed to add torrent` / `Error adding torrent` lines. Pending history writes are committed even when qBittorrent rejects the add (see the item below), so each rejected magnet is now in `TorrentHistory` and would block a retry of its category.
      - The log line names only the title, `<video_code> [<label>]`. Take the magnet from the CSV that run wrote: the row with that `video_code`, column `hacked_subtitle` / `hacked_no_subtitle` / `subtitle` / `no_subtitle` for label `Hacked+Subtitle` / `Hacked-NoSubtitle` / `Subtitle` / `NoSubtitle`.
      - Delete exactly that row: `DELETE FROM TorrentHistory WHERE MagnetUri = '<magnet from the CSV>';`.
      - Repeat steps 3–4 for those movies until a run logs no rejected adds. A movie still rejected after a retry goes on an explicit not-recovered list in this BFR instead of being retried forever.
      - Finally compare the run logs against the export: every movie should be processed, skipped with a reason, or on the not-recovered list.
-- [ ] Make dedup deletions wait until the replacement torrent is actually accepted by qBittorrent. Today a folder is purged even when its replacement fails to add.
+- [x] Make dedup deletions wait until the replacement torrent is actually accepted by qBittorrent (#331: the executor purges a spider dedup record only once `AcquisitionOutcome` shows qB queued its replacement after detection).
 - [ ] Commit `TorrentHistory` only for torrents qBittorrent accepted. Today `PendingTorrentHistoryWrites` rows are committed at session end whether or not the add succeeded, so a rejected magnet blocks its category on later runs.
 - [ ] Run the backfill batches (`DailyIngestion` with `backfill_after_id=0`, 300 per batch) until the summary reports nothing left.
 - [ ] Alert when a run finds movies but extracts zero torrents, instead of reporting success.

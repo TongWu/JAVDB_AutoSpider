@@ -30,7 +30,7 @@ KEY = "lock:test_dedup_execute"
 def _pending_record(path, video_code='A-001', folder='/test/path'):
     """Persist one pending dedup record and return the CSV path."""
     append_dedup_record(
-        path, DedupRecord(video_code, 's', 'sub', folder, 100, 'cat', 'r', 't', 'False', ''),
+        path, DedupRecord(video_code, 's', 'sub', folder, 100, '', 'r', 't', 'False', ''),
     )
     return path
 
@@ -52,7 +52,7 @@ def _write_dedup_csv_file(path, folders):
         writer.writeheader()
         for i, folder in enumerate(folders):
             writer.writerow(DedupRecord(
-                f'A-{i:03d}', 's', 'sub', folder, 100, 'cat', 'r', 't', 'False', '',
+                f'A-{i:03d}', 's', 'sub', folder, 100, '', 'r', 't', 'False', '',
             )._asdict())
     return path
 
