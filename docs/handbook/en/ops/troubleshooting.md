@@ -37,6 +37,10 @@ Common issues and their solutions for JAVDB AutoSpider.
 - Expected when every index entry was filtered out (already in history, already in rclone inventory, or a release-date skip). The run reports `parsed 0` and is not a failure.
 - The spider always materialises the CSV it reports downstream, so the uploader sees an empty-but-valid file and exits cleanly with "No torrent links found in CSV file".
 
+**Spider fails with "Parsed N detail pages but none had a magnet row"**
+- The run parsed at least 10 detail pages and found no magnet on any of them. That points to a JavDB markup change, not to a quiet day, so the run exits non-zero instead of reporting success (BFR-051).
+- Fetch one detail page and compare its magnet list markup with `javdb/parsing/fallback/detail_parser.py` and the Rust parser.
+
 ## qBittorrent Issues
 
 **Cannot connect to qBittorrent**

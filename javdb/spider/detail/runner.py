@@ -742,6 +742,8 @@ def process_detail_entries(
             'failed': 0,
             'failed_movies': [],
             'no_new_torrents': 0,
+            'details_parsed': 0,
+            'details_with_magnets': 0,
             'use_proxy': runtime_state.use_proxy,
             'use_cf_bypass': runtime_state.use_cf_bypass,
         }
@@ -760,6 +762,10 @@ def process_detail_entries(
     failed = 0
     failed_movies: list = []
     no_new_torrents = 0
+    # Parser health: a run where every parsed detail page yields zero magnet
+    # rows means the page markup changed (BFR-051), not that nothing is new.
+    details_parsed = 0
+    details_with_magnets = 0
     previous_runtime_state = runtime_state
 
     # ADR-024 IMP-10: open ONE probe repo for the run (gated; no-op when disabled).
@@ -892,6 +898,9 @@ def process_detail_entries(
                     continue
 
             magnet_links = data['magnet_links']
+            details_parsed += 1
+            if getattr(movie_detail, 'magnets', None) or any((magnet_links or {}).values()):
+                details_with_magnets += 1
             outcome = persist_parsed_detail_result(
                 entry=entry,
                 phase=phase,
@@ -1033,6 +1042,8 @@ def process_detail_entries(
         'failed': failed,
         'failed_movies': failed_movies,
         'no_new_torrents': no_new_torrents,
+        'details_parsed': details_parsed,
+        'details_with_magnets': details_with_magnets,
         'use_proxy': runtime_state.use_proxy,
         'use_cf_bypass': runtime_state.use_cf_bypass,
     }

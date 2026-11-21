@@ -80,7 +80,7 @@
 - [x] 让去重删除等到替代种子真正被 qBittorrent 接受之后再执行（#331：只有 `AcquisitionOutcome` 显示 qB 在检测之后已接受替代种子，执行器才会删除爬虫产生的去重记录）。
 - [ ] 只为 qBittorrent 已接受的种子提交 `TorrentHistory`。目前 `PendingTorrentHistoryWrites` 的行在会话结束时无论添加是否成功都会提交，被拒绝的磁链会在之后的运行中挡住它的类别。
 - [ ] 运行回填批次（`DailyIngestion`，`backfill_after_id=0`，每批 300 部），直到摘要显示已无剩余。
-- [ ] 当一次运行找到了影片却提取到 0 个种子时告警，而不是报告成功。
+- [x] 当一次运行找到了影片却提取到 0 个种子时告警，而不是报告成功：爬虫在解析至少 10 个详情页且没有任何页面有磁链时，以非零状态退出。
 - [ ] 配置 `SENTINEL_CANARY_ANCHORS`，让网站结构监测能发现页面结构变化。
 - [ ] 修正 `CAPTCHA_MODEL`：服务端返回 `Model qwen-vl-ocr does not exist`。
 - [ ] 排查为什么 13 个代理中有 12 个在登录提交时被 Cloudflare 403（只有 Milan-ARM1 能通过）。

@@ -58,6 +58,15 @@ from javdb.spider.app.result import (
 )
 
 logger = get_logger(__name__)
+
+# A run that parses at least this many detail pages without a single magnet
+# row fails instead of reporting success (BFR-051: 74 silent days).
+ZERO_MAGNET_ALERT_MIN_DETAILS = 10
+
+
+def _is_zero_magnet_run(details_parsed: int, details_with_magnets: int) -> bool:
+    return details_parsed >= ZERO_MAGNET_ALERT_MIN_DETAILS and details_with_magnets == 0
+
 _load_content_filter_rules = load_content_filter_rules
 
 
@@ -459,6 +468,8 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
     failed_count = 0
     failed_movies_list = []
     no_new_torrents_count = 0
+    details_parsed_count = 0
+    details_with_magnets_count = 0
     total_entries_phase1 = 0
 
     # ======================================================================
@@ -769,6 +780,8 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         failed_count += p1_result['failed']
         failed_movies_list.extend(p1_result.get('failed_movies', []))
         no_new_torrents_count += p1_result['no_new_torrents']
+        details_parsed_count += p1_result.get('details_parsed', 0)
+        details_with_magnets_count += p1_result.get('details_with_magnets', 0)
 
         if _cancel_requested(options):
             logger.info("Spider run cancelled after Phase 1")
@@ -843,6 +856,8 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         failed_count += p2_result['failed']
         failed_movies_list.extend(p2_result.get('failed_movies', []))
         no_new_torrents_count += p2_result['no_new_torrents']
+        details_parsed_count += p2_result.get('details_parsed', 0)
+        details_with_magnets_count += p2_result.get('details_with_magnets', 0)
 
         if _cancel_requested(options):
             logger.info("Spider run cancelled after Phase 2")
@@ -872,6 +887,14 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         any_proxy_banned_phase2=any_proxy_banned_phase2,
         dedup_csv_path=dedup_csv_path if enable_dedup else None,
     )
+
+    zero_magnets = _is_zero_magnet_run(details_parsed_count, details_with_magnets_count)
+    if zero_magnets:
+        logger.error(
+            "Parsed %d detail pages but none had a magnet row: the detail-page "
+            "markup has likely changed (BFR-051). Failing the run so it alerts.",
+            details_parsed_count,
+        )
 
     # Save spider stats and end_page to SQLite (when session exists)
     if _session_id is not None:
@@ -920,16 +943,18 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
 
         print(f"SPIDER_SESSION_ID={_session_id}")
 
-        # Phase-1 ADR-008 — flush a `committed` status now so the dashboard
-        # reflects the successful run even if the process exits before the
-        # next heartbeat tick. Idempotent on session_id.
+        # Phase-1 ADR-008 — flush the final status now so the dashboard
+        # reflects the run even if the process exits before the next
+        # heartbeat tick. Idempotent on session_id. A zero-magnet run exits
+        # non-zero below, so the coordinator must see it as failed too.
         try:
             from javdb.spider.runtime import state as _runtime_state
             _runtime_state.set_active_runner_session(
                 session_id=str(_session_id),
-                status="committed",
+                status="failed" if zero_magnets else "committed",
                 write_mode=str(effective_write_mode or "unknown"),
                 report_type=str(report_type or ""),
+                failure_reason="zero_magnets_extracted" if zero_magnets else None,
                 flush_immediately=True,
             )
         except Exception:
@@ -954,8 +979,8 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         page_range=page_range,
         started_at=started_at,
         finished_at=utc_now_iso(),
-        exit_code=0,
-        failure_reason=None,
+        exit_code=1 if zero_magnets else 0,
+        failure_reason="zero_magnets_extracted" if zero_magnets else None,
     )
 
     from_pipeline = options.from_pipeline

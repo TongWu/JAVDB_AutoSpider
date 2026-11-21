@@ -37,6 +37,10 @@ JAVDB AutoSpider 的常见问题及解决方案。
 - 当所有索引条目都被过滤掉（已在历史记录中、已在 rclone 清单中，或被发行日期规则跳过）时属于预期行为。该次运行报告 `parsed 0`，不算失败。
 - 爬虫始终会实际生成它向下游上报的那个 CSV，因此上传器会读到一个内容为空但格式合法的文件，并以"No torrent links found in CSV file"正常退出。
 
+**爬虫失败并提示 "Parsed N detail pages but none had a magnet row"**
+- 这次运行解析了至少 10 个详情页，却没有一个页面有磁链。这通常说明 JavDB 改了页面结构，而不是当天没有新内容，所以运行会以非零状态退出，而不是报告成功（BFR-051）。
+- 抓取一个详情页，把它的磁链列表结构与 `javdb/parsing/fallback/detail_parser.py` 和 Rust 解析器对照。
+
 ## qBittorrent 问题
 
 **无法连接到 qBittorrent**

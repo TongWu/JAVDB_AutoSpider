@@ -80,7 +80,7 @@
 - [x] Make dedup deletions wait until the replacement torrent is actually accepted by qBittorrent (#331: the executor purges a spider dedup record only once `AcquisitionOutcome` shows qB queued its replacement after detection).
 - [ ] Commit `TorrentHistory` only for torrents qBittorrent accepted. Today `PendingTorrentHistoryWrites` rows are committed at session end whether or not the add succeeded, so a rejected magnet blocks its category on later runs.
 - [ ] Run the backfill batches (`DailyIngestion` with `backfill_after_id=0`, 300 per batch) until the summary reports nothing left.
-- [ ] Alert when a run finds movies but extracts zero torrents, instead of reporting success.
+- [x] Alert when a run finds movies but extracts zero torrents, instead of reporting success: the spider now exits non-zero when it parses at least 10 detail pages and none has a magnet row.
 - [ ] Configure `SENTINEL_CANARY_ANCHORS` so the site-contract sentinel detects markup changes.
 - [ ] Fix `CAPTCHA_MODEL`: the provider replies `Model qwen-vl-ocr does not exist`.
 - [ ] Investigate why 12 of 13 proxies get a Cloudflare 403 on the login POST (only Milan-ARM1 passes).
