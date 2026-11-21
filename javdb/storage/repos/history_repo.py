@@ -943,6 +943,21 @@ class HistoryRepo:
         return int(cur.rowcount or 0)
 
     @staticmethod
+    def drop_pending_torrent_write(conn, session_id: str, category: str, magnet_uri: str) -> int:
+        """Drop one staged torrent row whose qBittorrent add was rejected.
+
+        Without this the session commit would record the magnet as
+        downloaded and block that category on later runs (BFR-051).
+        """
+        cur = conn.execute(
+            "DELETE FROM PendingTorrentHistoryWrites "
+            "WHERE SessionId = ? AND Category = ? AND MagnetUri = ? "
+            "AND ApplyState = 'pending'",
+            [session_id, category, magnet_uri],
+        )
+        return int(cur.rowcount or 0)
+
+    @staticmethod
     def delete_pending_torrent_writes(conn, session_id: str) -> int:
         """Delete D1 orphan pending torrent-history rows for *session_id*."""
         cur = conn.execute(

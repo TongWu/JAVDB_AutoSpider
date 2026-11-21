@@ -373,6 +373,33 @@ def _wrap_session_as_client(session, use_proxy=False):
     )
 
 
+def _accept_key(torrent: dict) -> tuple:
+    # Same info-hash with different dn/tracker params is the same torrent to qB.
+    return (torrent['type'], extract_hash_from_magnet(torrent['magnet']) or torrent['magnet'])
+
+
+def _drop_rejected_history(torrent: dict, session_id: str | None) -> None:
+    """Unstage the history row of a torrent qBittorrent did not accept.
+
+    The spider stages every pick before upload; the session commit would
+    otherwise record a rejected magnet as downloaded (BFR-051).
+    """
+    if not session_id:
+        return
+    try:
+        from javdb.storage.db import HISTORY_DB_PATH, get_db
+        from javdb.storage.repos.history_repo import HistoryRepo
+        with get_db(HISTORY_DB_PATH) as conn:
+            dropped = HistoryRepo.drop_pending_torrent_write(
+                conn, session_id, torrent['type'], torrent['magnet'])
+        logger.info("Unstaged history for rejected torrent %s (%s row)",
+                    torrent['title'], dropped)
+    except Exception:
+        logger.warning("Could not unstage history for rejected torrent %s; "
+                       "it will be recorded as downloaded",
+                       torrent['title'], exc_info=True)
+
+
 def _record_queued_acquisition(torrent: dict, session_id: str | None) -> None:
     """Best-effort queued instrumentation after a successful qB add."""
     _record_acquisition_queued(torrent, session_id)
@@ -705,11 +732,18 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
 
         logger.info(f"Starting to add {total_torrents} torrents to qBittorrent...")
 
+        # (category, info-hash) qB accepted or already had, and the adds that
+        # failed; a failure is only unstaged once the whole loop shows the
+        # same magnet was never accepted (a retry or a duplicate row may win).
+        accepted_keys: set = set()
+        failed_torrents: list = []
+
         for i, torrent in enumerate(torrents, 1):
             # Check if torrent already exists in qBittorrent
             if is_torrent_exists(torrent['magnet'], existing_hashes):
                 logger.info(f"[{i}/{total_torrents}] Skipping (already in qBittorrent): {torrent['title']}")
                 duplicate_count += 1
+                accepted_keys.add(_accept_key(torrent))
                 continue
 
             logger.info(f"[{i}/{total_torrents}] Adding: {torrent['title']}")
@@ -717,6 +751,7 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
             success = add_torrent_to_qbittorrent(session, torrent['magnet'], torrent['title'], mode, use_proxy, category_override)
 
             if success:
+                accepted_keys.add(_accept_key(torrent))
                 if torrent['type'] == 'hacked_subtitle':
                     hacked_subtitle_count += 1
                 elif torrent['type'] == 'hacked_no_subtitle':
@@ -746,9 +781,18 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
                 )
             else:
                 failed_count += 1
+                failed_torrents.append(torrent)
 
             # Small delay between additions
             time.sleep(DELAY_BETWEEN_ADDITIONS)
+
+        unstaged: set = set()
+        for torrent in failed_torrents:
+            # Accepted by info-hash, but the DELETE matches the exact URI.
+            uri_key = (torrent['type'], torrent['magnet'])
+            if _accept_key(torrent) not in accepted_keys and uri_key not in unstaged:
+                unstaged.add(uri_key)
+                _drop_rejected_history(torrent, options.session_id)
 
         # Generate summary
         successfully_added = hacked_subtitle_count + hacked_no_subtitle_count + subtitle_count + no_subtitle_count
