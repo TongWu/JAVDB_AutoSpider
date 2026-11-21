@@ -74,8 +74,9 @@ def test_href_file_entries(tmp_path):
         encoding="utf-8",
     )
     entries = load_href_file_entries(str(f))
-    # /v/nocode is skipped: without a code the rclone filter and dedup can't run.
-    assert [(e["href"], e["video_code"]) for e in entries] == [("/v/aaa", "ABC-001"), ("/v/bbb", "ABC-002")]
+    # /v/nocode is kept with an empty code; the detail runner fills it from the page.
+    assert [(e["href"], e["video_code"]) for e in entries] == [
+        ("/v/aaa", "ABC-001"), ("/v/bbb", "ABC-002"), ("/v/nocode", "")]
     assert all(not e["is_yesterday_release"] and not e["is_today_release"] for e in entries)
 
 

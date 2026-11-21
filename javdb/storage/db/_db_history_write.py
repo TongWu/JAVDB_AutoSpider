@@ -543,6 +543,7 @@ def db_batch_update_last_visited(
     db_path: Optional[str] = None,
     *,
     session_id: Any,
+    video_codes: Optional[Dict[str, str]] = None,
 ) -> int:
     """Update DateTimeVisited for a batch of hrefs.
 
@@ -584,17 +585,16 @@ def db_batch_update_last_visited(
         if not unique_hrefs:
             return 0
         for href in unique_hrefs:
-            db_stage_history_write(
-                sid,
-                _KIND_MOVIE,
-                {
-                    "Href": href,
-                    "DateTimeVisited": (
-                        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    ),
-                },
-                db_path=db_path,
-            )
+            payload = {
+                "Href": href,
+                "DateTimeVisited": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            # A visit-only stage creates the MovieHistory row when the movie
+            # has no new torrents; without the code that row had VideoCode ''.
+            code = (video_codes or {}).get(href)
+            if code:
+                payload["VideoCode"] = code
+            db_stage_history_write(sid, _KIND_MOVIE, payload, db_path=db_path)
         return len(unique_hrefs)
     base_url = cfg('BASE_URL', 'https://javdb.com')
     lookup_hrefs: List[str] = []

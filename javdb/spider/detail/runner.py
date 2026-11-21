@@ -757,7 +757,7 @@ def process_detail_entries(
     )
 
     phase_rows: list = []
-    visited_hrefs: set = set()
+    visited_hrefs: dict = {}  # href -> video_code, so visit-only stages carry it
     actor_updates: List[tuple] = []
     failed = 0
     failed_movies: list = []
@@ -925,12 +925,13 @@ def process_detail_entries(
                 magnet_links=magnet_links,
                 movie_detail=movie_detail,
                 session_id=session_id,
+                rclone_filter=rclone_filter,
             )
             skipped_history += outcome.skipped_history
             no_new_torrents += outcome.no_new_torrents
 
             if outcome.visited_href:
-                visited_hrefs.add(outcome.visited_href)
+                visited_hrefs[outcome.visited_href] = entry.get('video_code') or ''
             if outcome.actor_update:
                 actor_updates.append(outcome.actor_update)
             if outcome.row is not None:
@@ -1202,6 +1203,7 @@ def persist_parsed_detail_result(
     magnet_links: Optional[dict] = None,
     movie_detail: Optional[object] = None,
     session_id: Optional[str] = None,
+    rclone_filter: bool = False,
 ) -> DetailPersistOutcome:
     """Build ingestion plan, write outputs, and return outcome metadata.
 
@@ -1211,6 +1213,20 @@ def persist_parsed_detail_result(
     """
 
     href = entry['href']
+    if not entry.get('video_code') and getattr(movie_detail, 'video_code', ''):
+        # --href-file entry without a code: the pre-fetch rclone check could
+        # not run, so take the code from the detail page and run it now.
+        entry['video_code'] = movie_detail.video_code
+        if (
+            rclone_filter
+            and rclone_inventory
+            and should_skip_from_rclone(entry['video_code'], rclone_inventory, enable_dedup)
+        ):
+            logger.info(
+                f"[{entry_index}] Skipping {entry['video_code']} - already exists in "
+                "rclone inventory with 中字 in both 有码 and 无码"
+            )
+            return DetailPersistOutcome(status='skipped', skipped_history=1, visited_href=href)
     video_code = entry['video_code']
     page_num = entry['page']
     actor_info = actor_info or ''
@@ -1353,7 +1369,7 @@ def finalize_detail_phase(
     use_history_for_saving: bool,
     dry_run: bool,
     history_file: str,
-    visited_hrefs: set,
+    visited_hrefs: dict,
     actor_updates: list,
     session_id: Optional[str],
 ) -> None:

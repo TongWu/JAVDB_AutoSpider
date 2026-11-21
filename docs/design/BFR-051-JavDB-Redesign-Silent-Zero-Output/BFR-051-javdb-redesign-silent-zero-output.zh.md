@@ -48,6 +48,7 @@
 | 选种 | #328 | 按分辨率 > 体积 > 日期排序；`-UC` 这类命名不再被归入有码中字 |
 | 回填 | #329 | `apps.cli.ops.backfill_hrefs` + spider `--href-file` + `DailyIngestion` 的 `backfill_*` 输入 |
 | ed2k 条目 | （后续 PR） | 详情页还会列出 `ed2k://` 条目；两个解析器现在只保留 `magnet:` 链接；`2026_11_20_delete_ed2k_torrent_history.sql` 删除 Daily #393 写入 TorrentHistory 的 ed2k 记录 |
+| VideoCode 为空 | （后续 PR） | 被访问但没有新种子的影片只会写入一条"仅访问"的待提交记录，而这条记录不带 `VideoCode`，所以提交时新建的 MovieHistory 行 `VideoCode=''`。现在访问记录会带上番号。`--href-file` 允许不带番号的行：详情页运行器从详情页取番号，在抓取之后再做 rclone 过滤，访问记录再把番号写回 D1 |
 
 ## 副作用
 
@@ -56,6 +57,7 @@
   - qBittorrent 以 HTTP 409 拒绝了全部 70 个。
   - 替代品是 ed2k 的"重新下载升级"删除了 **7 个目录**：ABF-120 有码-无字、SSIS-349 无码破解-无字，以及 MXGS-346 / RKI-736 / SSNI-319 / IPTD-607 / REAL-799 的有码-无字。
 
+- **第一批回填（2026-11-21）跳过了 300 部中的 191 部：**它们的 MovieHistory 行 `VideoCode` 为空（见"VideoCode 为空"修复），而当时 `--href-file` 要求必须有番号。修复后从 `backfill_after_id=0` 重新跑回填批次；这一批已恢复的 109 部现在有 TorrentHistory 记录，不会再被导出。
 - 爬虫时的去重不再跨家族删除。过去作为错误 "Sensor upgrade" 规则副作用顺带完成的清理，现在只由每周的目录去重完成。
 - 选种从"最新"改为"画质最好"。重新下载的阈值比较的是旧规则下记录在历史里的体积。
 

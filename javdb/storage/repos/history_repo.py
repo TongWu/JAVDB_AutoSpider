@@ -509,13 +509,17 @@ class HistoryRepo:
         from javdb.storage.db._db_reports import db_pending_session_stats
         return db_pending_session_stats(session_id, db_path=self._db_path)
 
-    def batch_update_last_visited(self, hrefs: List[str]) -> int:
+    def batch_update_last_visited(
+        self, hrefs: List[str], video_codes: Optional[dict] = None,
+    ) -> int:
         """Bump LastVisited on each href; staging-aware under pending mode."""
         from javdb.storage.db._db_history_write import db_batch_update_last_visited
+        kwargs = {"video_codes": video_codes} if video_codes else {}
         return db_batch_update_last_visited(
             hrefs,
             db_path=self._db_path,
             session_id=self._require_session(),
+            **kwargs,
         )
 
     def batch_update_movie_actors(

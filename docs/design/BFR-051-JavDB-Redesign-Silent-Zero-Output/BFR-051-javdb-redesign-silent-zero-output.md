@@ -48,6 +48,7 @@
 | Magnet selection | #328 | Rank resolution > size > date; `-UC`-style names are never 有码中字 |
 | Backfill | #329 | `apps.cli.ops.backfill_hrefs` + spider `--href-file` + `DailyIngestion` `backfill_*` inputs |
 | ed2k rows | (follow-up PR) | The detail page also lists `ed2k://` rows. Both parsers now keep only `magnet:` hrefs; `2026_11_20_delete_ed2k_torrent_history.sql` removes the ed2k links Daily #393 committed to TorrentHistory |
+| Empty VideoCode | (follow-up PR) | A movie visited without new torrents is staged visit-only, and that stage had no `VideoCode`, so the commit created its MovieHistory row with `VideoCode=''`. The visit stage now carries the code. `--href-file` accepts lines without a code: the detail runner takes it from the detail page, runs the rclone filter after the fetch, and the visit stage writes the code back to D1 |
 
 ## Side Effects
 
@@ -56,6 +57,7 @@
   - qBittorrent rejected all 70 with HTTP 409.
   - Re-download upgrades whose replacement was ed2k purged **7 folders**: ABF-120 有码-无字, SSIS-349 无码破解-无字, and MXGS-346 / RKI-736 / SSNI-319 / IPTD-607 / REAL-799 有码-无字.
 
+- **The first backfill batch (2026-11-21) skipped 191 of 300 movies:** their MovieHistory rows had an empty `VideoCode` (see the Empty VideoCode fix), and `--href-file` then required a code. Re-run the batches from `backfill_after_id=0` after the fix; the 109 movies that batch recovered now own TorrentHistory rows and are not exported again.
 - Spider-time dedup no longer deletes across families. Cleanup that used to happen as a side effect of the wrong "Sensor upgrade" rule now happens only through the weekly folder dedup.
 - The magnet pick is now the best quality rather than the newest. Re-download thresholds compare against history sizes recorded under the old pick.
 

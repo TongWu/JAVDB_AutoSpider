@@ -88,10 +88,11 @@ def load_href_file_entries(path: str) -> list[dict]:
 
     One movie per line: ``<href><TAB><video_code>``. ``href`` may be the
     ``/v/xxx`` path or a full javdb URL; blank lines and ``#`` comments are
-    skipped, duplicates keep their first occurrence. ``video_code`` is
-    required: the rclone filter and dedup look movies up by it before the
-    detail page is fetched, so a line without one is skipped. The entries
-    carry no index tags, so none is treated as a today/yesterday release.
+    skipped, duplicates keep their first occurrence. ``video_code`` may be
+    empty (MovieHistory rows staged visit-only had none, BFR-051): the detail
+    runner then takes it from the detail page and applies the rclone filter
+    after the fetch instead of before. The entries carry no index tags, so
+    none is treated as a today/yesterday release.
     """
     entries: list[dict] = []
     seen: set[str] = set()
@@ -104,9 +105,9 @@ def load_href_file_entries(path: str) -> list[dict]:
             href, video_code = href.strip(), video_code.strip()
             if '://' in href:
                 href = '/' + href.split('://', 1)[1].split('/', 1)[-1]
-            if not href.startswith('/v/') or not video_code or href in seen:
+            if not href.startswith('/v/') or href in seen:
                 logger.warning(
-                    f"[href-file] Skipping line (needs '/v/<id><TAB><video_code>', no duplicates): {line!r}"
+                    f"[href-file] Skipping line (needs '/v/<id>[<TAB><video_code>]', no duplicates): {line!r}"
                 )
                 continue
             seen.add(href)

@@ -154,7 +154,7 @@ python3 -m apps.cli.spider --start-page 1 --end-page 3 --dry-run
 
 ### Backfill (href list)
 
-`--href-file` skips the index pages and sends every listed movie straight to the detail stage as a phase-1 entry. Daily rules still apply: history filter, rclone filter and dedup. It cannot be combined with `--url`. The file has one movie per line, `<href><TAB><video_code>`. The video code is required, because the rclone filter and dedup look movies up by it; lines without one are skipped. Blank lines and `#` comments are ignored.
+`--href-file` skips the index pages and sends every listed movie straight to the detail stage as a phase-1 entry. Daily rules still apply: history filter, rclone filter and dedup. It cannot be combined with `--url`. The file has one movie per line, `<href><TAB><video_code>`. The video code may be left out (`<href>` alone): the spider then takes it from the detail page and applies the rclone filter after fetching the page instead of before. Blank lines and `#` comments are ignored.
 
 `apps.cli.ops.backfill_hrefs` exports one batch of movies that own no TorrentHistory row (for example the 2026-09-07 – 2026-11-19 window, when the detail parser found no magnets). It reads them in `Id` order and prints `count=` and `next_after_id=`; `count=0` means the backfill is done.
 

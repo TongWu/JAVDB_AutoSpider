@@ -37,7 +37,7 @@ def parse_arguments():
                         help='Custom URL to scrape (add ?page=x for pages)')
     parser.add_argument('--href-file', type=str,
                         help='Backfill: process the detail pages listed in this file '
-                             '(one "<href><TAB><video_code>" per line) instead of index '
+                             '(one "<href>[<TAB><video_code>]" per line) instead of index '
                              'pages. Daily rules apply (history, rclone filter, dedup).')
     parser.add_argument(
         '--result-json',
