@@ -214,8 +214,8 @@ The public repo has no access to the private self-hosted runner pool, so any job
 with `runs-on: self-hosted` would hang there. Annotate the line inline:
 
 ```yaml
-build-arm:
-  runs-on: [self-hosted, ARM64]  # PUBLIC_RUNNER: ubuntu-24.04-arm
+build-x64:
+  runs-on: [self-hosted, X64]  # PUBLIC_RUNNER: ubuntu-latest
 ```
 
 Every `runs-on:` line carrying this marker is rewritten to `runs-on: <name>`
