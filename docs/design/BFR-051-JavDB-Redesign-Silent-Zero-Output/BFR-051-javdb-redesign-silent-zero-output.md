@@ -65,7 +65,9 @@
 
 - [ ] Restore the 121 purged folders from the Google Drive trash (owner, in progress). Then re-sync `RcloneInventory` / `DedupRecords` in D1.
 - [ ] Restore the 7 folders Daily #393 purged for ed2k replacements.
-- [ ] Recover the ed2k-affected categories, in this order, after the parser filter is merged. Run every step while no ingestion is in flight: no `DailyIngestion` / `AdHocIngestion` running, and no session left `in_progress` or `finalizing`.
+- [x] Recover the ed2k-affected categories, in this order, after the parser filter is merged. Run every step while no ingestion is in flight: no `DailyIngestion` / `AdHocIngestion` running, and no session left `in_progress` or `finalizing`.
+  - Done 2026-11-21 (`DailyIngestion` run 44874803318, after the D1 delete): 66 of the 70 movies got a real magnet (63 无字, 3 破解无字).
+  - qBittorrent accepted all 66; no rejected adds. The other 4 already had their categories in history.
   1. Export the affected movies **before** deleting anything. Backfill batches only select movies with no TorrentHistory at all, so a movie that keeps other rows would otherwise never be revisited.
      ```sql
      SELECT DISTINCT m.Href, m.VideoCode
@@ -81,8 +83,13 @@
      - Finally compare the run logs against the export: every movie should be processed, skipped with a reason, or on the not-recovered list.
 - [x] Make dedup deletions wait until the replacement torrent is actually accepted by qBittorrent (#331: the executor purges a spider dedup record only once `AcquisitionOutcome` shows qB queued its replacement after detection).
 - [x] Commit `TorrentHistory` only for torrents qBittorrent accepted: after the add loop, the uploader drops the session's `PendingTorrentHistoryWrites` rows for every magnet that was never accepted in that run, so the commit no longer records it as downloaded. This is best-effort; a `Could not unstage history` warning means step 4 is still needed.
-- [ ] Run the backfill batches (`DailyIngestion` with `backfill_after_id=0`, 300 per batch) until the summary reports nothing left.
+- [x] Run the backfill batches (`DailyIngestion` with `backfill_after_id=0`, 300 per batch) until the summary reports nothing left.
+  - Done 2026-11-21 in 8 runs. The first loaded only 109 of 300 movies (empty `VideoCode`, see Side Effects).
+  - After the Empty VideoCode fix, 7 batches from `backfill_after_id=0` covered the remaining 1,845 movies.
+  - 2,354 torrents added, none rejected; every session commit succeeded.
+  - Left in D1 since 2026-09-07: 29 movies without TorrentHistory (history already had their categories, or rclone holds 中字 in both families) and 0 rows with an empty `VideoCode`.
 - [x] Alert when a run finds movies but extracts zero torrents, instead of reporting success: the spider now exits non-zero when it parses at least 10 detail pages and none has a magnet row.
 - [ ] Configure `SENTINEL_CANARY_ANCHORS` so the site-contract sentinel detects markup changes.
 - [ ] Fix `CAPTCHA_MODEL`: the provider replies `Model qwen-vl-ocr does not exist`.
+  - Low priority: the local ddddocr solver (#325) answers the captcha. The model is only called when ddddocr is missing or gives no 5-letter answer, and that fallback still fails until `VAR_CAPTCHA_MODEL` names a model the provider serves.
 - [ ] Investigate why 12 of 13 proxies get a Cloudflare 403 on the login POST (only Milan-ARM1 passes).

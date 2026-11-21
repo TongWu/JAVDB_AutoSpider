@@ -65,7 +65,9 @@
 
 - [ ] 从 Google Drive 回收站恢复被删的 121 个目录（用户进行中），之后重新同步 D1 中的 `RcloneInventory` / `DedupRecords`。
 - [ ] 恢复 Daily #393 因 ed2k 替代品而删除的 7 个目录。
-- [ ] 解析器过滤合并后，按以下顺序恢复受 ed2k 影响的类别。每一步都要在没有抓取任务运行时执行：没有正在运行的 `DailyIngestion` / `AdHocIngestion`，也没有停留在 `in_progress` 或 `finalizing` 的会话。
+- [x] 解析器过滤合并后，按以下顺序恢复受 ed2k 影响的类别。每一步都要在没有抓取任务运行时执行：没有正在运行的 `DailyIngestion` / `AdHocIngestion`，也没有停留在 `in_progress` 或 `finalizing` 的会话。
+  - 2026-11-21 完成（删除 D1 记录后的 `DailyIngestion` run 44874803318）：70 部中有 66 部选到真正的磁链（63 个无字、3 个破解无字）。
+  - qBittorrent 全部接受这 66 个，没有被拒的添加。另外 4 部的类别在历史中已齐全。
   1. **先导出**受影响的影片，再做任何删除。回填批次只选择完全没有 TorrentHistory 记录的影片，所以还留有其他记录的影片否则永远不会被重新访问。
      ```sql
      SELECT DISTINCT m.Href, m.VideoCode
@@ -81,8 +83,13 @@
      - 最后把运行日志与导出清单对照：每部影片都应被处理、带原因被跳过，或在未恢复清单中。
 - [x] 让去重删除等到替代种子真正被 qBittorrent 接受之后再执行（#331：只有 `AcquisitionOutcome` 显示 qB 在检测之后已接受替代种子，执行器才会删除爬虫产生的去重记录）。
 - [x] 只为 qBittorrent 已接受的种子提交 `TorrentHistory`：添加循环结束后，上传器会删除本会话中整轮都未被接受的磁链对应的 `PendingTorrentHistoryWrites` 行，提交时就不会再把它记为已下载。这一步是尽力而为；出现 `Could not unstage history` 警告时仍需执行第 4 步。
-- [ ] 运行回填批次（`DailyIngestion`，`backfill_after_id=0`，每批 300 部），直到摘要显示已无剩余。
+- [x] 运行回填批次（`DailyIngestion`，`backfill_after_id=0`，每批 300 部），直到摘要显示已无剩余。
+  - 2026-11-21 完成，共 8 次运行。第一次只读入了 300 部中的 109 部（`VideoCode` 为空，见副作用）。
+  - 修复"VideoCode 为空"后，从 `backfill_after_id=0` 跑了 7 批，覆盖其余 1,845 部。
+  - 共添加 2,354 个种子，没有被拒的；每次会话提交都成功。
+  - D1 中 2026-09-07 以来剩下：29 部没有 TorrentHistory（历史中已有对应类别，或 rclone 两个家族都已有中字），`VideoCode` 为空的行为 0。
 - [x] 当一次运行找到了影片却提取到 0 个种子时告警，而不是报告成功：爬虫在解析至少 10 个详情页且没有任何页面有磁链时，以非零状态退出。
 - [ ] 配置 `SENTINEL_CANARY_ANCHORS`，让网站结构监测能发现页面结构变化。
 - [ ] 修正 `CAPTCHA_MODEL`：服务端返回 `Model qwen-vl-ocr does not exist`。
+  - 低优先级：本地 ddddocr 识别器（#325）负责识别验证码。只有 ddddocr 未安装或给不出 5 位答案时才会调用该模型；在 `VAR_CAPTCHA_MODEL` 设为服务端支持的模型之前，这条兜底路径仍会失败。
 - [ ] 排查为什么 13 个代理中有 12 个在登录提交时被 Cloudflare 403（只有 Milan-ARM1 能通过）。
