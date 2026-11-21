@@ -36,8 +36,11 @@ So `https://javdb.com/?page=1` is requested as
 
 > **Not request mirroring.** Upstream CloudflareBypassForScraping v2 also offers
 > a request-mirroring mode — gated on an `x-hostname` header — plus a
-> `/cookies?url=` endpoint. This repo uses `/html?url=` only, and never sends
-> `x-hostname`. Setting that header would switch the service into mirroring mode
+> `/cookies?url=` endpoint. This repo fetches pages through `/html?url=` and never sends
+> `x-hostname`. The login uses `/cookies?url=` in one place: when Cloudflare
+> challenges the signin POST, it takes `cf_clearance` and the service's User-Agent
+> from the proxy's bypass service and retries the login once.
+> Setting `x-hostname` would switch the service into mirroring mode
 > and make it forward the literal path `/html?url=...` to the target host.
 
 ### Network Topology

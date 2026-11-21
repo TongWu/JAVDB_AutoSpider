@@ -73,7 +73,7 @@ class TestLoginWithRetryDefault:
     def test_none_uses_config_default(self, monkeypatch):
         calls = {"n": 0}
 
-        def fake_login(u, p, proxies=None):
+        def fake_login(u, p, proxies=None, **_):
             calls["n"] += 1
             return False, None, "captcha error"
 
@@ -88,7 +88,7 @@ class TestLoginWithRetryDefault:
     def test_explicit_overrides_default(self, monkeypatch):
         calls = {"n": 0}
 
-        def fake_login(u, p, proxies=None):
+        def fake_login(u, p, proxies=None, **_):
             calls["n"] += 1
             return False, None, "captcha error"
 

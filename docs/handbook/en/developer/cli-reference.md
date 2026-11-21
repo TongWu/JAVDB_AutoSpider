@@ -994,10 +994,10 @@ Flags applicable to canary mode: `--run-id`, `--attempt`, `--json`, `--log-level
 
 **Module:** `apps.cli.ops.login_probe`
 
-Runs the JavDB login once through each `PROXY_POOL` proxy and reports which pass. For each proxy it also records the status, `server` and `cf-mitigated` headers of a plain GET of the login page, so a Cloudflare block can be told apart from an origin-side rejection.
+Runs the JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy and reports which pass. For each proxy it also records the status, `server` and `cf-mitigated` headers of a plain GET of the login page, so a Cloudflare block can be told apart from an origin-side rejection.
 
 - Read-only: the session cookie is discarded; nothing is written to `config.py`, D1 or the login-state DO.
-- Each probed proxy costs one real login on the JavDB account, so proxies are spaced by `--delay`.
+- Each probed proxy costs up to 3 login attempts (`login_with_retry`, including the CF-clearance retry) on the JavDB account, so proxies are spaced by `--delay`.
 - In GitHub Actions, run `ProxyLoginProbe.yml` (manual dispatch); the results table lands in the job summary.
 
 | Argument | Description | Default |

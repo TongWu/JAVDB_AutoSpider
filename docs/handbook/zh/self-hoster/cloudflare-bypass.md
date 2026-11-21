@@ -33,8 +33,9 @@ GET http://{service_host}:{port}/html?url={urlencoded_target}
 
 > **这不是 request mirroring。** 上游 CloudflareBypassForScraping v2 确实还提供
 > request-mirroring 模式（由 `x-hostname` 请求头启用）以及 `/cookies?url=` 端点。
-> 本仓库只使用 `/html?url=`，并且从不发送 `x-hostname`。设置该请求头会让服务切换到
-> mirroring 模式，把字面路径 `/html?url=...` 转发给目标站点。
+> 本仓库通过 `/html?url=` 抓取页面，并且从不发送 `x-hostname`。只有登录在一处用到 `/cookies?url=`：
+> Cloudflare 质询登录 POST 时，从该代理的 bypass 服务取得 `cf_clearance` 和服务的 User-Agent，再重试一次登录。
+> 设置 `x-hostname` 请求头会让服务切换到 mirroring 模式，把字面路径 `/html?url=...` 转发给目标站点。
 
 ### 网络拓扑
 

@@ -1,6 +1,6 @@
 """Probe the JavDB login on every PROXY_POOL proxy (BFR-051).
 
-Runs the real login flow (``login_javdb``) once per proxy and reports the
+Runs the real login flow (``login_with_retry``, 3 attempts) once per proxy and reports the
 outcome, plus the status and Cloudflare headers of a plain GET of the login
 page, so a Cloudflare block can be told apart from an origin-side rejection.
 Read-only: the session cookie is discarded; nothing is written to config.py or
@@ -39,7 +39,7 @@ def _preflight(proxies: dict) -> dict:
 
 
 def probe(pool: list, username: str, password: str, delay: float) -> list[dict]:
-    from javdb.spider.auth.login import login_javdb
+    from javdb.spider.auth.login import login_with_retry
 
     results = []
     for i, p in enumerate(pool):
@@ -47,7 +47,8 @@ def probe(pool: list, username: str, password: str, delay: float) -> list[dict]:
             time.sleep(delay)  # spread logins out so the account is not rate-flagged
         proxies = {k: p[k] for k in ('http', 'https') if p.get(k)}
         pre = _preflight(proxies)
-        ok, _cookie, msg = login_javdb(username, password, proxies=proxies)
+        # 3 attempts: room for a captcha miss and the CF-clearance retry.
+        ok, _cookie, msg = login_with_retry(username, password, max_retries=3, proxies=proxies)
         results.append({'proxy': p.get('name', f'#{i}'), 'login_ok': ok,
                         'message': msg, 'login_page': pre})
     return results

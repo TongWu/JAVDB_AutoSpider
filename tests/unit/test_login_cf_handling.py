@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 import javdb.spider.auth.login as login
 
 
@@ -117,3 +119,84 @@ class TestLoginPostReportsCfMitigated:
     def test_origin_403_shows_no_mitigation(self, monkeypatch):
         ok, _, msg = self._run(monkeypatch, {})
         assert not ok and 'cf-mitigated=none' in msg
+
+
+class TestLoginRetriesWithCfClearance:
+    """A challenged signin POST is retried once with the bypass service's clearance (BFR-051)."""
+
+    BLOCK = (False, None, "Cloudflare challenge detected during login POST (HTTP 403, cf-mitigated=challenge).")
+
+    def _run(self, monkeypatch, clearance, outcomes):
+        from javdb.spider.auth import login as login_mod
+        calls = []
+
+        def fake_login(user, pw, proxies=None, cf_cookies=None, user_agent=None):
+            calls.append((cf_cookies, user_agent))
+            return outcomes[len(calls) - 1]
+
+        monkeypatch.setattr(login_mod, 'login_javdb', fake_login)
+        monkeypatch.setattr(login_mod, '_create_handler', lambda: None)
+        monkeypatch.setattr(login_mod, '_fetch_cf_clearance', lambda *a, **k: clearance)
+        result = login_mod.login_with_retry('u', 'p', max_retries=3, proxies={'https': 'http://1.2.3.4:1'})
+        return result, calls
+
+    def test_clearance_cookies_and_ua_are_used_on_retry(self, monkeypatch):
+        clearance = ({'cf_clearance': 'abc'}, 'UA/1')
+        (ok, _, _), calls = self._run(monkeypatch, clearance, [self.BLOCK, (True, 'cookie', 'Login successful')])
+        assert ok and calls == [(None, None), ({'cf_clearance': 'abc'}, 'UA/1')]
+
+    def test_no_clearance_stops_after_the_block(self, monkeypatch):
+        (ok, _, _), calls = self._run(monkeypatch, None, [self.BLOCK, self.BLOCK])
+        assert not ok and len(calls) == 1
+
+    def test_still_blocked_with_clearance_stops(self, monkeypatch):
+        (ok, _, _), calls = self._run(monkeypatch, ({'cf_clearance': 'x'}, ''), [self.BLOCK, self.BLOCK, self.BLOCK])
+        assert not ok and len(calls) == 2
+
+
+def test_fetch_cf_clearance_reads_cookies_endpoint(monkeypatch):
+    from types import SimpleNamespace
+    from javdb.spider.auth import login as login_mod
+    seen = {}
+    handler = SimpleNamespace(config=SimpleNamespace(cf_bypass_enabled=True),
+                              get_cf_bypass_service_url=lambda ip: f'http://{ip}:8000',
+                              _build_bypass_proxies=lambda proxies, ip: None)
+
+    def fake_get(url, proxies=None, timeout=None):
+        seen['url'] = url
+        return SimpleNamespace(status_code=200, json=lambda: {'cookies': {'cf_clearance': 'c', '__cf_bm': 'b'},
+                                                               'user_agent': 'UA'})
+
+    monkeypatch.setattr(login_mod.requests, 'get', fake_get)
+    got = login_mod._fetch_cf_clearance(handler, 'https://javdb.com/login', {'https': 'http://9.9.9.9:7890'})
+    assert got == ({'cf_clearance': 'c'}, 'UA')  # only cf_clearance enters the login session
+    assert seen['url'] == 'http://9.9.9.9:8000/cookies?url=https%3A%2F%2Fjavdb.com%2Flogin'
+
+
+@pytest.mark.parametrize('payload', [None, [], {'cookies': ['cf_clearance']}, {'cookies': {'cf_clearance': 5}},
+                                     {'cookies': {'__cf_bm': 'b'}}, {'cookies': {'cf_clearance': 'c'}},
+                                     {'cookies': {'cf_clearance': 'c'}, 'user_agent': ''},
+                                     {'cookies': {'cf_clearance': 'c'}, 'user_agent': 7}])
+def test_fetch_cf_clearance_rejects_malformed_replies(monkeypatch, payload):
+    from types import SimpleNamespace
+    from javdb.spider.auth import login as login_mod
+    handler = SimpleNamespace(config=SimpleNamespace(cf_bypass_enabled=True),
+                              get_cf_bypass_service_url=lambda ip: 'http://h:8000',
+                              _build_bypass_proxies=lambda proxies, ip: None)
+    monkeypatch.setattr(login_mod.requests, 'get',
+                        lambda *a, **k: SimpleNamespace(status_code=200, json=lambda: payload))
+    assert login_mod._fetch_cf_clearance(handler, 'https://javdb.com/login', None) is None
+
+
+def test_clearance_cookie_domain_follows_base_url(monkeypatch):
+    from types import SimpleNamespace
+    from javdb.spider.auth import login as login_mod
+    jar = []
+    session = SimpleNamespace(get=lambda *a, **k: (_ for _ in ()).throw(RuntimeError('stop')),
+                              cookies=SimpleNamespace(set=lambda n, v, domain=None: jar.append((n, v, domain))))
+    handler = SimpleNamespace(use_curl_cffi=True, curl_cffi_session=session, BROWSER_HEADERS={},
+                              config=SimpleNamespace(curl_cffi_impersonate='chrome'))
+    monkeypatch.setattr(login_mod, '_create_handler', lambda: handler)
+    monkeypatch.setattr(login_mod, 'BASE_URL', 'https://javdb521.com')
+    login_mod.login_javdb('u', 'p', cf_cookies={'cf_clearance': 'c'}, user_agent='UA')
+    assert jar == [('cf_clearance', 'c', '.javdb521.com')]

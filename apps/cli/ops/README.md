@@ -12,7 +12,7 @@ Operator tooling — workflow bootstrap, debugging, health checks, profiling, an
 | `fetch_page.py` | Standalone JAVDB page fetcher (debugging / fixture capture). Aliases `javdb.infra.fetch_page`. |
 | `health_check.py` | Pre-flight check for required services (qBittorrent, proxies, JAVDB reachability). Aliases `javdb.infra.health_check`. Workflows call this before the spider step. |
 | `profile_hot_paths.py` | Micro-benchmark spider hot paths to locate the next Rust acceleration target. Offline fixtures only; outputs `pstats` dumps under `reports/profiling/`. |
-| `login_probe.py` | Run the JavDB login once per `PROXY_POOL` proxy and report which pass (BFR-051). Read-only. Invoked by `ProxyLoginProbe.yml`. |
+| `login_probe.py` | Run the JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy and report which pass (BFR-051). Read-only. Invoked by `ProxyLoginProbe.yml`. |
 | `subscription_monitor.py` | Scrape active actor subscriptions through the AdHoc spider path and write the New Works feed. Invoked by `SubscriptionMonitor.yml`. |
 | `dump_openapi.py` | Dump the FastAPI app's OpenAPI schema to `docs/api/openapi.json`. |
 

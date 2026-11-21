@@ -945,10 +945,10 @@ python3 -m apps.cli.ops.sentinel --capture-anchors --url <detail-url> [--url ...
 
 **模块：** `apps.cli.ops.login_probe`
 
-对 `PROXY_POOL` 里的每个代理各跑一次 JavDB 登录，报告哪些能通过。每个代理还会对登录页做一次普通 GET，记录状态码以及 `server`、`cf-mitigated` 响应头，用来区分 Cloudflare 拦截和源站拒绝。
+对 `PROXY_POOL` 里的每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过。每个代理还会对登录页做一次普通 GET，记录状态码以及 `server`、`cf-mitigated` 响应头，用来区分 Cloudflare 拦截和源站拒绝。
 
 - 只读：会话 cookie 直接丢弃，不写 `config.py`、D1，也不改登录状态 DO。
-- 每测一个代理就会用 JavDB 账号真实登录一次，所以代理之间按 `--delay` 间隔。
+- 每测一个代理最多会用 JavDB 账号登录 3 次（`login_with_retry`，含 CF 放行 cookie 重试），所以代理之间按 `--delay` 间隔。
 - 在 GitHub Actions 中手动触发 `ProxyLoginProbe.yml`；结果表格写在 job summary 里。
 
 | 参数 | 说明 | 默认值 |

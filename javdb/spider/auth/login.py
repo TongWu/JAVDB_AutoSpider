@@ -26,7 +26,7 @@ import time
 import logging
 from pathlib import Path
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, quote
+from urllib.parse import urljoin, quote, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 os.chdir(REPO_ROOT)
@@ -197,6 +197,38 @@ def _attempt_cf_warmup(handler, url, proxies=None):
     except Exception as e:
         logger.warning(f"CF bypass warmup failed: {e}")
         return False
+
+
+def _fetch_cf_clearance(handler, url, proxies=None):
+    """Ask the proxy's bypass service for Cloudflare cookies + its User-Agent.
+
+    CloudflareBypassForScraping's ``/cookies?url=`` solves the challenge from the
+    proxy host (same egress IP) and returns ``{"cookies": {...}, "user_agent": ...}``.
+    cf_clearance is bound to IP + User-Agent, so both are reused for the retry.
+    Returns ``({'cf_clearance': value}, user_agent)``, or ``None`` on any
+    failure or malformed reply (including a missing User-Agent). Only cf_clearance is kept: other cookies the
+    service saw (e.g. an anonymous _jdb_session) must not enter the login session.
+    """
+    if not handler.config.cf_bypass_enabled:
+        return None
+    proxy_url = (proxies or {}).get('https') or (proxies or {}).get('http')
+    proxy_ip = RequestHandler.extract_ip_from_proxy_url(proxy_url) if proxy_url else None
+    bypass_url = f"{handler.get_cf_bypass_service_url(proxy_ip)}/cookies?url={quote(url, safe='')}"
+    try:
+        resp = requests.get(bypass_url, proxies=handler._build_bypass_proxies(proxies, proxy_ip),
+                            timeout=(BYPASS_CONNECT_TIMEOUT, BYPASS_READ_TIMEOUT))
+        data = resp.json() if resp.status_code == 200 else {}
+    except Exception as e:  # noqa: BLE001 - best-effort; the caller stops retrying
+        logger.warning(f"CF clearance fetch failed: {e}")
+        return None
+    cookies = data.get('cookies') if isinstance(data, dict) else None
+    clearance = cookies.get('cf_clearance') if isinstance(cookies, dict) else None
+    user_agent = data.get('user_agent') if isinstance(data, dict) else None
+    # cf_clearance is bound to the service's User-Agent: without that UA it is useless.
+    if not (isinstance(clearance, str) and clearance and isinstance(user_agent, str) and user_agent):
+        logger.warning(f"CF clearance fetch returned no usable cf_clearance/User-Agent (status={resp.status_code})")
+        return None
+    return {'cf_clearance': clearance}, user_agent
 
 
 def _build_proxies_from_config():
@@ -565,7 +597,7 @@ def _extract_session_cookie(session, is_curl_cffi):
     return None
 
 
-def login_javdb(username, password, proxies=None):
+def login_javdb(username, password, proxies=None, cf_cookies=None, user_agent=None):
     """
     Login to JavDB and return session cookie.
     
@@ -577,6 +609,8 @@ def login_javdb(username, password, proxies=None):
         username: JavDB username/email
         password: JavDB password
         proxies: Optional proxy dict for requests (e.g., {'http': '...', 'https': '...'})
+        cf_cookies / user_agent: Cloudflare clearance from ``_fetch_cf_clearance``,
+            applied to the session for a retry after a challenged signin POST.
     
     Returns:
         tuple: (success: bool, session_cookie: str, message: str)
@@ -612,6 +646,11 @@ def login_javdb(username, password, proxies=None):
         logger.info("Using standard requests session (curl_cffi not available)")
 
     headers = handler.BROWSER_HEADERS.copy()
+    cookie_domain = '.' + (urlparse(BASE_URL).hostname or 'javdb.com')  # follows mirror BASE_URLs
+    for name, value in (cf_cookies or {}).items():
+        session.cookies.set(name, value, domain=cookie_domain)
+    if user_agent:
+        headers['User-Agent'] = user_agent
 
     try:
         # ==================================================================
@@ -831,11 +870,14 @@ def login_with_retry(username, password, max_retries=None, proxies=None):
     success = False
     session_cookie = None
     message = None
+    clearance = None  # (cookies, user_agent) once fetched after a challenged POST
 
     for attempt in range(1, max_retries + 1):
         logger.info(f"Login attempt {attempt}/{max_retries}")
 
-        success, session_cookie, message = login_javdb(username, password, proxies=proxies)
+        cf_cookies, user_agent = clearance or (None, None)
+        success, session_cookie, message = login_javdb(
+            username, password, proxies=proxies, cf_cookies=cf_cookies, user_agent=user_agent)
 
         if success:
             break
@@ -864,6 +906,13 @@ def login_with_retry(username, password, max_retries=None, proxies=None):
                 if is_captcha_error:
                     logger.warning("Captcha error detected, retrying with new captcha...")
                     time.sleep(_mgr.get_cooldown())
+                elif is_cf_hard_block and clearance is None and (
+                        clearance := _fetch_cf_clearance(
+                            _create_handler(), urljoin(BASE_URL, '/login'), proxies)):
+                    # BFR-051: Cloudflare challenges the signin POST from most
+                    # proxies; retry once with the bypass service's clearance.
+                    logger.warning("Login POST challenged by Cloudflare; retrying with CF clearance cookies")
+                    continue
                 elif is_cf_hard_block:
                     logger.warning(
                         "Cloudflare hard-block detected on this proxy, "

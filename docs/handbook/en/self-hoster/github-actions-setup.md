@@ -358,7 +358,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `StaleSessionCleanup.yml` | Daily cron | Auto-cleanup sessions stuck > 48h |
 | `AuditArchive.yml` | Weekly cron | Prune audit rows older than 30 days |
 | `CFBypassProbe.yml` | Manual dispatch / scoped branch push | Read-only diagnostic sweep over the proxy pool's CloudFlare bypass tier. Inputs: `proxies`, `limit`, `target`, `verbose`, `bench`, `ports`, `runner` |
-| `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login once per proxy and report which pass. Inputs: `only`, `delay`, `runner` |
+| `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass. Inputs: `only`, `delay`, `runner` |
 | `Migration.yml` | Manual dispatch | Database migration runner |
 | `TestIngestion.yml` | Push / PR / manual dispatch | Smoke-test the full ingestion path; rollback runs on cleanup |
 | `build-rust-extension.yml` | On push/PR | Build Rust wheel for CI |
@@ -466,12 +466,12 @@ what each mode reports.
 
 ### ProxyLoginProbe Workflow
 
-`ProxyLoginProbe.yml` runs `apps.cli.ops.login_probe`: the real JavDB login once through each `PROXY_POOL` proxy.
+`ProxyLoginProbe.yml` runs `apps.cli.ops.login_probe`: the real JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy.
 
 - Per proxy it reports whether the login passed, the login page's status and `server` / `cf-mitigated` headers, and the login error message.
 - A failed login POST reports its own `cf-mitigated` value: `none` means the 403 came from JavDB's origin rather than a Cloudflare block.
 - Read-only: the cookie is discarded; nothing is written to config, D1 or the login-state DO. Results land in the job summary.
-- Each dispatch performs one real login per probed proxy on the JavDB account, so use `only` to probe a few at a time.
+- Each dispatch performs up to 3 login attempts per probed proxy on the JavDB account, so use `only` to probe a few at a time.
 
 Manual dispatch inputs:
 

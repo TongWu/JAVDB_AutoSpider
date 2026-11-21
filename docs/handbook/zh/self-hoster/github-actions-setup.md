@@ -351,7 +351,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `StaleSessionCleanup.yml` | 每日定时 | 自动清理超过 48 小时的卡住会话 |
 | `AuditArchive.yml` | 每周定时 | 清理超过 30 天的 audit 行 |
 | `CFBypassProbe.yml` | 手动触发 / 指定分支 push | 对代理池的 CloudFlare 绕过层做只读诊断扫描。输入：`proxies`、`limit`、`target`、`verbose`、`bench`、`ports`、`runner` |
-| `ProxyLoginProbe.yml` | 手动触发 | 对每个代理各跑一次 JavDB 登录，报告哪些能通过。输入：`only`、`delay`、`runner` |
+| `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过。输入：`only`、`delay`、`runner` |
 | `Migration.yml` | 手动触发 | 数据库迁移运行器 |
 | `TestIngestion.yml` | Push / PR / 手动触发 | 烟雾测试完整摄取路径；清理阶段执行回滚 |
 | `build-rust-extension.yml` | 推送/PR 时 | 为 CI 构建 Rust wheel |
@@ -446,12 +446,12 @@ run 无法回答的问题 —— 因为绕过层上的失败只在 `DEBUG` 级�
 
 ### ProxyLoginProbe 工作流
 
-`ProxyLoginProbe.yml` 运行 `apps.cli.ops.login_probe`：通过 `PROXY_POOL` 里的每个代理各跑一次真实的 JavDB 登录。
+`ProxyLoginProbe.yml` 运行 `apps.cli.ops.login_probe`：通过 `PROXY_POOL` 里的每个代理跑真实的 JavDB 登录（最多 3 次尝试）。
 
 - 每个代理会报告：登录是否通过，登录页的状态码和 `server` / `cf-mitigated` 响应头，以及登录的错误信息。
 - 登录 POST 失败时会带上它自己的 `cf-mitigated` 值：`none` 表示这个 403 来自 JavDB 源站，而不是 Cloudflare 拦截。
 - 只读：cookie 直接丢弃，不写配置、D1，也不改登录状态 DO。结果写在 job summary 里。
-- 每次触发都会用 JavDB 账号对每个被测代理真实登录一次，所以可以用 `only` 一次只测几个。
+- 每次触发都会用 JavDB 账号对每个被测代理最多登录 3 次，所以可以用 `only` 一次只测几个。
 
 手动触发的输入：
 

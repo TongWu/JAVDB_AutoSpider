@@ -13,11 +13,11 @@ def test_probe_reports_each_proxy_without_cookie(monkeypatch, capsys):
     monkeypatch.setattr(login_probe, '_preflight', lambda proxies: {'status': 200, 'server': 'cloudflare'})
     seen = []
 
-    def fake_login(user, pw, proxies=None):
+    def fake_login(user, pw, max_retries=None, proxies=None):
         seen.append(proxies['http'])
         return (proxies['http'] == 'http://a:1', 'SECRET-COOKIE', 'msg')
 
-    monkeypatch.setattr('javdb.spider.auth.login.login_javdb', fake_login)
+    monkeypatch.setattr('javdb.spider.auth.login.login_with_retry', fake_login)
     monkeypatch.setattr(login_probe.time, 'sleep', lambda s: None)
     monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
 
