@@ -99,3 +99,6 @@
   - 11 个代理：登录页 GET 返回 200，但 `/auth/signin` POST 返回 403，带 `cf-mitigated: challenge`，即 Cloudflare 对这些 IP 的 POST 真的发起了托管质询。
   - USWest-OR-Node1 没走到 POST：ddddocr 没给出一致答案，AI 兜底又失败了（见 `CAPTCHA_MODEL` 那一项）。
   - 目前每次重新登录都走持有会话的 Milan-ARM1，所以抓取正常；但登录只依赖这一个代理，是单点。
+  - #341 在 POST 被质询时，用该代理 bypass 服务（`/cookies?url=`）给的 `cf_clearance` 和 User-Agent 重试一次。`ProxyLoginProbe` run 44921421071 测了 3 个代理：
+  - USWest-OR-Node2 靠这次重试登录成功；USEast-VA-Node1 拿到了放行 cookie，但重试的 POST 仍被质询；France 的 bypass 服务在 `/cookies` 上返回 HTTP 500。
+  - 登录不再只能走 Milan-ARM1。待办：对全部代理跑一次探测，看重试后哪些能通过；排查返回 500 的主机上的 `/cookies` 端点。

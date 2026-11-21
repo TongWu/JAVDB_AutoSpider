@@ -99,3 +99,6 @@
   - 11 proxies: the login page GET returns 200, but the `/auth/signin` POST returns 403 with `cf-mitigated: challenge`, a real Cloudflare managed challenge on the POST from those IPs.
   - USWest-OR-Node1 never reached the POST: ddddocr gave no agreed answer and the AI fallback failed (see the `CAPTCHA_MODEL` item).
   - Today every re-login already goes through Milan-ARM1, the proxy holding the session, so ingestion works; it is a single point of failure for login.
+  - #341 retries a challenged POST once with `cf_clearance` + User-Agent from the proxy's bypass service (`/cookies?url=`). `ProxyLoginProbe` run 44921421071 on 3 proxies:
+  - USWest-OR-Node2 now logs in with the clearance retry; USEast-VA-Node1 got clearance but the retry POST was still challenged; France's bypass service returned HTTP 500 on `/cookies`.
+  - Login is no longer limited to Milan-ARM1. Open: run the probe on all proxies to see which pass with the retry, and check the `/cookies` endpoint on hosts that return 500.
