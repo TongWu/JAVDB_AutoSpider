@@ -71,7 +71,7 @@
      WHERE t.MagnetUri LIKE 'ed2k:%';
      ```
   2. 对 `javdb-history` 执行 `2026_11_20_delete_ed2k_torrent_history.sql`。
-  3. 把导出结果写成 `<href>\t<video_code>` 格式的行，运行 `python3 -m apps.cli.spider --href-file <文件>`，再照常上传。这样会从真正的磁链里重新选出被清掉的类别。这一步不要开去重：目的只是恢复被清掉的类别，而不是替换已有目录。
+  3. 把导出结果写成 `<href>\t<video_code>` 格式的行，运行 `python3 -m apps.cli.spider --href-file <文件>`，再照常上传。在 GitHub Actions 中，可手动触发 `DailyIngestion`，把这些成对条目填入 `href_list`，并设 `enable_dedup=false`、`enable_redownload=false`。这样会从真正的磁链里重新选出被清掉的类别。这一步不要开去重：目的只是恢复被清掉的类别，而不是替换已有目录。
   4. 检查这次运行的上传器日志中的 `Failed to add torrent` / `Error adding torrent` 行。即使 qBittorrent 拒绝添加，待提交的历史写入也会被提交（见下文对应事项），所以每个被拒绝的磁链现在都在 `TorrentHistory` 里，会阻止该类别重试。
      - 日志行只有标题 `<video_code> [<label>]`。磁链从这次运行写出的 CSV 中取：找到该 `video_code` 的行，标签 `Hacked+Subtitle` / `Hacked-NoSubtitle` / `Subtitle` / `NoSubtitle` 分别对应列 `hacked_subtitle` / `hacked_no_subtitle` / `subtitle` / `no_subtitle`。
      - 只删除这一行：`DELETE FROM TorrentHistory WHERE MagnetUri = '<CSV 中的磁链>';`。

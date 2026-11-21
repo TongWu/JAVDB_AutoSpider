@@ -98,6 +98,11 @@ on:
         required: false
         default: '2026-09-07'
         type: string
+      href_list:
+        description: 'RECOVERY: explicit detail pages to revisit, as "<href> <video_code>" pairs separated by newlines or ";" (e.g. "/v/abc12 ABC-123;/v/xyz9 XYZ-001"). Takes precedence over backfill_after_id.'
+        required: false
+        default: ''
+        type: string
   # schedule: # DISABLED FOR PUBLIC REPO
     # Run daily at 12:00 UTC (20:00 Beijing Time)
     # - cron: '00 12 * * *'
@@ -469,14 +474,36 @@ jobs:
 
       - name: Export backfill batch
         id: backfill
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.backfill_after_id != '' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.backfill_after_id != '' || inputs.href_list != '') }}
         env:
+          INPUT_HREF_LIST: ${{ inputs.href_list }}
           INPUT_BACKFILL_AFTER_ID: ${{ inputs.backfill_after_id }}
           INPUT_BACKFILL_LIMIT: ${{ inputs.backfill_limit }}
           INPUT_BACKFILL_SINCE: ${{ inputs.backfill_since }}
         run: |
           set -euo pipefail
           HREF_FILE="$RUNNER_TEMP/backfill-hrefs.tsv"
+          if [ -n "$INPUT_HREF_LIST" ]; then
+            # Explicit list (e.g. BFR-051 ed2k recovery): one "<href> <code>"
+            # pair per newline/';'. Parsed in Python from the env var so the
+            # input is never interpreted by the shell.
+            COUNT=$(HREF_FILE="$HREF_FILE" python3 -c '
+          import os, re, sys
+          def norm(h):  # same rule as load_href_file_entries
+              return "/" + h.split("://", 1)[1].split("/", 1)[-1] if "://" in h else h
+          pairs = [p.split() for p in re.split(r"[;\n]", os.environ["INPUT_HREF_LIST"]) if p.strip()]
+          bad = [" ".join(p) for p in pairs if len(p) != 2 or not norm(p[0]).startswith("/v/")]
+          if bad or not pairs:
+              sys.exit("invalid href_list entries: %s" % (bad[:5] or "none given"))
+          with open(os.environ["HREF_FILE"], "w", encoding="utf-8") as f:
+              f.writelines("%s\t%s\n" % (h, c) for h, c in pairs)
+          print(len(pairs))')
+            echo "href_file=$HREF_FILE" >> "$GITHUB_OUTPUT"
+            echo "label=Recovery" >> "$GITHUB_OUTPUT"
+            echo "### Recovery batch: **$COUNT** movies from href_list" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "label=Backfill_after${INPUT_BACKFILL_AFTER_ID}" >> "$GITHUB_OUTPUT"
           python3 -m apps.cli.ops.backfill_hrefs \
             --output "$HREF_FILE" \
             --after-id "$INPUT_BACKFILL_AFTER_ID" \
@@ -500,7 +527,7 @@ jobs:
         id: spider
         env:
           BACKFILL_HREF_FILE: ${{ steps.backfill.outputs.href_file }}
-          BACKFILL_AFTER_ID: ${{ inputs.backfill_after_id }}
+          BACKFILL_LABEL: ${{ steps.backfill.outputs.label }}
           INPUT_DISABLE_ALL_FILTERS: ${{ inputs.disable_all_filters }}
           INPUT_ENABLE_RCLONE_FILTER: ${{ inputs.enable_rclone_filter }}
           INPUT_ENABLE_DEDUP: ${{ inputs.enable_dedup }}
@@ -518,7 +545,7 @@ jobs:
           if [ -n "$BACKFILL_HREF_FILE" ]; then
             # Backfill: detail pages from the exported batch, own CSV so the
             # day's regular Daily report is never overwritten.
-            SPIDER_CMD+=(--href-file "$BACKFILL_HREF_FILE" --output-file "Javdb_Backfill_after${BACKFILL_AFTER_ID}_$(date -u +%Y%m%d%H%M).csv")
+            SPIDER_CMD+=(--href-file "$BACKFILL_HREF_FILE" --output-file "Javdb_${BACKFILL_LABEL}_$(date -u +%Y%m%d%H%M).csv")
             echo "📦 BACKFILL batch from $BACKFILL_HREF_FILE"
           fi
           if [ "$INPUT_DISABLE_ALL_FILTERS" = "true" ]; then

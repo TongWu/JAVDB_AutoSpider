@@ -271,10 +271,11 @@ A manual `DailyIngestion` dispatch with `backfill_after_id` set runs a **backfil
 | `backfill_after_id` | (empty) | Empty = normal daily run. Otherwise process movies with `MovieHistory.Id` greater than this value; start at `0` |
 | `backfill_limit` | `300` | Movies per batch |
 | `backfill_since` | `2026-09-07` | Only movies updated on/after this date |
+| `href_list` | (empty) | Explicit detail pages to revisit instead of an exported batch: `<href> <video_code>` pairs separated by newlines or `;`. Takes precedence over `backfill_after_id`. Used for targeted recovery (e.g. BFR-051) |
 
 How to run it:
 
-- Each run writes its own `Javdb_Backfill_after<ID>_<UTC time>.csv`.
+- Each run writes its own `Javdb_Backfill_after<ID>_<UTC time>.csv`. An `href_list` run writes `Javdb_Recovery_<UTC time>.csv`.
 - The run summary prints the next `backfill_after_id` to use. Dispatch again with that value.
 - Stop when the summary says nothing is left.
 

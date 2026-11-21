@@ -269,10 +269,11 @@ GitHub Actions 的 cron 在高负载时可能延迟最多 15 分钟。cron 仅�
 | `backfill_after_id` | （空） | 留空 = 正常的每日运行；否则处理 `MovieHistory.Id` 大于该值的影片，从 `0` 开始 |
 | `backfill_limit` | `300` | 每批的影片数量 |
 | `backfill_since` | `2026-09-07` | 只处理在该日期当天或之后更新过的影片 |
+| `href_list` | （空） | 直接指定要重新访问的详情页，代替导出批次：`<href> <video_code>` 成对出现，用换行或 `;` 分隔。优先于 `backfill_after_id`。用于定向恢复（例如 BFR-051） |
 
 运行方式：
 
-- 每次运行都会单独写出 `Javdb_Backfill_after<ID>_<UTC 时间>.csv`。
+- 每次运行都会单独写出 `Javdb_Backfill_after<ID>_<UTC 时间>.csv`。使用 `href_list` 的运行写出 `Javdb_Recovery_<UTC 时间>.csv`。
 - 运行摘要会给出下一批要填的 `backfill_after_id`，用这个值再次手动触发即可。
 - 摘要显示已没有待回填的影片时停止。
 

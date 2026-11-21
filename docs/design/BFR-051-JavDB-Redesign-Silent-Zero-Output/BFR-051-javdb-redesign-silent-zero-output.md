@@ -71,7 +71,7 @@
      WHERE t.MagnetUri LIKE 'ed2k:%';
      ```
   2. Apply `2026_11_20_delete_ed2k_torrent_history.sql` to `javdb-history`.
-  3. Write the export as `<href>\t<video_code>` lines and run `python3 -m apps.cli.spider --href-file <file>`, then upload as usual. This re-picks the cleared categories from real magnets. Leave dedup off here: the goal is only to restore the cleared categories, not to replace existing folders.
+  3. Write the export as `<href>\t<video_code>` lines and run `python3 -m apps.cli.spider --href-file <file>`, then upload as usual. In GitHub Actions, dispatch `DailyIngestion` with the pairs in `href_list` and `enable_dedup=false`, `enable_redownload=false`. This re-picks the cleared categories from real magnets. Leave dedup off here: the goal is only to restore the cleared categories, not to replace existing folders.
   4. Check the uploader log of that run for `Failed to add torrent` / `Error adding torrent` lines. Pending history writes are committed even when qBittorrent rejects the add (see the item below), so each rejected magnet is now in `TorrentHistory` and would block a retry of its category.
      - The log line names only the title, `<video_code> [<label>]`. Take the magnet from the CSV that run wrote: the row with that `video_code`, column `hacked_subtitle` / `hacked_no_subtitle` / `subtitle` / `no_subtitle` for label `Hacked+Subtitle` / `Hacked-NoSubtitle` / `Subtitle` / `NoSubtitle`.
      - Delete exactly that row: `DELETE FROM TorrentHistory WHERE MagnetUri = '<magnet from the CSV>';`.
