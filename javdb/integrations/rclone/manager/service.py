@@ -1147,13 +1147,56 @@ _REPLACEMENT_CATEGORY = {
 }
 
 
-def _replacement_accepted(row: Dict[str, str], repo_factory: Callable) -> bool:
+def _family_zhongzi_category(sensor: str) -> str:
+    """Uploader category of the 中字 copy of *sensor*'s family (有码 / 无码*)."""
+    from javdb.spider.contracts import is_uncensored_category
+    return 'hacked_subtitle' if is_uncensored_category(sensor) else 'subtitle'
+
+
+def _landed_replacement(row: Dict[str, str], inventory: Dict, excluded_paths=frozenset()) -> bool:
+    """True when GDrive already holds a same-family copy that supersedes *row*'s folder.
+
+    A 中字 copy supersedes a 无字 folder; a larger copy with the same subtitle
+    state supersedes a smaller one. Lets a record whose own replacement qB
+    never accepted go once the family got a better copy some other way.
+    Copies in *excluded_paths* (any path with a DedupRecords row: pending
+    deletion, or already purged while the inventory is stale) never count,
+    so two folders can never license each other's deletion.
+    """
+    from javdb.spider.contracts import is_uncensored_category
+    code = (row.get('VideoCode', row.get('video_code')) or '').upper()
+    path = row.get('ExistingGdrivePath', row.get('existing_gdrive_path')) or ''
+    sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
+    subtitle = row.get('ExistingSubtitle', row.get('existing_subtitle')) or ''
+    size = int(row.get('ExistingFolderSize', row.get('existing_folder_size')) or 0)
+    if not code or not sensor:
+        return False
+    for entry in inventory.get(code, ()):
+        if entry.folder_path == path or entry.folder_path in excluded_paths:
+            continue
+        if is_uncensored_category(entry.sensor_category) != is_uncensored_category(sensor):
+            continue
+        if subtitle == '无字' and entry.subtitle_category == '中字':
+            return True
+        if entry.subtitle_category == subtitle and size and entry.folder_size > size:
+            return True
+    return False
+
+
+def _replacement_accepted(
+    row: Dict[str, str],
+    repo_factory: Callable,
+    inventory_factory: Callable = dict,
+    excluded_paths=frozenset(),
+) -> bool:
     """True when *row* may be purged now.
 
     A spider record replaces the old folder with a new torrent, so the folder
     may only go once qBittorrent has accepted that torrent (BFR-051: purging
-    first lost folders whose replacement qB rejected). Unknown categories or
-    detect times are held rather than guessed.
+    first lost folders whose replacement qB rejected). A later accepted 中字
+    torrent of the same family, or a superseding copy already on GDrive, also
+    counts, so a record whose own replacement never arrives is not stuck.
+    Unknown categories or detect times are held rather than guessed.
     """
     new_category = (row.get('NewTorrentCategory', row.get('new_torrent_category')) or '').strip()
     if not new_category:
@@ -1168,16 +1211,40 @@ def _replacement_accepted(row: Dict[str, str], repo_factory: Callable) -> bool:
     if not category:
         return False
     video_code = row.get('VideoCode', row.get('video_code')) or ''
-    return repo_factory().has_accepted_since(
-        video_code, category, since.strftime('%Y-%m-%dT%H:%M:%S'),
-    )
+    since_str = since.strftime('%Y-%m-%dT%H:%M:%S')
+    candidates = [category]
+    if (row.get('ExistingSubtitle', row.get('existing_subtitle')) or '') == '无字':
+        sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
+        candidates.append(_family_zhongzi_category(sensor))
+    repo = repo_factory()
+    if any(repo.has_accepted_since(video_code, c, since_str) for c in dict.fromkeys(candidates)):
+        return True
+    return _landed_replacement(row, inventory_factory(), excluded_paths)
 
 
-def _filter_accepted_replacements(pending: List[Dict[str, str]]) -> List[Dict[str, str]]:
+def _filter_accepted_replacements(
+    pending: List[Dict[str, str]],
+    inventory_cache: Optional[Dict] = None,
+    excluded_paths=frozenset(),
+) -> List[Dict[str, str]]:
     """Drop pending rows whose replacement torrent qB has not accepted yet.
 
     Held rows stay pending in the DB and are re-checked on the next run.
+    *inventory_cache* (a dict) keeps the rclone inventory loaded once across
+    calls; it is only read for rows the acquisition lookup does not clear.
     """
+    if inventory_cache is None:
+        inventory_cache = {}
+
+    def inventory_factory():
+        if 'inventory' not in inventory_cache:
+            from javdb.spider.services.dedup_store import load_rclone_inventory
+            inventory_cache['inventory'] = {
+                k.upper(): v for k, v in load_rclone_inventory(
+                    os.path.join(REPORTS_DIR, RCLONE_INVENTORY_CSV)).items()
+            }
+        return inventory_cache['inventory']
+
     from contextlib import ExitStack
     from javdb.ops.reconcile.persistence import open_outcome_repo
 
@@ -1194,7 +1261,7 @@ def _filter_accepted_replacements(pending: List[Dict[str, str]]) -> List[Dict[st
 
         for row in pending:
             try:
-                ok = _replacement_accepted(row, repo_factory)
+                ok = _replacement_accepted(row, repo_factory, inventory_factory, excluded_paths)
             except Exception as e:
                 logger.warning("Replacement check failed, holding %s: %s",
                                row.get('VideoCode', row.get('video_code', '?')), e)
@@ -1270,6 +1337,7 @@ def _execute_dedup_purge(
     file_fieldnames = list(rows[0].keys())
 
     rows_by_path: Dict[str, List[Dict[str, str]]] = {}
+    db_rows: List[Dict[str, str]] = []
     if from_file_only:
         for r in rows:
             path = r.get('ExistingGdrivePath', r.get('existing_gdrive_path', ''))
@@ -1295,7 +1363,8 @@ def _execute_dedup_purge(
         # done" where the DB has no pending row left for that path.
         db_deleted_paths: set = set()
         db_pending_paths: set = set()
-        for r in load_dedup_csv(dedup_csv, from_file_only=False):
+        db_rows = load_dedup_csv(dedup_csv, from_file_only=False)
+        for r in db_rows:
             path = r.get('ExistingGdrivePath', r.get('existing_gdrive_path', ''))
             if not path:
                 continue
@@ -1319,6 +1388,12 @@ def _execute_dedup_purge(
     drive_name = get_configured_drive_name()
     root = get_configured_root_folder()
 
+    inventory_cache: Dict = {}
+    # Every path with a dedup record (pending or already deleted) is off
+    # limits as evidence for releasing another record.
+    dedup_paths = frozenset(
+        r.get('ExistingGdrivePath', r.get('existing_gdrive_path', '')) for r in [*rows, *db_rows]
+    )
     unique_paths: Dict[str, List[Dict[str, str]]] = {}
     for row in pending:
         folder_path = row.get('ExistingGdrivePath', row.get('existing_gdrive_path', ''))
@@ -1364,7 +1439,7 @@ def _execute_dedup_purge(
         # pass: one unaccepted row keeps the folder and all its rows pending.
         # Inventory rows pass without a lookup.
         path_rows = unique_paths[folder_path]
-        if len(_filter_accepted_replacements(path_rows)) != len(path_rows):
+        if len(_filter_accepted_replacements(path_rows, inventory_cache, dedup_paths)) != len(path_rows):
             skip_count += 1
             continue
         full_path = to_full_remote_path(folder_path, drive=drive_name, root=root)

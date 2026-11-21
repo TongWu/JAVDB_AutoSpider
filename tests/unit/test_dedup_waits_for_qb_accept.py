@@ -1,5 +1,6 @@
 """Dedup purge waits for qBittorrent to accept the replacement torrent (BFR-051)."""
 import contextlib
+from types import SimpleNamespace
 import os
 import time
 from unittest.mock import MagicMock, patch
@@ -169,3 +170,78 @@ def test_executor_holds_path_until_every_row_accepted(mock_run, _export, _dn, tm
     _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:30:00Z", qb_hash="h2")
     service.run_execute_from_csv(path, dry_run=False, from_file_only=True)
     mock_run.assert_called()
+
+
+def _held_row(category="no_subtitle", sensor="有码", subtitle="无字", size=100,
+              path="/2026/A/ABC-123 [有码-无字]"):
+    return {"VideoCode": "ABC-123", "NewTorrentCategory": category,
+            "DateTimeDetected": "2026-11-20 12:00:00", "ExistingSensor": sensor,
+            "ExistingSubtitle": subtitle, "ExistingFolderSize": str(size),
+            "ExistingGdrivePath": path}
+
+
+class TestHeldRecordsCanBeSuperseded:
+    """A record whose own replacement never arrives is not stuck forever."""
+
+    def test_later_same_family_zhongzi_acceptance_releases_it(self, repo):
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:00:00Z")
+        assert service._replacement_accepted(_held_row(), lambda: repo)
+
+    def test_other_family_zhongzi_does_not(self, repo):
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:00:00Z")
+        row = _held_row(category="hacked_no_subtitle", sensor="无码破解")
+        assert not service._replacement_accepted(row, lambda: repo)
+
+    @pytest.mark.parametrize("sensor,subtitle,size,path,expected", [
+        ("有码", "中字", 50, "/other", True),            # same-family 中字 landed
+        ("无码破解", "中字", 500, "/other", False),       # other family
+        ("有码", "无字", 200, "/other", True),            # bigger same-state copy
+        ("有码", "无字", 80, "/other", False),            # smaller copy
+        ("有码", "中字", 500, "/2026/A/ABC-123 [有码-无字]", False),  # the folder itself
+    ])
+    def test_inventory_copy_releases_it(self, repo, sensor, subtitle, size, path, expected):
+        entry = SimpleNamespace(sensor_category=sensor, subtitle_category=subtitle,
+                                folder_size=size, folder_path=path)
+        got = service._replacement_accepted(_held_row(), lambda: repo, lambda: {"ABC-123": [entry]})
+        assert got is expected
+
+
+def test_inventory_copy_pending_deletion_does_not_release(repo):
+    """Two folders must never license each other's deletion (Codex P1 on #335)."""
+    bigger = SimpleNamespace(sensor_category="有码", subtitle_category="中字",
+                             folder_size=500, folder_path="/doomed")
+    inv = lambda: {"ABC-123": [bigger]}
+    assert service._replacement_accepted(_held_row(), lambda: repo, inv)
+    assert not service._replacement_accepted(
+        _held_row(), lambda: repo, inv, excluded_paths=frozenset({"/doomed"}))
+
+
+@patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
+@patch('javdb.integrations.rclone.manager.service.export_dedup_history')
+@patch('javdb.integrations.rclone.dedup.subprocess.run')
+def test_executor_ignores_inventory_copies_that_are_themselves_pending(mock_run, _export, _dn, tmp_path, monkeypatch, repo):
+    import csv
+    from javdb.spider.services.dedup_types import DedupRecord
+
+    @contextlib.contextmanager
+    def fake_open():
+        yield repo
+
+    monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
+    mock_run.return_value = MagicMock(returncode=0)
+    held, other = '/2026/A/ABC-123 [有码-无字]', '/2026/A/ABC-123 [有码-中字]'
+    inv = {"ABC-123": [SimpleNamespace(sensor_category="有码", subtitle_category="中字",
+                                       folder_size=500, folder_path=other)]}
+    monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory", lambda _p: inv)
+    path = str(tmp_path / 'dedup.csv')
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=list(DedupRecord._fields))
+        w.writeheader()
+        w.writerow(DedupRecord('ABC-123', '有码', '无字', held, 100, 'no_subtitle', 'r',
+                               '2026-11-20 12:00:00', 'False', '')._asdict())
+        # the would-be evidence is itself queued for deletion (inventory dedup)
+        w.writerow(DedupRecord('ABC-123', '有码', '中字', other, 500, '', 'dup',
+                               '2026-11-20 12:00:00', 'False', '')._asdict())
+    service.run_execute_from_csv(path, dry_run=False, from_file_only=True)
+    purged = " ".join(" ".join(c.args[0]) for c in mock_run.call_args_list)
+    assert held.lstrip("/") not in purged
