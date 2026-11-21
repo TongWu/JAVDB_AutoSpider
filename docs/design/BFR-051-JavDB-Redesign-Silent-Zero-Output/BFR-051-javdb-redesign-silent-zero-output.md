@@ -95,6 +95,7 @@
 - [ ] Fix `CAPTCHA_MODEL`: the provider replies `Model qwen-vl-ocr does not exist`.
   - Low priority: the local ddddocr solver (#325) answers the captcha. The model is only called when ddddocr is missing or gives no 5-letter answer, and that fallback still fails until `VAR_CAPTCHA_MODEL` names a model the provider serves.
 - [ ] Investigate why 12 of 13 proxies get a Cloudflare 403 on the login POST (only Milan-ARM1 passes).
-  - The 403s came from the old login flow: the run on 2026-11-19 13:59 UTC POSTed to `/user_sessions` without a captcha, before #323 (merged 15:10 UTC) moved login to `/auth/signin`.
-  - `_is_cloudflare_challenge` treats any 403 with `server: cloudflare` as a Cloudflare block, and JavDB sits behind Cloudflare, so an origin rejection is logged the same way.
-  - Since #323, re-logins go through the proxy that already holds the session (Milan-ARM1), so the other 12 have not been tried with the new flow. `ProxyLoginProbe.yml` (`apps.cli.ops.login_probe`) logs in once per proxy and reports status and the `cf-mitigated` header.
+  - Confirmed with the new login flow by `ProxyLoginProbe` run 44914004883 (2026-11-21): only Milan-ARM1 logs in.
+  - 11 proxies: the login page GET returns 200, but the `/auth/signin` POST returns 403 with `cf-mitigated: challenge`, a real Cloudflare managed challenge on the POST from those IPs.
+  - USWest-OR-Node1 never reached the POST: ddddocr gave no agreed answer and the AI fallback failed (see the `CAPTCHA_MODEL` item).
+  - Today every re-login already goes through Milan-ARM1, the proxy holding the session, so ingestion works; it is a single point of failure for login.

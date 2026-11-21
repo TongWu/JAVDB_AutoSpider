@@ -95,6 +95,7 @@
 - [ ] 修正 `CAPTCHA_MODEL`：服务端返回 `Model qwen-vl-ocr does not exist`。
   - 低优先级：本地 ddddocr 识别器（#325）负责识别验证码。只有 ddddocr 未安装或给不出 5 位答案时才会调用该模型；在 `VAR_CAPTCHA_MODEL` 设为服务端支持的模型之前，这条兜底路径仍会失败。
 - [ ] 排查为什么 13 个代理中有 12 个在登录提交时被 Cloudflare 403（只有 Milan-ARM1 能通过）。
-  - 这些 403 来自旧登录流程：2026-11-19 13:59 UTC 的那次运行向 `/user_sessions` 提交、没带验证码，而 #323（15:10 UTC 合并）之后登录才改走 `/auth/signin`。
-  - `_is_cloudflare_challenge` 把所有带 `server: cloudflare` 的 403 都当作 Cloudflare 拦截，而 JavDB 本身就在 Cloudflare 后面，所以源站的拒绝也会被记成同样的日志。
-  - #323 之后，重新登录都走已持有会话的代理（Milan-ARM1），其他 12 个代理还没用新流程试过。`ProxyLoginProbe.yml`（`apps.cli.ops.login_probe`）会对每个代理各登录一次，报告状态码和 `cf-mitigated` 响应头。
+  - `ProxyLoginProbe` run 44914004883（2026-11-21）用新登录流程确认：只有 Milan-ARM1 能登录。
+  - 11 个代理：登录页 GET 返回 200，但 `/auth/signin` POST 返回 403，带 `cf-mitigated: challenge`，即 Cloudflare 对这些 IP 的 POST 真的发起了托管质询。
+  - USWest-OR-Node1 没走到 POST：ddddocr 没给出一致答案，AI 兜底又失败了（见 `CAPTCHA_MODEL` 那一项）。
+  - 目前每次重新登录都走持有会话的 Milan-ARM1，所以抓取正常；但登录只依赖这一个代理，是单点。
