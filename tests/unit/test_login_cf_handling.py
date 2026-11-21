@@ -88,3 +88,32 @@ class TestWarmupHonoursTheProxyTunnel:
         url, kwargs = mock_get.call_args[0][0], mock_get.call_args[1]
         assert url.startswith('http://10.0.0.5:8000/html?url=')
         assert kwargs['proxies'] is None
+
+
+class TestLoginPostReportsCfMitigated:
+    """An origin 403 behind Cloudflare must be distinguishable from a CF block (BFR-051)."""
+
+    class _Resp:
+        def __init__(self, status, text='', headers=None):
+            self.status_code, self.text = status, text
+            self.headers = {'server': 'cloudflare', **(headers or {})}
+
+    def _run(self, monkeypatch, post_headers):
+        from types import SimpleNamespace
+        from javdb.spider.auth import login as login_mod
+        page = '<meta name="csrf-token" content="tok"><form action="/auth/signin"></form>'
+        post = self._Resp(403, 'forbidden', post_headers)
+        session = SimpleNamespace(get=lambda *a, **k: self._Resp(200, page), post=lambda *a, **k: post,
+                                  cookies={})
+        handler = SimpleNamespace(use_curl_cffi=True, curl_cffi_session=session, BROWSER_HEADERS={},
+                                  config=SimpleNamespace(curl_cffi_impersonate='chrome'))
+        monkeypatch.setattr(login_mod, '_create_handler', lambda: handler)
+        return login_mod.login_javdb('u', 'p')
+
+    def test_cloudflare_block_names_the_mitigation(self, monkeypatch):
+        ok, _, msg = self._run(monkeypatch, {'cf-mitigated': 'challenge'})
+        assert not ok and 'cf-mitigated=challenge' in msg and 'during login POST (HTTP 403' in msg
+
+    def test_origin_403_shows_no_mitigation(self, monkeypatch):
+        ok, _, msg = self._run(monkeypatch, {})
+        assert not ok and 'cf-mitigated=none' in msg

@@ -89,7 +89,12 @@
   - 2,354 torrents added, none rejected; every session commit succeeded.
   - Left in D1 since 2026-09-07: 29 movies without TorrentHistory (history already had their categories, or rclone holds 中字 in both families) and 0 rows with an empty `VideoCode`.
 - [x] Alert when a run finds movies but extracts zero torrents, instead of reporting success: the spider now exits non-zero when it parses at least 10 detail pages and none has a magnet row.
-- [ ] Configure `SENTINEL_CANARY_ANCHORS` so the site-contract sentinel detects markup changes.
+- [x] Configure `SENTINEL_CANARY_ANCHORS` so the site-contract sentinel detects markup changes.
+  - Closed 2026-11-21 as covered by #334: the daily run itself now fails when it parses at least 10 detail pages and none has a magnet row.
+  - Anchors alone would not have helped. The canary's schedule in `SiteContractSentinel.yml` is disabled (last run 2026-08-08), and its index-page check would not have fired, because index parsing kept working through the redesign.
 - [ ] Fix `CAPTCHA_MODEL`: the provider replies `Model qwen-vl-ocr does not exist`.
   - Low priority: the local ddddocr solver (#325) answers the captcha. The model is only called when ddddocr is missing or gives no 5-letter answer, and that fallback still fails until `VAR_CAPTCHA_MODEL` names a model the provider serves.
 - [ ] Investigate why 12 of 13 proxies get a Cloudflare 403 on the login POST (only Milan-ARM1 passes).
+  - The 403s came from the old login flow: the run on 2026-11-19 13:59 UTC POSTed to `/user_sessions` without a captcha, before #323 (merged 15:10 UTC) moved login to `/auth/signin`.
+  - `_is_cloudflare_challenge` treats any 403 with `server: cloudflare` as a Cloudflare block, and JavDB sits behind Cloudflare, so an origin rejection is logged the same way.
+  - Since #323, re-logins go through the proxy that already holds the session (Milan-ARM1), so the other 12 have not been tried with the new flow. `ProxyLoginProbe.yml` (`apps.cli.ops.login_probe`) logs in once per proxy and reports status and the `cf-mitigated` header.

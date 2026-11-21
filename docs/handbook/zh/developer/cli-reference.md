@@ -27,6 +27,7 @@ python3 -m apps.cli.<command> [options]
 - [内容过滤 CLI](#内容过滤-cli)（`apps.cli.ops.content_filter`）
 - [事件主线消费者 CLI](#事件主线消费者-cli)（`apps.cli.ops.events`）
 - [站点契约哨兵 CLI](#站点契约哨兵-cli)（`apps.cli.ops.sentinel`）
+- [代理登录探测 CLI](#代理登录探测-cli)（`apps.cli.ops.login_probe`）
 - [CF Bypass Probe CLI](#cf-bypass-probe-cli)（`apps.cli.ops.cf_bypass_probe`）
 - [Config Generator CLI](#config-generator-cli)（`apps.cli.ops.config_generator`）
 - [Spider 完整参数参考](#spider-完整参数参考)
@@ -937,6 +938,27 @@ python3 -m apps.cli.ops.sentinel --capture-anchors --url <detail-url> [--url ...
 ```
 
 金丝雀模式适用的 flag：`--run-id`、`--attempt`、`--json`、`--log-level`。退出码：`0` 表示干净;`4` 表示检测到关键漂移(已记录为 `site_drift` incident);`3` 表示金丝雀无法完成(未抓取/解析到任何页面,或检测到漂移但 incident 写入失败——此时该 run 会失败,从而避免漂移被静默丢失);`1` 表示内部错误。
+
+---
+
+## 代理登录探测 CLI
+
+**模块：** `apps.cli.ops.login_probe`
+
+对 `PROXY_POOL` 里的每个代理各跑一次 JavDB 登录，报告哪些能通过。每个代理还会对登录页做一次普通 GET，记录状态码以及 `server`、`cf-mitigated` 响应头，用来区分 Cloudflare 拦截和源站拒绝。
+
+- 只读：会话 cookie 直接丢弃，不写 `config.py`、D1，也不改登录状态 DO。
+- 每测一个代理就会用 JavDB 账号真实登录一次，所以代理之间按 `--delay` 间隔。
+- 在 GitHub Actions 中手动触发 `ProxyLoginProbe.yml`；结果表格写在 job summary 里。
+
+| 参数 | 说明 | 默认值 |
+|---|---|---|
+| `--only` | 要探测的代理名，逗号分隔 | `PROXY_POOL` 全部 |
+| `--delay` | 代理之间间隔的秒数 | `20` |
+
+```bash
+python3 -m apps.cli.ops.login_probe --only Milan-ARM1,USEast-VA-Node5
+```
 
 ---
 

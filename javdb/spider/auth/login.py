@@ -743,9 +743,12 @@ def login_javdb(username, password, proxies=None):
 
         # Check for Cloudflare on POST response
         if _is_cloudflare_challenge(login_response):
+            # cf-mitigated is only set when Cloudflare itself blocked; an origin 403
+            # behind Cloudflare also carries `server: cloudflare` (BFR-051).
+            mitigated = getattr(login_response, 'headers', {}).get('cf-mitigated') or 'none'
             return False, None, (
-                f"Cloudflare challenge detected during login POST (HTTP {login_response.status_code}). "
-                "The session may have expired or IP was flagged."
+                f"Cloudflare challenge detected during login POST (HTTP {login_response.status_code}, "
+                f"cf-mitigated={mitigated}). The session may have expired or IP was flagged."
             )
 
         logger.info(f"Login request submitted (status: {login_response.status_code})")

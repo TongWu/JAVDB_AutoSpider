@@ -27,6 +27,7 @@ python3 -m apps.cli.<command> [options]
 - [Content Filter CLI](#content-filter-cli) (`apps.cli.ops.content_filter`)
 - [Event Spine Consumer CLI](#event-spine-consumer-cli) (`apps.cli.ops.events`)
 - [Site-Contract Sentinel CLI](#site-contract-sentinel-cli) (`apps.cli.ops.sentinel`)
+- [Proxy Login Probe CLI](#proxy-login-probe-cli) (`apps.cli.ops.login_probe`)
 - [CF Bypass Probe CLI](#cf-bypass-probe-cli) (`apps.cli.ops.cf_bypass_probe`)
 - [Config Generator CLI](#config-generator-cli) (`apps.cli.ops.config_generator`)
 - [Complete Spider Argument Reference](#complete-spider-argument-reference)
@@ -986,6 +987,27 @@ python3 -m apps.cli.ops.sentinel --capture-anchors --url <detail-url> [--url ...
 ```
 
 Flags applicable to canary mode: `--run-id`, `--attempt`, `--json`, `--log-level`. Exit codes: `0` = clean; `4` = critical drift (recorded as a `site_drift` incident); `3` = the canary could not complete (it fetched/parsed nothing, or it detected drift but failed to persist the incident — the run fails so drift is never silently lost); `1` = internal error.
+
+---
+
+## Proxy Login Probe CLI
+
+**Module:** `apps.cli.ops.login_probe`
+
+Runs the JavDB login once through each `PROXY_POOL` proxy and reports which pass. For each proxy it also records the status, `server` and `cf-mitigated` headers of a plain GET of the login page, so a Cloudflare block can be told apart from an origin-side rejection.
+
+- Read-only: the session cookie is discarded; nothing is written to `config.py`, D1 or the login-state DO.
+- Each probed proxy costs one real login on the JavDB account, so proxies are spaced by `--delay`.
+- In GitHub Actions, run `ProxyLoginProbe.yml` (manual dispatch); the results table lands in the job summary.
+
+| Argument | Description | Default |
+|---|---|---|
+| `--only` | Comma-separated proxy names to probe | all of `PROXY_POOL` |
+| `--delay` | Seconds between proxies | `20` |
+
+```bash
+python3 -m apps.cli.ops.login_probe --only Milan-ARM1,USEast-VA-Node5
+```
 
 ---
 

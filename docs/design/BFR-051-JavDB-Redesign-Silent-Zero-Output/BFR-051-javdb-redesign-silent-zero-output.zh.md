@@ -89,7 +89,12 @@
   - 共添加 2,354 个种子，没有被拒的；每次会话提交都成功。
   - D1 中 2026-09-07 以来剩下：29 部没有 TorrentHistory（历史中已有对应类别，或 rclone 两个家族都已有中字），`VideoCode` 为空的行为 0。
 - [x] 当一次运行找到了影片却提取到 0 个种子时告警，而不是报告成功：爬虫在解析至少 10 个详情页且没有任何页面有磁链时，以非零状态退出。
-- [ ] 配置 `SENTINEL_CANARY_ANCHORS`，让网站结构监测能发现页面结构变化。
+- [x] 配置 `SENTINEL_CANARY_ANCHORS`，让网站结构监测能发现页面结构变化。
+  - 2026-11-21 关闭，已由 #334 覆盖：每日任务在解析了至少 10 个详情页却没有任何磁链行时，自己就会失败。
+  - 单配锚点也没用。`SiteContractSentinel.yml` 的定时任务是关着的（最后一次运行是 2026-08-08）；而且改版期间索引页解析一直正常，它的索引页检查也不会报警。
 - [ ] 修正 `CAPTCHA_MODEL`：服务端返回 `Model qwen-vl-ocr does not exist`。
   - 低优先级：本地 ddddocr 识别器（#325）负责识别验证码。只有 ddddocr 未安装或给不出 5 位答案时才会调用该模型；在 `VAR_CAPTCHA_MODEL` 设为服务端支持的模型之前，这条兜底路径仍会失败。
 - [ ] 排查为什么 13 个代理中有 12 个在登录提交时被 Cloudflare 403（只有 Milan-ARM1 能通过）。
+  - 这些 403 来自旧登录流程：2026-11-19 13:59 UTC 的那次运行向 `/user_sessions` 提交、没带验证码，而 #323（15:10 UTC 合并）之后登录才改走 `/auth/signin`。
+  - `_is_cloudflare_challenge` 把所有带 `server: cloudflare` 的 403 都当作 Cloudflare 拦截，而 JavDB 本身就在 Cloudflare 后面，所以源站的拒绝也会被记成同样的日志。
+  - #323 之后，重新登录都走已持有会话的代理（Milan-ARM1），其他 12 个代理还没用新流程试过。`ProxyLoginProbe.yml`（`apps.cli.ops.login_probe`）会对每个代理各登录一次，报告状态码和 `cf-mitigated` 响应头。
