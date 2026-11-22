@@ -579,7 +579,9 @@ class TestProcessPikpakBatchRouting:
                 )
             )
 
-        assert success == magnets
+        # Submitted entries carry the PikPak task (id, phase) so the bridge can
+        # gate qB deletion on completion.
+        assert success == [(m, 't1', '') for m in magnets]
         assert failed == []
         # path_to_id is cached per path → 2 unique paths, 2 calls.
         assert fake_client.path_to_id.await_count == 2
@@ -617,7 +619,9 @@ class TestProcessPikpakBatchRouting:
                 )
             )
 
-        assert success == magnets
+        # Submitted entries carry the PikPak task (id, phase) so the bridge can
+        # gate qB deletion on completion.
+        assert success == [(m, 't1', '') for m in magnets]
         assert failed == []
         # Folder resolution failed → fall back to account root (parent_id=None).
         fake_client.offline_download.assert_awaited_once()
@@ -655,7 +659,9 @@ class TestProcessPikpakBatchRouting:
                 )
             )
 
-        assert success == magnets
+        # Submitted entries carry the PikPak task (id, phase) so the bridge can
+        # gate qB deletion on completion.
+        assert success == [(m, 't1', '') for m in magnets]
         assert failed == []
         assert fake_client.path_to_id.await_count == 2
         parent_ids = [

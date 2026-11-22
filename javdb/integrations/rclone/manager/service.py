@@ -1153,7 +1153,8 @@ def _family_zhongzi_category(sensor: str) -> str:
     return 'hacked_subtitle' if is_uncensored_category(sensor) else 'subtitle'
 
 
-def _landed_replacement(row: Dict[str, str], inventory: Dict, excluded_paths=frozenset()) -> bool:
+def _landed_replacement(row: Dict[str, str], inventory: Dict, excluded_paths=frozenset(),
+                        landed_out: Optional[list] = None) -> bool:
     """True when GDrive already holds a same-family copy that supersedes *row*'s folder.
 
     A 中字 copy supersedes a 无字 folder; a larger copy with the same subtitle
@@ -1176,11 +1177,78 @@ def _landed_replacement(row: Dict[str, str], inventory: Dict, excluded_paths=fro
             continue
         if is_uncensored_category(entry.sensor_category) != is_uncensored_category(sensor):
             continue
-        if subtitle == '无字' and entry.subtitle_category == '中字':
-            return True
-        if entry.subtitle_category == subtitle and size and entry.folder_size > size:
+        if ((subtitle == '无字' and entry.subtitle_category == '中字' and entry.folder_size > 0)
+                or (entry.subtitle_category == subtitle and size and entry.folder_size > size)):
+            if landed_out is None:
+                return True
+            landed_out.append(entry.folder_path)  # collect every candidate
+    return bool(landed_out)
+
+
+def _has_live_keeper(row: Dict[str, str], inventory: Dict, excluded_paths=frozenset()) -> bool:
+    """True when the inventory still holds a non-empty same-family copy of *row*'s code.
+
+    Inventory dedup records carry no replacement torrent: the folder goes
+    because the analysis kept another one. That keeper may be an empty or
+    partial-upload folder (the scan registers bare dirs with size 0), or gone
+    by execute time, so purge only while a real one survives. Copies in
+    *excluded_paths* (pending deletion or already purged) never count.
+    """
+    from javdb.spider.contracts import is_uncensored_category
+    code = (row.get('VideoCode', row.get('video_code')) or '').upper()
+    path = row.get('ExistingGdrivePath', row.get('existing_gdrive_path')) or ''
+    sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
+    if not code or not sensor:
+        return False
+    return bool(_live_keepers(row, inventory, excluded_paths))
+
+
+def _live_keepers(row: Dict[str, str], inventory: Dict, excluded_paths=frozenset()) -> list:
+    """Inventory entries that qualify as *row*'s keeper (see :func:`_has_live_keeper`)."""
+    from javdb.spider.contracts import is_uncensored_category
+    code = (row.get('VideoCode', row.get('video_code')) or '').upper()
+    path = row.get('ExistingGdrivePath', row.get('existing_gdrive_path')) or ''
+    sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
+    return [
+        entry for entry in inventory.get(code, ())
+        if entry.folder_path != path and entry.folder_path not in excluded_paths
+        and is_uncensored_category(entry.sensor_category) == is_uncensored_category(sensor)
+        and entry.folder_size > 0
+    ]
+
+
+def _any_nonempty_on_remote(paths, drive: str, root: str) -> bool:
+    """True when at least one inventory *path* is non-empty on the remote right now."""
+    from javdb.integrations.rclone.dedup import _get_folder_stats
+    for p in dict.fromkeys(paths):
+        stats = _get_folder_stats(to_full_remote_path(p, drive=drive, root=root))
+        if stats and stats[0] > 0:
             return True
     return False
+
+
+def _keeper_confirmed_on_remote(rows, inventory: Dict, excluded_paths, drive: str, root: str) -> bool:
+    """True when every inventory row in *rows* has a keeper that is non-empty on the remote now.
+
+    The inventory is the last scan; a keeper deleted since then must not
+    license purging what may now be the only copy. Spider rows (with a
+    replacement torrent) are not checked here.
+    """
+    from javdb.integrations.rclone.dedup import _get_folder_stats
+    for row in rows:
+        if (row.get('NewTorrentCategory', row.get('new_torrent_category')) or '').strip():
+            continue
+        if not any(
+            (stats := _get_folder_stats(to_full_remote_path(k.folder_path, drive=drive, root=root)))
+            and stats[0] > 0
+            for k in _live_keepers(row, inventory, excluded_paths)
+        ):
+            logger.warning(
+                "Holding inventory dedup record %s: no keeper confirmed on the remote",
+                row.get('ExistingGdrivePath', row.get('existing_gdrive_path', '?')),
+            )
+            return False
+    return True
 
 
 def _replacement_accepted(
@@ -1188,19 +1256,30 @@ def _replacement_accepted(
     repo_factory: Callable,
     inventory_factory: Callable = dict,
     excluded_paths=frozenset(),
+    keeper_factory: Optional[Callable] = None,
+    landed_out: Optional[list] = None,
 ) -> bool:
     """True when *row* may be purged now.
 
     A spider record replaces the old folder with a new torrent, so the folder
-    may only go once qBittorrent has accepted that torrent (BFR-051: purging
-    first lost folders whose replacement qB rejected). A later accepted 中字
-    torrent of the same family, or a superseding copy already on GDrive, also
-    counts, so a record whose own replacement never arrives is not stuck.
+    may only go once that torrent has completed downloading (BFR-051: purging
+    first lost folders whose replacement qB rejected; a merely queued torrent
+    can still stall forever). A later completed 中字 torrent of the same
+    family, or a superseding copy already on GDrive, also counts, so a record
+    whose own replacement never arrives is not stuck.
     Unknown categories or detect times are held rather than guessed.
+    An inventory record (no replacement torrent) needs a live keeper instead,
+    looked up in *keeper_factory* (defaults to *inventory_factory*).
     """
     new_category = (row.get('NewTorrentCategory', row.get('new_torrent_category')) or '').strip()
     if not new_category:
-        return True
+        if _has_live_keeper(row, (keeper_factory or inventory_factory)(), excluded_paths):
+            return True
+        logger.warning(
+            "Holding inventory dedup record %s: no non-empty keeper left in inventory",
+            row.get('ExistingGdrivePath', row.get('existing_gdrive_path', '?')),
+        )
+        return False
     category = _REPLACEMENT_CATEGORY.get(new_category)
     detected = row.get('DateTimeDetected', row.get('detect_datetime')) or ''
     try:
@@ -1217,9 +1296,9 @@ def _replacement_accepted(
         sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
         candidates.append(_family_zhongzi_category(sensor))
     repo = repo_factory()
-    if any(repo.has_accepted_since(video_code, c, since_str) for c in dict.fromkeys(candidates)):
+    if any(repo.has_completed_since(video_code, c, since_str) for c in dict.fromkeys(candidates)):
         return True
-    return _landed_replacement(row, inventory_factory(), excluded_paths)
+    return _landed_replacement(row, inventory_factory(), excluded_paths, landed_out)
 
 
 def _filter_accepted_replacements(
@@ -1227,7 +1306,7 @@ def _filter_accepted_replacements(
     inventory_cache: Optional[Dict] = None,
     excluded_paths=frozenset(),
 ) -> List[Dict[str, str]]:
-    """Drop pending rows whose replacement torrent qB has not accepted yet.
+    """Drop pending rows whose replacement torrent has not completed yet.
 
     Held rows stay pending in the DB and are re-checked on the next run.
     *inventory_cache* (a dict) keeps the rclone inventory loaded once across
@@ -1245,6 +1324,21 @@ def _filter_accepted_replacements(
             }
         return inventory_cache['inventory']
 
+    def scan_inventory_factory():
+        # Keepers are checked against the RcloneInventory table the report read
+        # (rewritten by --scan), not the Ledger, which lags until the hourly
+        # reconcile and keeps only the largest row per category.
+        if 'scan_inventory' not in inventory_cache:
+            from javdb.infra.config import use_sqlite
+            from javdb.spider.services.dedup_store import (
+                _csv_load_rclone_inventory, _legacy_load_rclone_inventory)
+            load = _legacy_load_rclone_inventory if use_sqlite() else _csv_load_rclone_inventory
+            inventory_cache['scan_inventory'] = {
+                k.upper(): v for k, v in load(
+                    os.path.join(REPORTS_DIR, RCLONE_INVENTORY_CSV)).items()
+            }
+        return inventory_cache['scan_inventory']
+
     from contextlib import ExitStack
     from javdb.ops.reconcile.persistence import open_outcome_repo
 
@@ -1261,7 +1355,15 @@ def _filter_accepted_replacements(
 
         for row in pending:
             try:
-                ok = _replacement_accepted(row, repo_factory, inventory_factory, excluded_paths)
+                landed: list = []
+                ok = _replacement_accepted(row, repo_factory, inventory_factory, excluded_paths,
+                                           scan_inventory_factory, landed)
+                if ok and landed:
+                    # Released by a superseding copy, not a completion: the purge
+                    # step re-checks that copy on the remote, one group per row.
+                    inventory_cache.setdefault('landed', {}).setdefault(
+                        row.get('ExistingGdrivePath', row.get('existing_gdrive_path', '')), []
+                    ).append(landed)
             except Exception as e:
                 logger.warning("Replacement check failed, holding %s: %s",
                                row.get('VideoCode', row.get('video_code', '?')), e)
@@ -1272,7 +1374,7 @@ def _filter_accepted_replacements(
                 held += 1
     if held:
         logger.info(
-            "Held %s dedup record(s): replacement torrent not yet accepted by qBittorrent",
+            "Held %s dedup record(s): replacement torrent not yet completed in qBittorrent",
             held,
         )
     return ready
@@ -1437,9 +1539,22 @@ def _execute_dedup_purge(
         # Checked right before deleting, so a replacement reconcile marked
         # 'failed' mid-run is caught. Every pending row for the path must
         # pass: one unaccepted row keeps the folder and all its rows pending.
-        # Inventory rows pass without a lookup.
+        # Inventory rows need a non-empty keeper still in the inventory.
         path_rows = unique_paths[folder_path]
+        inventory_cache.get('landed', {}).pop(folder_path, None)  # rebuilt by the check below
         if len(_filter_accepted_replacements(path_rows, inventory_cache, dedup_paths)) != len(path_rows):
+            skip_count += 1
+            continue
+        if not dry_run and not _keeper_confirmed_on_remote(
+                path_rows, inventory_cache.get('scan_inventory', {}), dedup_paths, drive_name, root):
+            skip_count += 1
+            continue
+        # Each row released by a superseding copy needs one of its own copies
+        # on the remote; another row's copy must not vouch for it.
+        landed_groups = inventory_cache.get('landed', {}).get(folder_path, [])
+        if not dry_run and not all(
+                _any_nonempty_on_remote(g, drive_name, root) for g in landed_groups):
+            logger.warning("Holding %s: its superseding copy is not confirmed on the remote", folder_path)
             skip_count += 1
             continue
         full_path = to_full_remote_path(folder_path, drive=drive_name, root=root)

@@ -377,6 +377,13 @@ class TestDualMirrorRowCountIsNotAuthoritative:
 # ============================================================================
 
 class TestExecutorLocking:
+    @pytest.fixture(autouse=True)
+    def _keeper_present(self, monkeypatch):
+        # These fixtures carry no inventory; the live-keeper guard is pinned in
+        # test_dedup_waits_for_qb_accept.py, not here.
+        monkeypatch.setattr(rm, '_has_live_keeper', lambda *a, **k: True)
+        monkeypatch.setattr(rm, '_keeper_confirmed_on_remote', lambda *a, **k: True)
+
     @patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
     @patch('javdb.integrations.rclone.dedup.subprocess.run')
     def test_skips_without_draining_when_lease_held(self, mock_run, _mock_dn, tmp_path, caplog):

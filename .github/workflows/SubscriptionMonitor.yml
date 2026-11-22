@@ -2,6 +2,9 @@ name: JavDB Subscription Monitor
 
 # ADR-054 WS2: scrape every followed actor (ActorSubscription, D1) through the
 # AdHoc spider path and write genuinely-new works into the NewWorks feed.
+# Like AdHocIngestion, each actor's CSV is uploaded to qBittorrent (category
+# TORRENT_CATEGORY_ADHOC) before its session is committed; an upload failure
+# rolls the session back and fails this job.
 # The AdHoc selection path bypasses the ADR-040 rating threshold by
 # construction; see tests/unit/test_adhoc_bypasses_rating_gate.py.
 
@@ -90,6 +93,8 @@ jobs:
           VAR_PROXY_POOL_MAX_FAILURES: ${{ vars.PROXY_POOL_MAX_FAILURES || 3 }}
           VAR_PROXY_MODULES_JSON: ${{ vars.PROXY_MODULES_JSON }}
           VAR_PROXY_SPIDER_ENABLED: ${{ github.event_name == 'workflow_dispatch' && (inputs.proxy_spider && 'true' || 'false') || 'true' }}
+          # Same default as scheduled DailyIngestion and the AdHoc dispatch.
+          VAR_PROXY_QBITTORRENT_ENABLED: 'false'
           VAR_LOGIN_PROXY_NAME: ${{ vars.LOGIN_PROXY_NAME || '' }}
           VAR_CF_BYPASS_SERVICE_PORT: ${{ vars.CF_BYPASS_SERVICE_PORT || '8000' }}
           VAR_CF_BYPASS_ENABLED: ${{ vars.CF_BYPASS_ENABLED || 'True' }}
@@ -107,6 +112,11 @@ jobs:
           VAR_AD_HOC_DIR: ${{ vars.AD_HOC_DIR || 'reports/AdHoc' }}
           VAR_TORRENT_CATEGORY_ADHOC: ${{ vars.TORRENT_CATEGORY_ADHOC }}
           VAR_TORRENT_SAVE_PATH: ${{ vars.TORRENT_SAVE_PATH }}
+          VAR_AUTO_START: ${{ vars.AUTO_START }}
+          VAR_SKIP_CHECKING: ${{ vars.SKIP_CHECKING || 'False' }}
+          VAR_REQUEST_TIMEOUT: ${{ vars.REQUEST_TIMEOUT || '30' }}
+          VAR_DELAY_BETWEEN_ADDITIONS: ${{ vars.DELAY_BETWEEN_ADDITIONS }}
+          VAR_UPLOADER_LOG_FILE: ${{ vars.UPLOADER_LOG_FILE || 'logs/qb_uploader.log' }}
           VAR_STORAGE_BACKEND: d1
           VAR_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           VAR_CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

@@ -570,6 +570,25 @@ class QBittorrentClient:
             )
         resp.raise_for_status()
 
+    def start_torrents(self, hashes: Iterable[str]) -> None:
+        """Start (resume) the given torrents — inverse of :meth:`stop_torrents`.
+
+        qB v5 renamed the endpoint to ``/torrents/start``; fall back to the
+        v4.x ``/torrents/resume`` on 404.
+        """
+        hash_list = [h for h in hashes if h]
+        if not hash_list:
+            return
+        data = {"hashes": "|".join(hash_list)}
+        resp = self.session.post(
+            f"{self.base_url}/api/v2/torrents/start", data=data, **self._request_kwargs()
+        )
+        if resp.status_code == 404:
+            resp = self.session.post(
+                f"{self.base_url}/api/v2/torrents/resume", data=data, **self._request_kwargs()
+            )
+        resp.raise_for_status()
+
     def recheck_torrents(self, hashes: Iterable[str]) -> None:
         """Force qB to re-verify the given torrents against on-disk data."""
         hash_list = [h for h in hashes if h]

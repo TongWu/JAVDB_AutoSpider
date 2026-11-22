@@ -105,7 +105,7 @@ on:
         default: true
         type: boolean
       align_execute_delete:
-        description: 'Alignment: run rclone purge on purge-plan CSV (destructive)'
+        description: 'Alignment: schedule purge of rows whose upgrade qB accepted; daily dedup executor purges once the upgrade completes (destructive; requires align_enqueue_qb)'
         required: false
         default: false
         type: boolean

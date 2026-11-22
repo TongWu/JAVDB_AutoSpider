@@ -497,7 +497,7 @@ These arguments control the `--align-inventory-history` sub-command, which align
 | `--align-no-login` | Skip movies requiring JavDB login instead of attempting authentication | `False` |
 | `--align-shuffle` | Randomise processing queue to avoid consecutive failures on similar prefixes | `False` |
 | `--align-enqueue-qb` | Enqueue upgrade magnets to qBittorrent | `False` |
-| `--align-execute-delete` | Run rclone purge on purge-plan CSV (destructive) | `False` |
+| `--align-execute-delete` | Schedule purge-plan rows whose upgrade torrent qB accepted as pending dedup records; the daily `apps.cli.rclone.manager --execute` step purges each folder only once its replacement completes, or once the GDrive inventory holds a superseding non-empty copy of the same code (a 中字 copy of a 无字 folder, or a larger copy with the same subtitle state) that is confirmed non-empty on the remote (destructive; requires `--align-enqueue-qb`) | `False` |
 | `--align-output-dir` | Output directory for generated reports/plan files | `""` |
 | `--align-qb-category` | qBittorrent category override for upgrade enqueue | `""` |
 
@@ -577,9 +577,9 @@ Undoes D1/SQLite writes from an in-progress or failed workflow run. Supports bot
 | `--session-id` | ReportSessions.Id to roll back | `None` |
 | `--run-id` | GITHUB_RUN_ID of the failed run | `None` |
 | `--attempt` | GITHUB_RUN_ATTEMPT (used with `--run-id`) | `None` |
-| `--run-started-at` | ISO timestamp of the failed run's start | `None` |
+| `--run-started-at` | ISO timestamp of the failed run's start. Window fallback (without `--include-orphaned`): scanned only when no `--session-id` was given AND (`--run-id` was not given OR it found no session); with `--run-id` it keeps that run's sessions and RunId-less ones, without `--run-id` it is unfiltered | `None` |
 | `--scope` | Limit cleanup to one logical DB: `reports`, `operations`, `history`, or `all` | `all` |
-| `--include-orphaned` | Also include in_progress sessions in the `--run-started-at` window | `False` |
+| `--include-orphaned` | Always scan the `--run-started-at` window, even when `--session-id`/`--run-id` matched, and union the results. This scan is unfiltered: it can include other runs' in_progress sessions, so preview before `--apply` | `False` |
 | `--failure-reason` | Annotation persisted to ReportSessions.FailureReason | Auto-derived |
 | `--dry-run` | Show what would be deleted (default) | `True` |
 | `--apply` | Actually perform the rollback | `False` |
@@ -587,8 +587,8 @@ Undoes D1/SQLite writes from an in-progress or failed workflow run. Supports bot
 | `--shard-date` | YYYY-MM-DD shard date for MovieClaim coordinator rollback | Today |
 | `--no-claim-rollback` | Skip MovieClaim coordinator's rollback_staged_movies call | `False` |
 | `--auto-resume-finalizing` | For pending-mode sessions in `finalizing` status, drive them to `committed` | `True` |
-| `--no-auto-resume-finalizing` | Refuse to act on a `finalizing` session; surface it as failed | `False` |
-| `--claim-rollback-attempts` | Retry count for rollback_staged_movies on transient failures | `3` |
+| `--no-auto-resume-finalizing` | Refuse to act on a pending `finalizing` session when `--scope` is `reports`, `history` or `all`; report it in `failed_sessions` (status unchanged) | `False` |
+| `--claim-rollback-attempts` | Total attempts (not retries) for rollback_staged_movies on transient failures | `3` |
 | `--log-level` | Logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR` | `INFO` |
 
 ### Exit Codes
@@ -596,18 +596,18 @@ Undoes D1/SQLite writes from an in-progress or failed workflow run. Supports bot
 | Code | Meaning |
 |------|---------|
 | `0` | Success (or dry-run finished with no errors) |
-| `2` | Session is committed (refused without `--force`), or cross-day reject |
+| `2` | Session is committed (refused without `--force`), a pending `finalizing` session refused under `--no-auto-resume-finalizing`, cross-day reject, or an unparseable `--run-started-at` |
 | `3` | Cannot connect to D1/SQLite |
-| `4` | Partial failure (some sessions left `failed` with non-zero drift) |
+| `4` | Partial failure (a session's rollback errored), refusals of different kinds in one run (committed / `finalizing` plus cross-day), or `drift_total > 0` after `--apply` |
 
 ### Examples
 
 ```bash
 # Dry-run targeted rollback
-python3 -m apps.cli.db.rollback --session-id 42
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001
 
 # Apply targeted rollback
-python3 -m apps.cli.db.rollback --session-id 42 --apply
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --apply
 
 # Rollback by GitHub run identity
 python3 -m apps.cli.db.rollback --run-id 12345 --attempt 1
@@ -618,13 +618,13 @@ python3 -m apps.cli.db.rollback \
   --run-started-at 2026-05-04T19:30:00Z
 
 # Partial scope
-python3 -m apps.cli.db.rollback --session-id 42 --scope history
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --scope history
 
 # Force rollback of committed session
-python3 -m apps.cli.db.rollback --session-id 42 --apply --force
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --apply --force
 
 # Legacy sweep (include orphaned sessions in window)
-python3 -m apps.cli.db.rollback --session-id 42 \
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 \
   --run-started-at 2026-05-04T19:30:00Z --include-orphaned
 ```
 
@@ -1019,6 +1019,12 @@ Scrapes every active `ActorSubscription` through the existing AdHoc spider path
 and writes genuinely new releases into the `NewWorks` feed (ADR-054 WS2). It
 does not add a new rating-threshold bypass path; AdHoc index selection already
 ignores the phase-2 rating and comment gates.
+
+Like `AdHocIngestion.yml`, each actor's spider CSV is uploaded to qBittorrent
+via `apps.cli.qb.uploader --mode adhoc` (category `TORRENT_CATEGORY_ADHOC`)
+before the session's pending history is committed, so only accepted magnets
+land in `TorrentHistory`. If the upload fails (qBittorrent unreachable or
+uploader exit != 0) the session is rolled back and the command exits non-zero.
 
 ### Arguments
 

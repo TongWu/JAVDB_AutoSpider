@@ -1,4 +1,8 @@
-"""Dedup purge waits for qBittorrent to accept the replacement torrent (BFR-051)."""
+"""Dedup purge waits for the replacement torrent to complete (BFR-051).
+
+A merely queued replacement does not count: it can stall with no seeders and
+never arrive, and the purge would then leave the library with no copy.
+"""
 import contextlib
 from types import SimpleNamespace
 import os
@@ -17,7 +21,8 @@ def repo(acquisition_outcome_conn):
     return AcquisitionOutcomeRepo(acquisition_outcome_conn)
 
 
-def _queue(repo, code, category, queued_at, state="queued", qb_hash="h1"):
+# Defaults to 'completed': only a finished replacement licenses a purge.
+def _queue(repo, code, category, queued_at, state="completed", qb_hash="h1"):
     repo._conn.execute(
         "INSERT INTO AcquisitionOutcome (qb_hash, video_code, category, state, queued_at) "
         "VALUES (?, ?, ?, ?, ?)",
@@ -46,38 +51,120 @@ def utc_local():
         time.tzset()
 
 
-class TestHasAcceptedSince:
+class TestHasCompletedSince:
     def test_same_second_counts(self, repo):
         _queue(repo, "abc-123", "subtitle", "2026-11-20T12:00:00.250000Z")
-        assert repo.has_accepted_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
+        assert repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
+
+    # 'in_library' alone is not proof: the landing pass promotes a merely
+    # queued row on a video_code match against the old folder itself.
+    @pytest.mark.parametrize("state,expected", [
+        ("queued", False), ("downloading", False), ("stalled", False),
+        ("completed", True), ("in_library", False),
+    ])
+    def test_only_finished_states_count(self, repo, state, expected):
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:00:00Z", state=state)
+        assert repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00") is expected
+
+    def test_in_library_with_completed_at_counts(self, repo):
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:00:00Z", state="in_library")
+        repo._conn.execute(
+            "UPDATE AcquisitionOutcome SET completed_at = '2026-11-20T14:00:00Z'")
+        assert repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
 
     def test_earlier_acquisition_does_not_count(self, repo):
         # e.g. the 无字 torrent that produced the folder being replaced
         _queue(repo, "ABC-123", "no_subtitle", "2026-11-19T12:00:00Z")
-        assert not repo.has_accepted_since("ABC-123", "no_subtitle", "2026-11-20T12:00:00")
+        assert not repo.has_completed_since("ABC-123", "no_subtitle", "2026-11-20T12:00:00")
 
     def test_failed_does_not_count(self, repo):
         _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:00:00Z", state="failed")
-        assert not repo.has_accepted_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
+        assert not repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
+
+    # A re-queued hash keeps its old completed_at (upsert COALESCE): that
+    # belongs to a previous download and must not license a purge.
+    @pytest.mark.parametrize("state", ["queued", "failed"])
+    def test_stale_completed_at_from_earlier_download_does_not_count(self, repo, state):
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:00:00Z", state=state)
+        repo._conn.execute(
+            "UPDATE AcquisitionOutcome SET completed_at = '2026-11-10T09:00:00Z'")
+        assert not repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
+
+    # Completed after the detect time but before this re-queue: still the old download.
+    def test_completed_at_before_requeue_does_not_count(self, repo):
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:02:00Z", state="queued")
+        repo._conn.execute(
+            "UPDATE AcquisitionOutcome SET completed_at = '2026-11-20T12:01:00Z'")
+        assert not repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
 
     def test_other_category_does_not_count(self, repo):
         _queue(repo, "ABC-123", "hacked_subtitle", "2026-11-20T13:00:00Z")
-        assert not repo.has_accepted_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
+        assert not repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
+
+
+def _inv_row(path="/2026/A/ABC-123/有码-无字"):
+    return {**_row(""), "ExistingSensor": "有码", "ExistingSubtitle": "无字",
+            "ExistingGdrivePath": path}
+
+
+def _entry(path, size, sensor="有码", subtitle="中字"):
+    return SimpleNamespace(sensor_category=sensor, subtitle_category=subtitle,
+                           folder_size=size, folder_path=path)
+
+
+def _scan_inventory(monkeypatch, inv):
+    """Stub the RcloneInventory read (the scan snapshot the keeper guard uses)."""
+    for name in ("_legacy_load_rclone_inventory", "_csv_load_rclone_inventory"):
+        monkeypatch.setattr(f"javdb.spider.services.dedup_store.{name}", lambda _p: inv)
 
 
 class TestReplacementAccepted:
-    def test_inventory_record_needs_no_replacement(self, repo):
-        assert service._replacement_accepted(_row(""), lambda: repo)
+    # An inventory record used to pass unconditionally; it now needs a live,
+    # non-empty same-family keeper (an empty 中字 dir must not license
+    # deleting the only real copy).
+    def test_inventory_record_purged_with_live_keeper(self, repo):
+        inv = lambda: {"ABC-123": [_entry("/2026/A/ABC-123/有码-中字", 500)]}
+        assert service._replacement_accepted(_inv_row(), lambda: repo, inv)
+
+    @pytest.mark.parametrize("entries,excluded", [
+        ([], frozenset()),                                          # keeper gone
+        ([_entry("/k", 0)], frozenset()),                           # empty keeper
+        ([_entry("/k", 500)], frozenset({"/k"})),                   # keeper itself doomed
+        ([_entry("/k", 500, sensor="无码破解")], frozenset()),       # other family
+        ([_entry("/2026/A/ABC-123/有码-无字", 500)], frozenset()),   # the folder itself
+    ])
+    def test_inventory_record_held_without_live_keeper(self, repo, entries, excluded):
+        inv = lambda: {"ABC-123": entries}
+        assert not service._replacement_accepted(_inv_row(), lambda: repo, inv, excluded)
 
     @pytest.mark.parametrize("new_cat,acq_cat", [
         ("中字", "subtitle"),
         ("中字-破解", "hacked_subtitle"),
         ("no_subtitle", "no_subtitle"),
     ])
-    def test_held_until_queued_after_detection(self, repo, new_cat, acq_cat):
+    def test_held_until_completed_after_detection(self, repo, new_cat, acq_cat):
         assert not service._replacement_accepted(_row(new_cat), lambda: repo)
         _queue(repo, "ABC-123", acq_cat, "2026-11-20T12:05:00Z")
         assert service._replacement_accepted(_row(new_cat), lambda: repo)
+
+    @pytest.mark.parametrize("state", ["queued", "downloading", "stalled"])
+    def test_unfinished_replacement_is_held(self, repo, state):
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:05:00Z", state=state)
+        assert not service._replacement_accepted(_row("中字"), lambda: repo)
+
+    def test_landing_pass_promotion_does_not_release(self, repo):
+        # ReconcileLibrary's landing pass sees the OLD folder (same video_code)
+        # in the gdrive ledger and promotes the queued replacement to in_library.
+        from javdb.ops.reconcile.service import _derive_in_library
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:05:00Z", state="queued")
+        ledger = SimpleNamespace(list_present_video_codes=lambda _sources: ["ABC-123"])
+        assert _derive_in_library(ledger, repo, "2026-11-20T13:00:00Z") == 1
+        assert repo.get("h1").state == "in_library"
+        assert not service._replacement_accepted(_row("中字"), lambda: repo)
+
+        # qB cleanup later reports the torrent completed: now it may go.
+        repo.mark_state("h1", "completed", completed_at="2026-11-21T00:00:00Z")
+        assert service._replacement_accepted(_row("中字"), lambda: repo)
 
     def test_unknown_category_is_held(self, repo):
         _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:05:00Z")
@@ -96,8 +183,9 @@ def test_filter_keeps_ready_rows_and_holds_on_lookup_error(monkeypatch, repo):
         yield repo
 
     monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
+    _scan_inventory(monkeypatch, {"ABC-123": [_entry("/keeper", 500)]})
     _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:05:00Z")
-    rows = [_row("中字"), _row("中字", code="XYZ-999"), _row("")]
+    rows = [_row("中字"), _row("中字", code="XYZ-999"), _inv_row()]
     assert service._filter_accepted_replacements(rows) == [rows[0], rows[2]]
 
     @contextlib.contextmanager
@@ -106,7 +194,7 @@ def test_filter_keeps_ready_rows_and_holds_on_lookup_error(monkeypatch, repo):
         yield
 
     monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", broken_open)
-    assert service._filter_accepted_replacements([_row("中字"), _row("")]) == [_row("")]
+    assert service._filter_accepted_replacements([_row("中字"), _inv_row()]) == [_inv_row()]
 
 
 @patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
@@ -132,7 +220,14 @@ def test_executor_holds_until_replacement_accepted(mock_run, _export, _dn, tmp_p
     mock_run.assert_not_called()
     assert load_dedup_csv(path)[0]['is_deleted'] == 'False'
 
-    _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:05:00Z")
+    # Queued in qB but not finished (e.g. no seeders): still held, still pending.
+    _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:05:00Z", state="queued")
+    assert service.run_execute_from_csv(path, dry_run=False) == 0
+    mock_run.assert_not_called()
+    assert load_dedup_csv(path)[0]['is_deleted'] == 'False'
+
+    # A later run re-evaluates the held row once the replacement completed.
+    repo._conn.execute("UPDATE AcquisitionOutcome SET state = 'completed' WHERE qb_hash = 'h1'")
     assert service.run_execute_from_csv(path, dry_run=False) == 0
     mock_run.assert_called()
     assert load_dedup_csv(path)[0]['is_deleted'] == 'True'
@@ -233,6 +328,7 @@ def test_executor_ignores_inventory_copies_that_are_themselves_pending(mock_run,
     inv = {"ABC-123": [SimpleNamespace(sensor_category="有码", subtitle_category="中字",
                                        folder_size=500, folder_path=other)]}
     monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory", lambda _p: inv)
+    _scan_inventory(monkeypatch, inv)
     path = str(tmp_path / 'dedup.csv')
     with open(path, 'w', newline='', encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=list(DedupRecord._fields))
@@ -245,3 +341,154 @@ def test_executor_ignores_inventory_copies_that_are_themselves_pending(mock_run,
     service.run_execute_from_csv(path, dry_run=False, from_file_only=True)
     purged = " ".join(" ".join(c.args[0]) for c in mock_run.call_args_list)
     assert held.lstrip("/") not in purged
+
+
+# The keeper is judged by the fresh RcloneInventory scan, not the Ledger: the
+# Ledger lags until the hourly reconcile, so a keeper emptied since then still
+# shows size 500 there (first case) while the scan the report used says 0.
+@pytest.mark.parametrize("ledger_size,scan_size,purged", [(500, 0, False), (0, 500, True)])
+@patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
+@patch('javdb.integrations.rclone.manager.service.export_dedup_history')
+@patch('javdb.integrations.rclone.dedup.subprocess.run')
+def test_executor_purges_inventory_record_only_with_nonempty_keeper(
+        mock_run, _export, _dn, tmp_path, monkeypatch, ledger_size, scan_size, purged):
+    """Inventory dedup kept an empty 中字 dir: its real 无字 loser must survive."""
+    from javdb.spider.services.dedup_store import append_dedup_record, load_dedup_csv
+    from javdb.spider.services.dedup_types import DedupRecord
+
+    mock_run.return_value = MagicMock(returncode=0)
+    loser, keeper = '2026/A/ABC-123/有码-无字', '2026/A/ABC-123/有码-中字'
+    monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory",
+                        lambda _p: {"ABC-123": [_entry(keeper, ledger_size), _entry(loser, 4000, subtitle="无字")]})
+    _scan_inventory(monkeypatch, {"ABC-123": [_entry(keeper, scan_size), _entry(loser, 4000, subtitle="无字")]})
+    monkeypatch.setattr("javdb.integrations.rclone.dedup._get_folder_stats", lambda _p: (scan_size, 1))
+    path = str(tmp_path / 'dedup.csv')
+    append_dedup_record(path, DedupRecord(
+        'ABC-123', '有码', '无字', loser, 4000, '', 'Rule2', '2026-11-20 12:00:00', 'False', ''))
+
+    assert service.run_execute_from_csv(path, dry_run=False) == 0
+    assert mock_run.called is purged
+    assert load_dedup_csv(path)[0]['is_deleted'] == str(purged)
+
+
+# The scan can be stale: a keeper deleted (or emptied) on the remote since then
+# must not license purging what may now be the only copy.
+@pytest.mark.parametrize("remote_stats", [None, (0, 0)])
+@patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
+@patch('javdb.integrations.rclone.manager.service.export_dedup_history')
+@patch('javdb.integrations.rclone.dedup.subprocess.run')
+def test_executor_holds_inventory_record_when_keeper_gone_on_remote(
+        mock_run, _export, _dn, tmp_path, monkeypatch, remote_stats):
+    from javdb.spider.services.dedup_store import append_dedup_record, load_dedup_csv
+    from javdb.spider.services.dedup_types import DedupRecord
+
+    mock_run.return_value = MagicMock(returncode=0)
+    loser, keeper = '2026/A/ABC-123/有码-无字', '2026/A/ABC-123/有码-中字'
+    inv = {"ABC-123": [_entry(keeper, 500), _entry(loser, 4000, subtitle="无字")]}
+    monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory", lambda _p: inv)
+    _scan_inventory(monkeypatch, inv)
+    monkeypatch.setattr("javdb.integrations.rclone.dedup._get_folder_stats", lambda _p: remote_stats)
+    path = str(tmp_path / 'dedup.csv')
+    append_dedup_record(path, DedupRecord(
+        'ABC-123', '有码', '无字', loser, 4000, '', 'Rule2', '2026-11-20 12:00:00', 'False', ''))
+
+    assert service.run_execute_from_csv(path, dry_run=False) == 0
+    assert not mock_run.called
+    assert load_dedup_csv(path)[0]['is_deleted'] == 'False'
+
+
+# A superseding 中字 copy only counts if it holds data: the scan registers bare dirs.
+@pytest.mark.parametrize("size,expected", [(0, False), (700, True)])
+def test_landed_zhongzi_copy_must_be_nonempty(size, expected):
+    row = {**_row("subtitle"), "ExistingSensor": "有码", "ExistingSubtitle": "无字",
+           "ExistingGdrivePath": "/2026/A/ABC-123/有码-无字", "ExistingFolderSize": "4000"}
+    inv = {"ABC-123": [_entry("/2026/A/ABC-123/有码-中字", size)]}
+    assert service._landed_replacement(row, inv) is expected
+
+
+# A spider record released only by a superseding copy in the (cached) inventory
+# must see that copy on the remote before its folder is purged.
+@pytest.mark.parametrize("remote_stats,purged", [(None, False), ((0, 0), False), ((700, 3), True)])
+@patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
+@patch('javdb.integrations.rclone.manager.service.export_dedup_history')
+@patch('javdb.integrations.rclone.dedup.subprocess.run')
+def test_landed_release_confirms_copy_on_remote(
+        mock_run, _export, _dn, tmp_path, monkeypatch, repo, remote_stats, purged):
+    from javdb.spider.services.dedup_store import append_dedup_record, load_dedup_csv
+    from javdb.spider.services.dedup_types import DedupRecord
+
+    @contextlib.contextmanager
+    def fake_open():
+        yield repo
+
+    monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
+    loser, landed = '2026/A/ABC-123/有码-无字', '2026/A/ABC-123/有码-中字'
+    monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory",
+                        lambda _p: {"ABC-123": [_entry(landed, 700)]})
+    monkeypatch.setattr("javdb.integrations.rclone.dedup._get_folder_stats", lambda _p: remote_stats)
+    mock_run.return_value = MagicMock(returncode=0)
+    path = str(tmp_path / 'dedup.csv')
+    append_dedup_record(path, DedupRecord(
+        'ABC-123', '有码', '无字', loser, 100, '中字', 'Subtitle upgrade',
+        '2026-11-20 12:00:00', 'False', ''))
+
+    assert service.run_execute_from_csv(path, dry_run=False) == 0
+    assert mock_run.called is purged
+    assert load_dedup_csv(path)[0]['is_deleted'] == str(purged)
+
+
+
+# Any one superseding copy confirmed on the remote is enough: a vanished
+# first candidate must not hide a valid second one.
+def test_landed_release_needs_only_one_remote_copy(tmp_path, monkeypatch):
+    stats = {"gdrive:2026/A/ABC-123/有码-中字": None, "gdrive:2026/A/ABC-123/有码-无字-big": (9000, 2)}
+    monkeypatch.setattr("javdb.integrations.rclone.dedup._get_folder_stats",
+                        lambda p: next((v for k, v in stats.items() if p.endswith(k.split(":", 1)[1])), None))
+    assert service._any_nonempty_on_remote(
+        ["2026/A/ABC-123/有码-中字", "2026/A/ABC-123/有码-无字-big"], "gdrive", "")
+    assert not service._any_nonempty_on_remote(["2026/A/ABC-123/有码-中字"], "gdrive", "")
+    row = {**_row("subtitle"), "ExistingSensor": "有码", "ExistingSubtitle": "无字",
+           "ExistingGdrivePath": "/x/有码-无字", "ExistingFolderSize": "4000"}
+    out = []
+    inv = {"ABC-123": [_entry("/a/有码-中字", 700), _entry("/b/有码-中字", 800)]}
+    assert service._landed_replacement(row, inv, landed_out=out)
+    assert out == ["/a/有码-中字", "/b/有码-中字"]
+
+
+# Two records for one folder, each released by a superseding copy: each needs
+# one of its own copies on the remote. The small record's larger 无字 copy is
+# not a candidate for the large record, so it must not vouch for it.
+@patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
+@patch('javdb.integrations.rclone.manager.service.export_dedup_history')
+@patch('javdb.integrations.rclone.dedup.subprocess.run')
+def test_landed_release_checks_each_record_own_copy(mock_run, _export, _dn, tmp_path, monkeypatch, repo):
+    import csv
+    from javdb.spider.services.dedup_types import DedupRecord
+
+    @contextlib.contextmanager
+    def fake_open():
+        yield repo
+
+    monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
+    loser, zh, big = '2026/A/ABC-123/有码-无字', '2026/A/ABC-123/有码-中字', '2026/A/ABC-123/有码-无字-big'
+    monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory",
+                        lambda _p: {"ABC-123": [_entry(zh, 700), _entry(big, 2000, subtitle="无字")]})
+    stats = {zh: None, big: (2000, 1)}
+    monkeypatch.setattr("javdb.integrations.rclone.dedup._get_folder_stats",
+                        lambda p: next((v for k, v in stats.items() if p.endswith(k)), None))
+    mock_run.return_value = MagicMock(returncode=0)
+    path = str(tmp_path / 'dedup.csv')
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=list(DedupRecord._fields))
+        writer.writeheader()
+        for size in (3000, 100):
+            writer.writerow(DedupRecord(
+                'ABC-123', '有码', '无字', loser, size, '中字', 'Subtitle upgrade',
+                '2026-11-20 12:00:00', 'False', '')._asdict())
+
+    service.run_execute_from_csv(path, dry_run=False, from_file_only=True)
+    mock_run.assert_not_called()
+
+    stats[zh] = (700, 3)  # the large record's own copy is back: purge
+    service.run_execute_from_csv(path, dry_run=False, from_file_only=True)
+    mock_run.assert_called()

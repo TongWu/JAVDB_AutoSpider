@@ -19,10 +19,12 @@ Lookup precedence (most specific wins; results are unioned):
 * ``--session-id`` (when given)
 * ``(RunId, RunAttempt)`` lookup (when ``--run-id`` and ``--attempt``
   are both given)
-* ``DateTimeCreated >= --run-started-at`` window scan, **only** when
-  ``--include-orphaned`` is set (legacy behaviour kept opt-in to avoid
-  the 2026-05-08 incident where a manual ``--session-id`` cleanup
-  silently expanded to also clean a sibling session in the same window).
+* ``DateTimeCreated >= --run-started-at`` window scan, when
+  ``--include-orphaned`` is set or no other source yielded a session.
+  The implicit fallback with ``--run-id`` keeps only this run's sessions
+  and RunId-less ones; ``--include-orphaned`` (unfiltered, unioned) stays
+  opt-in to avoid the 2026-05-08 incident where a manual ``--session-id``
+  cleanup silently expanded to also clean a sibling session.
 
 The default mode is dry-run so an operator can inspect what would be
 deleted before passing ``--apply``.
@@ -126,8 +128,8 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help="ISO timestamp of the failed run's start. Used for the cross-"
              "day sanity check on every candidate session and as the lower "
-             "bound for the legacy window scan when --include-orphaned is "
-             "supplied.",
+             "bound for the window scan (used when nothing else matched, or "
+             "always with --include-orphaned).",
     )
     parser.add_argument(
         "--scope",

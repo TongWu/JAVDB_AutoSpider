@@ -1,6 +1,6 @@
 # BFR-052：生产全链路审计——NULL 磁链历史行及其他资料丢失路径
 
-**状态**：Open
+**状态**：Fixed
 **日期**：2026-11-22
 **严重度**：Critical
 **影响范围**：`javdb/storage/history_manager.py`、`javdb/pipeline/subscription_monitor.py`、`javdb/storage/repos/acquisition_outcome_repo.py`、`javdb/integrations/pikpak/bridge/service.py`、`javdb/storage/rollback/core.py`、`apps/cli/db/commit_session.py`、`javdb/migrations/tools/align_inventory_with_moviehistory.py`
@@ -63,7 +63,32 @@ BFR-051 之后，我们对整条生产链路按同类 bug 做了一次审计。�
   - 没有应用 session id 的行一律保留，包括 v5→v6 迁移产生的行和旧的 snowflake id。
   - **其余 NULL 行全部保持原样。** 报告记录无法证明 qB 当时收下了该磁链，所以被覆盖的行不从 `ReportTorrents` 恢复。
   - 这些行和现在一样，仍把对应分类记为已拥有。只是它们的 `Size`、`FileCount`、`ResolutionType` 仍为空，所以重下载升级的大小比较会继续跳过它们。
-- **B–H**：仍是待办，在 Follow-Up 中跟踪，将分别用独立 PR 落地。
+- **D1 修复结果**（2026-11-22，#343 合并后）：删除了 4,529 行 phantom 行，剩余 895 行 NULL 行按规则保留。
+- **B — SubscriptionMonitor**（`javdb/pipeline/subscription_monitor.py`、`SubscriptionMonitor.yml`）：
+  - 每个演员的 spider CSV 先经 `apps.cli.qb.uploader --mode adhoc --session-id …` 上传，再执行 `commit_spider_session`，这样被拒绝的磁链会先被撤销暂存。
+  - 上传失败时回滚该 session，run 以失败结束。
+- **C — dedup 删除门槛**（`acquisition_outcome_repo.has_completed_since`、`rclone/manager/service.py`）：
+  - spider 记录的替代种子必须**下载完成**，才允许删除旧片。之前除 `failed` 外的任何状态都算数，也就是仅排队就够了。
+  - 单凭 `in_library` 不再算数，因为每小时的入库判定只按番号提升状态，用到的正是即将被替换的旧文件夹。
+  - 被挂起的记录每次运行都会重新检查。
+- **D — PikPak bridge**（`pikpak/bridge/service.py`）：
+  - 检查返回的任务 phase。`ERROR` 时不动 qB。
+  - 已接受的任务记为 PikpakHistory `submitted`，任务 id 和提交时间写在 `ErrorMessage` 里，因此不用改表结构。qB 种子改为**暂停**，不再删除。
+  - 之后每次运行都轮询 `offline_list`：
+    - `COMPLETE`：删除 qB 副本，记为 `success`，并把 AcquisitionOutcome 标为 `completed`，让等待中的 dedup 记录得以放行。
+    - `ERROR`、任务已消失，或提交 7 天后仍未完成：恢复 qB 种子，记为 `failed`。
+  - 所有失败路径都会恢复种子。如果恢复失败，不写终态 `failed`，下次运行会重试。
+  - 唯一例外：PikPak 已报告 `COMPLETE`，但完成状态写不进去时，qB 副本保持**暂停**，记录保持 `submitted`，直到之后某次运行成功写入。
+  - 已提交的种子按哈希查询，即使暂停后不在 qB 的 `downloading` 过滤结果里，也仍会被检查。
+  - `submitted` 记录写入时不带 `SessionId`，所以 session 回滚会保留它。回滚无法撤销 PikPak 任务和暂停操作；没有这条记录，暂停的种子之后的每次扫描都找不到。
+  - 历史记录写入失败（包括 CSV）按写入失败处理：种子会被恢复，而不是让异常中止整个批次。
+- **E — 回滚时间窗口兜底**（`rollback/core.py`）：隐式的 `--run-started-at` 兜底只保留本 RunId 与 attempt 的 session，以及没有 RunId 的孤儿 session。`--include-orphaned` 的含义不变。
+- **F — commit 预读状态**（`lifecycle_helpers.SessionPreState.read_failed`、`apps/cli/db/commit_session.py`）：状态读取失败按 commit 失败处理（非零退出、不做状态迁移）。不再退化为已废弃、会跳过排空的 `audit` 模式。
+- **G — alignment 删除**（`align_inventory_with_moviehistory.py`）：
+  - `--execute-delete` 必须配合 `--enqueue-qb`。
+  - 只保留 qB 已收下替代种子的番号，它们的删除改为**登记**成待处理的 DedupRecords，不再当场执行。
+  - 每个加入 qB 的种子都写一行 AcquisitionOutcome `queued`，所以每日 dedup 执行器按与 C 相同的门槛放行删除：替代种子已**下载完成**，或者库存中已有更好的非空副本、且已在远端确认。单凭 `in_library` 永远不算数。
+- **H — 库存 dedup 保留副本**（`rclone/manager/service.py`）：库存来源的记录，只有当最新的 RcloneInventory 扫描中还有同番号的其他非空文件夹、且该文件夹本身不在待删列表里时，才执行删除；删除前还要用 `rclone size` 确认该保留副本在远端仍非空，因为扫描结果可能已过时。否则挂起。
 
 ## 副作用
 
@@ -73,14 +98,16 @@ BFR-051 之后，我们对整条生产链路按同类 bug 做了一次审计。�
 ## 后续
 
 - [x] A：不再暂存空磁链分类
-- [ ] A：修复 D1（删除 phantom 行）
-- [ ] B：SubscriptionMonitor 先上传 qB，再提交 history
-- [ ] C：替代种子下载完成或入库后，dedup 才删除旧片
-- [ ] D：PikPak 任务完成前，PikPak bridge 保留 qB 副本
-- [ ] E：回滚的时间窗口兜底按 RunId 过滤
-- [ ] F：commit_session 预读状态失败时按失败处理
-- [ ] G：alignment 只删除 qB 已收下替代种子的番号
-- [ ] H：库存 dedup 保留的副本必须有内容
+- [x] A：修复 D1（删除 phantom 行）
+- [x] B：SubscriptionMonitor 先上传 qB，再提交 history
+- [x] C：替代种子下载完成后（或已有在远端确认的更好副本），dedup 才删除旧片
+- [x] D：PikPak 任务完成前，PikPak bridge 保留 qB 副本
+- [x] E：回滚的时间窗口兜底按 RunId 过滤
+- [x] F：commit_session 预读状态失败时按失败处理
+- [x] G：alignment 删除改经 dedup 门槛登记，且只针对 qB 已收下替代种子的番号
+- [x] H：库存 dedup 保留的副本必须有内容
+- [ ] B–H 评审遗留：7 天超期的 PikPak 任务会在下次运行被重新提交，种子可能在暂停和恢复之间反复；只存在于 PikPak 的副本现在也会被 dedup 门槛视为已完成；运行前就已在 qB 中的 alignment 升级种子，`queued_at` 早于检测时间，它对应的删除要等中字副本出现在库存中才放行，而不是靠完成信号。
+- [ ] 回滚：带 `--run-id` 的隐式 `--run-started-at` 回退仍会保留 `RunId` 为空的 session，因此重跑的 `cleanup-on-failure` 可能不经预览就回滚并发本地运行的 session。需决定是否把 `RunId` 为空的 session 从自动回退中排除（在 CLI 或 `DailyIngestion.yml` 中实现）。
 - [ ] P1 静默失败项（run 显示绿色但实际什么都没做）：
   - 索引校验器的"内容结束"启发式判断；
   - 选片结果为 0 时没有保护；

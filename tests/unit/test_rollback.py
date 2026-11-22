@@ -283,6 +283,72 @@ class TestRollbackCliTargetResolution:
             42, 101, 102,
         ]
 
+    @staticmethod
+    def _patch_window_with_identities(monkeypatch, identities):
+        from javdb.storage.repos.session_lifecycle_repo import (
+            SessionLifecycleRepo,
+        )
+
+        monkeypatch.setattr(
+            rollback_core, "find_run_sessions", lambda run_id, attempt: [],
+        )
+        monkeypatch.setattr(
+            rollback_core,
+            "find_window_sessions",
+            lambda since, **_kw: list(identities),
+        )
+        monkeypatch.setattr(
+            SessionLifecycleRepo,
+            "get_session_run_identity",
+            lambda self, sid: identities[sid],
+        )
+
+    def test_implicit_window_fallback_skips_other_runs_sessions(
+        self, monkeypatch,
+    ):
+        """cleanup-on-failure of run X must not roll back a concurrent run's
+        live in_progress session just because the RunId lookup came back
+        empty and the window fallback kicked in."""
+        self._patch_window_with_identities(monkeypatch, {
+            "other-run": ("999", 1),
+            "orphan-null": (None, None),
+            "orphan-empty": ("  ", None),
+            "own-attempt": ("12345", 2),
+            "own-old-attempt": ("12345", 1),
+            # Same RunId but no recorded attempt: --attempt 2 cannot prove it is ours.
+            "own-unknown-attempt": ("12345", None),
+        })
+        args = argparse.Namespace(
+            session_id=None,
+            run_id="12345",
+            attempt=2,
+            run_started_at="2026-05-04T19:30:00Z",
+            include_orphaned=False,
+        )
+
+        assert rollback_core._resolve_target_sessions(
+            args, "2026-05-04 19:30:00",
+        ) == ["orphan-empty", "orphan-null", "own-attempt"]
+
+    def test_include_orphaned_keeps_unfiltered_window_with_run_id(
+        self, monkeypatch,
+    ):
+        self._patch_window_with_identities(monkeypatch, {
+            "other-run": ("999", 1),
+            "orphan-null": (None, None),
+        })
+        args = argparse.Namespace(
+            session_id=None,
+            run_id="12345",
+            attempt=2,
+            run_started_at="2026-05-04T19:30:00Z",
+            include_orphaned=True,
+        )
+
+        assert rollback_core._resolve_target_sessions(
+            args, "2026-05-04 19:30:00",
+        ) == ["orphan-null", "other-run"]
+
     def test_window_scan_db_error_propagates_as_exit_3(self, monkeypatch):
         """A transient DB error during the window-scan fallback must
         bubble up as exit-3 (the documented "could not connect" code),

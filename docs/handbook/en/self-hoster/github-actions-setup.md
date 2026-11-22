@@ -296,8 +296,11 @@ Go to **Actions > JavDB Ad-Hoc Ingestion Pipeline > Run workflow** and fill in:
 
 `SubscriptionMonitor.yml` runs daily at **14:00 UTC** and can also be triggered
 manually. It reads active `ActorSubscription` rows from D1, scrapes each actor
-through the existing AdHoc spider path, and writes genuinely new releases into
-the `NewWorks` feed.
+through the existing AdHoc spider path, uploads each actor's CSV to
+qBittorrent (category `TORRENT_CATEGORY_ADHOC`, `QB_*_ADHOC` credentials with
+fallback to `QB_*`), commits the session only after a successful upload, and
+writes genuinely new releases into the `NewWorks` feed. A failed qBittorrent
+upload rolls that session back and fails the job.
 
 Manual inputs:
 
@@ -352,7 +355,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `QBFileFilter.yml` | Cron (2h after daily ingestion) | Filter small files from recently added torrents |
 | `PurgeMissingFiles.yml` | Daily cron / manual dispatch | Delete `missingFiles` torrents from both qB instances: stop + recheck each, then delete the entry (with files only when content shrank past 50% and residue ≤ 100MB). Inputs: `dry_run`, `min_age_hours` (default 22) |
 | `ReconcileLibrary.yml` | Hourly cron / manual dispatch | Run ADR-033 closed-loop passes: acquisition outcomes against live qB state + ownership ledger (gdrive/qb/pikpak/nas) + consumption signal from media servers |
-| `SubscriptionMonitor.yml` | Daily cron / manual dispatch | Scrape followed actors through the AdHoc path and write the New Works feed |
+| `SubscriptionMonitor.yml` | Daily cron / manual dispatch | Scrape followed actors through the AdHoc path, upload to qBittorrent, and write the New Works feed |
 | `WeeklyDedup.yml` | Weekly cron | Rclone deduplication |
 | `RollbackD1.yml` | Manual dispatch | Manual session rollback |
 | `StaleSessionCleanup.yml` | Daily cron | Auto-cleanup sessions stuck > 48h |

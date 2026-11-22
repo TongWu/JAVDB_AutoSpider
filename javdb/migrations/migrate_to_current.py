@@ -292,7 +292,7 @@ def main() -> int:
     parser.add_argument(
         "--align-execute-delete",
         action="store_true",
-        help="Alignment: run rclone purge on purge-plan CSV (destructive)",
+        help="Alignment: schedule purge-plan rows whose upgrade qB accepted as pending dedup records; the daily rclone dedup executor purges each once its replacement completes (destructive; requires --align-enqueue-qb)",
     )
     parser.add_argument(
         "--align-output-dir",

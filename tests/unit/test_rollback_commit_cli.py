@@ -118,6 +118,7 @@ class _AuditPreState:
 
     write_mode = "audit"
     status = "in_progress"
+    read_failed = False
 
 
 def _stub_commit_window(monkeypatch, window, own_run_sessions):
@@ -303,3 +304,38 @@ def test_commit_session_run_lookup_failure_commits_explicit_then_fails(
     assert rc == 1
     assert marked == ["S-explicit"]
     assert '"ownership_lookup_failed": true' in capsys.readouterr().out
+
+
+def test_commit_session_refuses_when_pre_state_read_fails(monkeypatch):
+    """Regression: a transient D1 error on the pre-state read used to fall
+    back to write_mode='audit', skipping the Pending* drain while still
+    flipping the session to 'committed' (green run, stranded pending rows).
+    """
+    from javdb.storage.d1_client import D1TransientError
+    import javdb.storage.sessions.lifecycle_helpers as helpers
+
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    marked = _stub_commit_window(monkeypatch, window=[], own_run_sessions=[])
+    # Exercise the real helper so the D1 error flows through it.
+    monkeypatch.setattr(
+        commit_session, "read_session_pre_state", helpers.read_session_pre_state,
+    )
+
+    def _boom(_sid):
+        raise D1TransientError("D1 503")
+
+    monkeypatch.setattr(helpers, "db_get_session_status", _boom)
+    drained = []
+
+    class _HistoryRepo:
+        def commit_session(self, sid):
+            drained.append(sid)
+            return {}
+
+    monkeypatch.setattr(commit_session, "HistoryRepo", _HistoryRepo)
+
+    rc = commit_session.main(["--session-id", "S-1", "--no-claim-commit"])
+
+    assert rc == 1
+    assert marked == []
+    assert drained == []

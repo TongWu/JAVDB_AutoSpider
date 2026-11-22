@@ -469,6 +469,14 @@ The system uses three separate SQLite databases for concurrency and isolation.
 Configuration for the PikPak cloud download bridge. The bridge reads magnet
 links from qBittorrent and submits them as offline downloads to PikPak.
 
+A qBittorrent torrent (and its files) is deleted only after PikPak reports the
+offline task complete. Until then the torrent is paused and recorded in
+`PikpakHistory` as `submitted`; each later bridge run re-checks it — complete →
+delete from qBittorrent and mark `success`, failed → resume the torrent and mark
+`failed`. A task still not complete 7 days after submission is treated as failed
+(torrent resumed). Any failed submission also resumes the torrent, so nothing is
+left paused without a pending PikPak task.
+
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `PIKPAK_EMAIL` | `str` | `''` | PikPak account email. |

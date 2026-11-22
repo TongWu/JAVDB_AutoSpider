@@ -1027,7 +1027,8 @@ def test_enqueue_qb_from_csv_import_target_is_live(monkeypatch):
     # Bail out right after the import so the test touches no network.
     monkeypatch.setattr(qb_service, 'test_qbittorrent_connection', lambda _p: False)
 
-    assert mod._enqueue_qb_from_csv('missing.csv', use_proxy=False) is False
+    # Returns (all_ok, accepted_codes) so run_alignment can gate the purge.
+    assert mod._enqueue_qb_from_csv('missing.csv', use_proxy=False) == (False, set())
     assert calls == [False]
 
     # Every attribute the function reaches for must exist on the target module.

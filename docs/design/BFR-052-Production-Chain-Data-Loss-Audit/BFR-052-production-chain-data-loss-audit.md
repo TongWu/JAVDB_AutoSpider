@@ -1,6 +1,6 @@
 # BFR-052: Production-chain audit — NULL-magnet history rows and other data-loss paths
 
-**Status**: Open
+**Status**: Fixed
 **Date**: 2026-11-22
 **Severity**: Critical
 **Affected**: `javdb/storage/history_manager.py`, `javdb/pipeline/subscription_monitor.py`, `javdb/storage/repos/acquisition_outcome_repo.py`, `javdb/integrations/pikpak/bridge/service.py`, `javdb/storage/rollback/core.py`, `apps/cli/db/commit_session.py`, `javdb/migrations/tools/align_inventory_with_moviehistory.py`
@@ -63,7 +63,32 @@ Every run stayed green, because a NULL magnet is never validated anywhere.
   - Rows without an application session id are kept. That covers rows from the v5→v6 migration and legacy snowflake ids.
   - **Every other NULL row stays NULL.** A report row cannot prove that qB ever accepted a magnet, so overwritten rows are not restored from `ReportTorrents`.
   - Those rows keep counting their category as owned, as they do today. Only their `Size`, `FileCount` and `ResolutionType` stay empty, so the redownload-upgrade size check keeps skipping them.
-- **B–H**: still open. They are tracked in Follow-Up and each will land in its own PR.
+- **D1 repair result** (2026-11-22, after #343 merged): 4,529 phantom rows were deleted. 895 NULL rows remain, all kept on purpose.
+- **B — SubscriptionMonitor** (`javdb/pipeline/subscription_monitor.py`, `SubscriptionMonitor.yml`):
+  - Each actor's spider CSV goes through `apps.cli.qb.uploader --mode adhoc --session-id …` before `commit_spider_session`, so rejected magnets are unstaged first.
+  - If the upload fails, the session is rolled back and the run fails.
+- **C — dedup purge gate** (`acquisition_outcome_repo.has_completed_since`, `rclone/manager/service.py`):
+  - A spider replacement licenses a purge only once it has **completed**. Before this, any state except `failed` counted, so merely queued was enough.
+  - `in_library` alone no longer counts, because the hourly landing pass promotes rows by video code using the very folder being replaced.
+  - Held rows are re-checked every run.
+- **D — PikPak bridge** (`pikpak/bridge/service.py`):
+  - The returned task phase is checked. An `ERROR` phase leaves qB untouched.
+  - Accepted tasks are recorded as PikpakHistory `submitted`; the task id and the submission time go in `ErrorMessage`, so no schema change is needed. The qB torrent is **paused**, not deleted.
+  - Later runs poll `offline_list`:
+    - `COMPLETE`: delete the qB copy, record `success`, and mark the AcquisitionOutcome `completed`, so a waiting dedup record can be released.
+    - `ERROR`, the task has vanished, or it is still not complete after 7 days: resume the qB torrent and record `failed`.
+  - Every failure path resumes the torrent. If a resume fails, no terminal `failed` row is written, so the next run retries it.
+  - One exception: when PikPak reports `COMPLETE` but the completion cannot be recorded, the qB copy stays **paused** and the row stays `submitted` until a later run records it.
+  - Submitted torrents are looked up by hash, so a paused torrent outside qB's `downloading` filter is still polled.
+  - The `submitted` row is written without a `SessionId`, so a session rollback keeps it. A rollback cannot undo the PikPak task or the pause, and without the row the paused torrent would fall outside every later scan.
+  - A history write that fails, CSV included, counts as a failed write: the torrent is resumed instead of the exception aborting the batch.
+- **E — rollback window fallback** (`rollback/core.py`): the implicit `--run-started-at` fallback keeps only sessions of this RunId and attempt, plus RunId-less orphans. `--include-orphaned` keeps its old meaning.
+- **F — commit pre-state read** (`lifecycle_helpers.SessionPreState.read_failed`, `apps/cli/db/commit_session.py`): a failed status read now counts as a commit failure (non-zero exit, no transition). It no longer falls back to the retired `audit` mode, which used to skip the drain.
+- **G — alignment purge** (`align_inventory_with_moviehistory.py`):
+  - `--execute-delete` requires `--enqueue-qb`.
+  - Only codes whose upgrade qB accepted are kept. Their purges are **scheduled** as pending DedupRecords and are not run inline.
+  - Each enqueued torrent gets an AcquisitionOutcome `queued` row, so the daily dedup executor releases the purge under the same gate as C. Either the replacement has **completed**, or a superseding non-empty copy is in the inventory and confirmed on the remote. `in_library` alone never counts.
+- **H — inventory dedup keeper** (`rclone/manager/service.py`): an inventory-originated record is purged only if the fresh RcloneInventory scan still has another, non-empty folder of the same code that is not itself scheduled for deletion. Right before the purge, that keeper must also be non-empty on the remote (`rclone size`), because the scan may be stale. Otherwise the record is held.
 
 ## Side Effects
 
@@ -73,14 +98,16 @@ Every run stayed green, because a NULL magnet is never validated anywhere.
 ## Follow-Up
 
 - [x] A: stop staging empty-magnet categories
-- [ ] A: D1 repair (delete phantom rows)
-- [ ] B: SubscriptionMonitor uploads to qB before committing history
-- [ ] C: dedup purge waits for the replacement to complete or land
-- [ ] D: PikPak bridge keeps the qB copy until the PikPak task completes
-- [ ] E: rollback window fallback filtered by RunId
-- [ ] F: commit_session fails closed on a pre-state read error
-- [ ] G: alignment purge limited to codes whose replacement qB accepted
-- [ ] H: inventory dedup keeper must hold content
+- [x] A: D1 repair (delete phantom rows)
+- [x] B: SubscriptionMonitor uploads to qB before committing history
+- [x] C: dedup purge waits for the replacement to complete (or for a superseding copy confirmed on the remote)
+- [x] D: PikPak bridge keeps the qB copy until the PikPak task completes
+- [x] E: rollback window fallback filtered by RunId
+- [x] F: commit_session fails closed on a pre-state read error
+- [x] G: alignment purge scheduled through the dedup gate, only for codes whose replacement qB accepted
+- [x] H: inventory dedup keeper must hold content
+- [ ] Follow-up from the B–H review: a PikPak task that expires after 7 days is re-submitted on the next run, so the torrent can alternate between paused and resumed; a PikPak-only copy now counts as completed for the dedup gate; an alignment upgrade torrent that was already in qB before the run has an older `queued_at`, so its scheduled purge waits for the 中字 copy to land in the inventory instead of the completion signal.
+- [ ] Rollback: the implicit `--run-started-at` fallback with `--run-id` still keeps RunId-less sessions, so a re-run `cleanup-on-failure` can roll back a concurrent local run's session without a preview. Decide whether to drop RunId-less sessions from the automatic fallback (CLI or `DailyIngestion.yml`).
 - [ ] P1 silent-failure findings (green runs that did nothing):
   - index validator "end of content" heuristic;
   - no zero-selection guard;

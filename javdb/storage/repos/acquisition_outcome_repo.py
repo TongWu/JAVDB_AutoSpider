@@ -178,18 +178,27 @@ class AcquisitionOutcomeRepo:
         self._conn.executemany(self._MARK_IN_LIBRARY_SQL, params)
         return len(params)
 
-    def has_accepted_since(self, video_code: str, category: str, since: str) -> bool:
-        """True when qB accepted a *category* torrent for *video_code* at or after *since*.
+    def has_completed_since(self, video_code: str, category: str, since: str) -> bool:
+        """True when a *category* torrent for *video_code* queued at or after *since* has completed.
 
         *since* is a UTC ``YYYY-MM-DDTHH:MM:SS`` string. ``queued_at`` carries
         fractional seconds and a ``Z`` suffix, so a prefix-length *since*
-        compares <= any timestamp in the same second. A row that later went
-        'failed' does not count: the replacement never arrived.
+        compares <= any timestamp in the same second. Only a real completion
+        counts ('completed', or a ``completed_at`` at or after this row's own
+        ``queued_at`` that ``mark_in_library`` keeps; an older ``completed_at``
+        survives a re-queue via upsert's COALESCE and belongs to a previous
+        download), and never a
+        'failed' row: a torrent still queued / downloading / stalled may never
+        finish. 'in_library' alone does not count, because the landing pass
+        matches on video_code only and so promotes a queued replacement as
+        soon as the very folder it is meant to replace is in the ledger.
         """
         row = self._conn.execute(
             "SELECT 1 FROM AcquisitionOutcome "
             "WHERE UPPER(video_code) = UPPER(?) AND category = ? "
-            "AND state != 'failed' AND queued_at >= ? LIMIT 1",
+            "AND state != 'failed' "
+            "AND (state = 'completed' OR completed_at >= queued_at) "
+            "AND queued_at >= ? LIMIT 1",
             [video_code, category, since],
         ).fetchone()
         return row is not None

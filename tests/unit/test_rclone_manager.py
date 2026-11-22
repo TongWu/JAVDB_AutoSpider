@@ -1327,10 +1327,13 @@ class TestExecuteMode:
         result = run_execute_from_csv(path)
         assert result == 0
 
+    # No inventory here; the live-keeper guard has its own tests.
+    @patch('javdb.integrations.rclone.manager.service._keeper_confirmed_on_remote', return_value=True)
+    @patch('javdb.integrations.rclone.manager.service._has_live_keeper', return_value=True)
     @patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
     @patch('javdb.integrations.rclone.manager.service.export_dedup_history')
     @patch('javdb.integrations.rclone.dedup.subprocess.run')
-    def test_run_execute_live(self, mock_run, mock_export, _mock_dn, tmp_path):
+    def test_run_execute_live(self, mock_run, mock_export, _mock_dn, _keeper, _remote, tmp_path):
         mock_run.return_value = MagicMock(returncode=0)
         path = str(tmp_path / 'dedup.csv')
         r = DedupRecord('A-001', 's', 'sub', '/test/path', 100, '', 'r', 't', 'False', '')

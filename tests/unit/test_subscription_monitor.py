@@ -4,6 +4,7 @@ import pathlib
 import json
 import sqlite3
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,7 @@ from javdb.pipeline.subscription_monitor import (
     commit_spider_session,
     load_actor_works_from_history,
     process_actor,
+    upload_spider_csv,
 )
 from javdb.storage.repos.subscription_repo import (
     ActorSubscriptionRepo,
@@ -41,6 +43,17 @@ CREATE TABLE MovieMetadata (
     release_date TEXT
 );
 """
+
+
+def _result(session_id):
+    """Minimal stand-in for the SpiderRunResult scrape_actor returns."""
+    return SimpleNamespace(session_id=session_id, csv_path=f"/tmp/{session_id}.csv")
+
+
+@pytest.fixture(autouse=True)
+def _no_qb_upload(monkeypatch):
+    """Monitor-loop tests never reach a real qBittorrent."""
+    monkeypatch.setattr(monitor, "upload_spider_csv", lambda result: None)
 
 
 @pytest.fixture
@@ -252,7 +265,7 @@ def test_run_subscription_monitor_commits_spider_session_before_diff(
 
     def fake_scrape(actor_href, *, use_proxy=False):
         calls.append(("scrape", actor_href, use_proxy))
-        return "SESSION-1"
+        return _result("SESSION-1")
 
     def fake_commit(session_id):
         calls.append(("commit", session_id))
@@ -312,7 +325,7 @@ def test_shared_release_lands_in_both_actors_feeds(db_path, monkeypatch):
         conn.close()
 
     monkeypatch.setattr(
-        monitor, "scrape_actor", lambda actor_href, *, use_proxy=False: "SESSION-1"
+        monitor, "scrape_actor", lambda actor_href, *, use_proxy=False: _result("SESSION-1")
     )
     monkeypatch.setattr(monitor, "commit_spider_session", fake_commit)
 
@@ -333,7 +346,7 @@ def test_run_subscription_monitor_fails_when_commit_fails(db_path, monkeypatch):
     monkeypatch.setattr(
         monitor,
         "scrape_actor",
-        lambda actor_href, *, use_proxy=False: "SESSION-1",
+        lambda actor_href, *, use_proxy=False: _result("SESSION-1"),
     )
 
     def fail_commit(session_id):
@@ -396,7 +409,7 @@ def test_run_subscription_monitor_partial_failure_does_not_raise(db_path, monkey
     def scrape_one_fails(actor_href, *, use_proxy=False):
         if actor_href == "/actors/A":
             raise subprocess.CalledProcessError(1, "apps.cli.spider")
-        return "SESSION-B"
+        return _result("SESSION-B")
 
     def fake_commit(session_id):
         conn = sqlite3.connect(db_path)
@@ -427,7 +440,7 @@ def test_run_subscription_monitor_non_called_process_error_skips_actor(
     def scrape_a_raises_file_not_found(actor_href, *, use_proxy=False):
         if actor_href == "/actors/A":
             raise FileNotFoundError("spider-result.json not found")
-        return "SESSION-B"
+        return _result("SESSION-B")
 
     def fake_commit(session_id):
         conn = sqlite3.connect(db_path)
@@ -446,3 +459,91 @@ def test_run_subscription_monitor_non_called_process_error_skips_actor(
     assert added == 1
     _, total = NewWorksRepo(db_path=db_path).list()
     assert total == 1
+
+
+def test_run_subscription_monitor_commits_only_after_qb_upload(db_path, monkeypatch):
+    """History must be committed only after the qB upload succeeded, so the
+    uploader's rejected-torrent unstaging lands before the commit."""
+    subs = ActorSubscriptionRepo(db_path=db_path)
+    subs.upsert(actor_href="/actors/A", actor_name="A")
+    calls = []
+
+    monkeypatch.setattr(
+        monitor, "scrape_actor",
+        lambda actor_href, *, use_proxy=False: _result("SESSION-1"),
+    )
+    monkeypatch.setattr(
+        monitor, "upload_spider_csv",
+        lambda result: calls.append(("upload", result.session_id)),
+    )
+    monkeypatch.setattr(
+        monitor, "commit_spider_session",
+        lambda session_id: calls.append(("commit", session_id)),
+    )
+    monkeypatch.setattr(
+        monitor, "rollback_spider_session",
+        lambda session_id: calls.append(("rollback", session_id)),
+    )
+
+    monitor.run_subscription_monitor(db_path=db_path)
+
+    assert calls == [("upload", "SESSION-1"), ("commit", "SESSION-1")]
+
+
+def test_run_subscription_monitor_rolls_back_and_fails_when_upload_fails(
+    db_path, monkeypatch
+):
+    """qB unreachable / uploader exit != 0: never commit, roll back, fail run."""
+    subs = ActorSubscriptionRepo(db_path=db_path)
+    subs.upsert(actor_href="/actors/A", actor_name="A")
+    calls = []
+
+    monkeypatch.setattr(
+        monitor, "scrape_actor",
+        lambda actor_href, *, use_proxy=False: _result("SESSION-1"),
+    )
+
+    def fail_upload(result):
+        raise subprocess.CalledProcessError(1, "apps.cli.qb.uploader")
+
+    monkeypatch.setattr(monitor, "upload_spider_csv", fail_upload)
+    monkeypatch.setattr(
+        monitor, "commit_spider_session",
+        lambda session_id: calls.append(("commit", session_id)),
+    )
+    monkeypatch.setattr(
+        monitor, "rollback_spider_session",
+        lambda session_id: calls.append(("rollback", session_id)),
+    )
+
+    with pytest.raises(subprocess.CalledProcessError):
+        monitor.run_subscription_monitor(db_path=db_path)
+
+    assert calls == [("rollback", "SESSION-1")]
+    _, total = NewWorksRepo(db_path=db_path).list()
+    assert total == 0
+
+
+def test_upload_spider_csv_runs_adhoc_uploader_with_session(monkeypatch):
+    captured = []
+
+    def fake_run(cmd, check):
+        captured.append((cmd, check))
+
+    monkeypatch.setattr(monitor.subprocess, "run", fake_run)
+
+    upload_spider_csv(_result("SESSION-1"))
+
+    cmd, check = captured[0]
+    assert check is True
+    assert cmd[1:] == [
+        "-m", "apps.cli.qb.uploader",
+        "--mode", "adhoc",
+        "--input-file", "/tmp/SESSION-1.csv",
+        "--session-id", "SESSION-1",
+    ]
+
+
+def test_upload_spider_csv_requires_csv_and_session():
+    with pytest.raises(RuntimeError, match="missing session_id or csv_path"):
+        upload_spider_csv(SimpleNamespace(session_id="S", csv_path=None))

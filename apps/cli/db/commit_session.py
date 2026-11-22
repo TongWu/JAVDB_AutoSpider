@@ -449,6 +449,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         # session is a no-op.  Audit-mode sessions skip the call so
         # the legacy upsert + audit log path is unaffected.
         pre = read_session_pre_state(sid)
+        if pre.read_failed:
+            # Unknown WriteMode must not take the no-drain path: flipping a
+            # pending session to 'committed' without draining strands its
+            # Pending*HistoryWrites behind rollback / stale-cleanup shields.
+            logger.error(
+                "Cannot read pre-commit state of session %s; refusing commit",
+                sid,
+            )
+            failed_commits.append(sid)
+            _emit_event("SessionFailed", session_id=str(sid),
+                        entity_type="session", entity_id=str(sid))  # ADR-036
+            continue
         write_mode = pre.write_mode
         sess_status = pre.status
         # ADR-035 site-contract gate: refuse to commit on critical parser drift.

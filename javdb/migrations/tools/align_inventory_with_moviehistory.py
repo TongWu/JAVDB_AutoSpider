@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urljoin
 
 import requests
@@ -494,30 +494,50 @@ def _write_consolidated_result_csv(output_dir: str, rows: List[dict]) -> str:
     return written_path
 
 
-def _enqueue_qb_from_csv(csv_path: str, use_proxy: bool, category_override: str = '') -> bool:
+def _enqueue_qb_from_csv(
+    csv_path: str, use_proxy: bool, category_override: str = '',
+    session_id: Optional[str] = None, dry_run: bool = False,
+) -> Tuple[bool, Set[str]]:
+    """Enqueue the upgrade CSV into qB.
+
+    Returns ``(all_ok, accepted_codes)``: ``all_ok`` is False when qB was
+    unreachable or any add failed; ``accepted_codes`` holds the video codes
+    whose every upgrade torrent was added or already present in qB. Only
+    those codes may have their lower-version folders scheduled for purge.
+
+    Each new add writes a 'queued' AcquisitionOutcome row (as the qB
+    uploader does) so the dedup executor can see it complete.
+    """
     from javdb.integrations.qb.uploader import service as qb_uploader
 
     qb_uploader.initialize_proxy_helper(use_proxy)
     if not qb_uploader.test_qbittorrent_connection(use_proxy):
         logger.error("qBittorrent is not reachable")
-        return False
+        return False, set()
     session = requests.Session()
     if not qb_uploader.login_to_qbittorrent(session, use_proxy):
         logger.error("qBittorrent login failed")
-        return False
+        return False, set()
 
     torrents, exists = qb_uploader.read_csv_file(csv_path)
     if not exists:
         logger.error("qB input CSV not found: %s", csv_path)
-        return False
+        return False, set()
     if not torrents:
         logger.info("No upgrade torrents to enqueue")
-        return True
+        return True, set()
 
     existing_hashes = qb_uploader.get_existing_torrents(session, use_proxy)
     added = 0
+    accepted: Set[str] = set()
+    failed: Set[str] = set()
     for t in torrents:
+        code = t.get('video_code', '')
         if qb_uploader.is_torrent_exists(t['magnet'], existing_hashes):
+            accepted.add(code)
+            continue
+        if dry_run:
+            logger.info("[DRY RUN] Would enqueue upgrade torrent for %s", code)
             continue
         ok = qb_uploader.add_torrent_to_qbittorrent(
             session,
@@ -529,8 +549,56 @@ def _enqueue_qb_from_csv(csv_path: str, use_proxy: bool, category_override: str 
         )
         if ok:
             added += 1
+            accepted.add(code)
+            qb_uploader._record_queued_acquisition(t, session_id)
+        else:
+            failed.add(code)
     logger.info("qB enqueue complete: %d/%d added", added, len(torrents))
-    return True
+    if failed:
+        logger.error(
+            "qB rejected upgrade torrents for %d code(s): %s",
+            len(failed), ', '.join(sorted(failed)),
+        )
+    return not failed, accepted - failed
+
+
+def _schedule_dedup_purges(
+    rows: List[dict], detected_at: str, session_id: Optional[str], *, dry_run: bool,
+) -> None:
+    """Persist gated purge-plan rows as pending DedupRecords instead of purging.
+
+    qB accepting the upgrade is not enough: a queued torrent can stall forever.
+    The daily ``apps.cli.rclone.manager --execute`` step purges a record only
+    once its replacement completed or landed in the inventory.
+    """
+    if dry_run:
+        logger.info("[DRY RUN] Would schedule %d folder(s) for dedup purge", len(rows))
+        return
+    from javdb.spider.services.dedup_store import append_dedup_record
+    from javdb.spider.services.dedup_types import DedupRecord
+
+    appended = 0
+    for r in rows:
+        category = r.get('new_torrent_category', '')
+        rec = DedupRecord(
+            video_code=r.get('video_code', ''),
+            existing_sensor=r.get('existing_sensor', ''),
+            existing_subtitle=r.get('existing_subtitle', ''),
+            existing_gdrive_path=r.get('source_path', ''),
+            existing_folder_size=0,
+            new_torrent_category=category,
+            deletion_reason=f"Alignment upgrade ({category}): {r.get('reason', '')}",
+            detect_datetime=detected_at,
+            is_deleted='False',
+            delete_datetime='',
+        )
+        if append_dedup_record('', rec, session_id=session_id):
+            appended += 1
+    logger.info(
+        "Scheduled %d folder(s) for dedup purge (%d already pending); the daily "
+        "rclone dedup executor purges each once its replacement completes",
+        appended, len(rows) - appended,
+    )
 
 
 def _make_align_process_fn(inventory_map, *, no_login: bool = False):
@@ -809,6 +877,14 @@ def _finalize_alignment_session(session_id: Optional[str], rc: int) -> int:
 
 
 def run_alignment(args: argparse.Namespace) -> int:
+    if args.execute_delete and not args.enqueue_qb:
+        # The purge is gated on qB accepting the replacement; without the
+        # enqueue step nothing proves the upgrade exists, so refuse up front.
+        logger.error(
+            "--execute-delete requires --enqueue-qb: refusing to purge inventory "
+            "folders whose upgrade torrent was never enqueued",
+        )
+        return 2
     init_db(force=True)
     history = HistoryRepo().load_history()
     inventory = OperationsRepo().load_rclone_inventory()
@@ -1323,8 +1399,16 @@ def _run_alignment_core(
     if rc != 0:
         return rc
 
+    qb_ok = True
+    accepted_codes: Set[str] = set()
+    # Taken before the adds: the dedup executor only counts replacements
+    # queued at or after a record's DateTimeDetected.
+    detected_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     if args.enqueue_qb and qb_rows:
-        qb_ok = _enqueue_qb_from_csv(qb_csv, use_proxy=use_proxy, category_override=args.qb_category)
+        qb_ok, accepted_codes = _enqueue_qb_from_csv(
+            qb_csv, use_proxy=use_proxy, category_override=args.qb_category,
+            session_id=session_id, dry_run=args.dry_run,
+        )
         if not qb_ok:
             # History is committed before this step on purpose: the aligned codes
             # must be recorded so the next run does not re-scrape JavDB for them.
@@ -1338,20 +1422,18 @@ def _run_alignment_core(
                 "from %s once qB is reachable.",
                 qb_csv,
             )
-            return 1
 
     if args.execute_delete and purge_plan_rows:
-        from javdb.integrations.rclone.manager import run_execute_inventory_purge_from_csv
+        # Only schedule lower-version folders whose replacement qB actually holds.
+        gated_rows = [r for r in purge_plan_rows if r.get('video_code') in accepted_codes]
+        if len(gated_rows) < len(purge_plan_rows):
+            logger.warning(
+                "Skipping %d purge-plan row(s) whose upgrade torrent was not accepted by qB",
+                len(purge_plan_rows) - len(gated_rows),
+            )
+        _schedule_dedup_purges(gated_rows, detected_at, session_id, dry_run=args.dry_run)
 
-        sdrc = run_execute_inventory_purge_from_csv(
-            purge_plan_csv,
-            dry_run=args.dry_run,
-        )
-        if sdrc != 0:
-            logger.error("Rclone purge execution failed")
-            return sdrc
-
-    return 0
+    return 0 if qb_ok else 1
 
 
 def parse_args() -> argparse.Namespace:
@@ -1397,7 +1479,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         '--execute-delete',
         action='store_true',
-        help='After planning, run rclone purge on each source_path in the purge-plan CSV (destructive).',
+        help='After enqueue, schedule purge-plan rows whose upgrade qB accepted as pending '
+        'dedup records; the daily rclone dedup executor purges each folder once its '
+        'replacement completes (destructive; requires --enqueue-qb).',
     )
     parser.add_argument(
         '--session-id',

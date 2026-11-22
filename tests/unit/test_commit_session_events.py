@@ -57,7 +57,9 @@ def harness(monkeypatch):
     monkeypatch.setattr(cs, "write_github_output", lambda *a, **k: None)
     monkeypatch.setattr(
         cs, "read_session_pre_state",
-        lambda sid: SimpleNamespace(write_mode="pending", status="in_progress"),
+        lambda sid: SimpleNamespace(
+            write_mode="pending", status="in_progress", read_failed=False,
+        ),
     )
 
     class _Repo:

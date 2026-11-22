@@ -422,6 +422,11 @@ ADR-026 新增了一个只读运维诊断助手，用于失败的 ingestion run 
 
 PikPak 云下载桥接的配置。桥接从 qBittorrent 读取磁力链接并将其作为离线下载提交到 PikPak。
 
+只有在 PikPak 报告离线任务完成后，才会从 qBittorrent 删除该种子（及其文件）。在此之前种子会被暂停，并在
+`PikpakHistory` 中记录为 `submitted`；之后每次桥接运行都会重新检查——完成 → 从 qBittorrent 删除并标记
+`success`，失败 → 恢复种子并标记 `failed`。提交后 7 天仍未完成的任务按失败处理（恢复种子）。
+任何提交失败也会恢复种子，因此不会有种子在没有待处理 PikPak 任务的情况下一直暂停。
+
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `PIKPAK_EMAIL` | `str` | `''` | PikPak 账户邮箱。 |

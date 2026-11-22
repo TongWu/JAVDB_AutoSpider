@@ -496,7 +496,7 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 | `--align-no-login` | 跳过需要 JavDB 登录的电影而非尝试认证 | `False` |
 | `--align-shuffle` | 随机化处理队列以避免相似前缀的连续失败 | `False` |
 | `--align-enqueue-qb` | 将升级磁力链接加入 qBittorrent 队列 | `False` |
-| `--align-execute-delete` | 对清除计划 CSV 执行 rclone purge（破坏性操作） | `False` |
+| `--align-execute-delete` | 将 qB 已接受升级种子的清除计划行登记为待处理的去重记录；每日 `apps.cli.rclone.manager --execute` 步骤仅在替代种子下载完成，或 GDrive 库存中已有同一番号的、可替代它的非空副本（无字文件夹对应的中字副本，或字幕状态相同但更大的副本）且已在远端确认非空后，才清除对应文件夹（破坏性操作；需要 `--align-enqueue-qb`） | `False` |
 | `--align-output-dir` | 生成的报告/计划文件的输出目录 | `""` |
 | `--align-qb-category` | 升级入队时覆盖 qBittorrent 分类 | `""` |
 
@@ -576,9 +576,9 @@ python3 -m apps.cli.login
 | `--session-id` | 要回滚的 ReportSessions.Id | `None` |
 | `--run-id` | 失败运行的 GITHUB_RUN_ID | `None` |
 | `--attempt` | GITHUB_RUN_ATTEMPT（配合 `--run-id` 使用） | `None` |
-| `--run-started-at` | 失败运行的 ISO 时间戳 | `None` |
+| `--run-started-at` | 失败运行的 ISO 时间戳。窗口回退（未设 `--include-orphaned` 时）：只有在未提供 `--session-id`，并且（未提供 `--run-id`，或 `--run-id` 没有找到任何 session）时才扫描；提供 `--run-id` 时只保留该运行及 `RunId` 为空的 session，未提供 `--run-id` 时不过滤 | `None` |
 | `--scope` | 限制清理范围到单个逻辑数据库：`reports`、`operations`、`history` 或 `all` | `all` |
-| `--include-orphaned` | 同时包含 `--run-started-at` 时间窗口内的 in_progress session | `False` |
+| `--include-orphaned` | 总是扫描 `--run-started-at` 窗口（即使 `--session-id`/`--run-id` 已匹配）并合并结果。该扫描不过滤，可能包含其他运行的 in_progress session，`--apply` 前请先预览 | `False` |
 | `--failure-reason` | 持久化到 ReportSessions.FailureReason 的注释 | 自动推导 |
 | `--dry-run` | 显示将被删除的内容（默认） | `True` |
 | `--apply` | 实际执行回滚 | `False` |
@@ -586,8 +586,8 @@ python3 -m apps.cli.login
 | `--shard-date` | MovieClaim coordinator 回滚的 YYYY-MM-DD 分片日期 | 今天 |
 | `--no-claim-rollback` | 跳过 MovieClaim coordinator 的 rollback_staged_movies 调用 | `False` |
 | `--auto-resume-finalizing` | 对于处于 `finalizing` 状态的 pending mode session，驱动其完成到 `committed` | `True` |
-| `--no-auto-resume-finalizing` | 拒绝处理 `finalizing` 状态的 session；将其标记为失败 | `False` |
-| `--claim-rollback-attempts` | 发生暂时性故障时 rollback_staged_movies 的重试次数 | `3` |
+| `--no-auto-resume-finalizing` | 当 `--scope` 为 `reports`、`history` 或 `all` 时，拒绝处理 `finalizing` 状态的 pending session（状态保持不变），在 `failed_sessions` 中报告 | `False` |
+| `--claim-rollback-attempts` | 发生暂时性故障时 rollback_staged_movies 的总尝试次数（非重试次数） | `3` |
 | `--log-level` | 日志级别：`DEBUG`、`INFO`、`WARNING`、`ERROR` | `INFO` |
 
 ### 退出码
@@ -595,18 +595,18 @@ python3 -m apps.cli.login
 | 退出码 | 含义 |
 |--------|------|
 | `0` | 成功（或试运行完成且无错误） |
-| `2` | Session 已提交（未使用 `--force` 时拒绝），或跨日拒绝 |
+| `2` | Session 已提交（未使用 `--force` 时拒绝）、在 `--no-auto-resume-finalizing` 下被拒绝的 pending `finalizing` session、跨日拒绝，或 `--run-started-at` 无法解析 |
 | `3` | 无法连接到 D1/SQLite |
-| `4` | 部分失败（某些 session 仍为 `failed` 状态且 drift 不为零） |
+| `4` | 部分失败（某个 session 回滚出错）、同一次运行中出现不同类型的拒绝（committed / `finalizing` 加上跨日拒绝），或 `--apply` 后 `drift_total > 0` |
 
 ### 示例
 
 ```bash
 # 试运行定向回滚
-python3 -m apps.cli.db.rollback --session-id 42
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001
 
 # 实际执行定向回滚
-python3 -m apps.cli.db.rollback --session-id 42 --apply
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --apply
 
 # 按 GitHub 运行标识回滚
 python3 -m apps.cli.db.rollback --run-id 12345 --attempt 1
@@ -617,13 +617,13 @@ python3 -m apps.cli.db.rollback \
   --run-started-at 2026-05-04T19:30:00Z
 
 # 限定范围
-python3 -m apps.cli.db.rollback --session-id 42 --scope history
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --scope history
 
 # 强制回滚已提交的 session
-python3 -m apps.cli.db.rollback --session-id 42 --apply --force
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --apply --force
 
 # 遗留清扫（包含时间窗口内的孤立 session）
-python3 -m apps.cli.db.rollback --session-id 42 \
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 \
   --run-started-at 2026-05-04T19:30:00Z --include-orphaned
 ```
 
@@ -967,6 +967,8 @@ python3 -m apps.cli.ops.login_probe --only Milan-ARM1,USEast-VA-Node5
 **模块：** `apps.cli.ops.subscription_monitor`
 
 抓取每个 active 的 `ActorSubscription`，复用现有 AdHoc spider 路径，并将真正的新作写入 `NewWorks` feed（ADR-054 WS2）。它不新增评分阈值绕过路径；AdHoc 索引选择本来就会忽略 phase-2 评分与评论数门槛。
+
+与 `AdHocIngestion.yml` 相同，每个演员的 spider CSV 会先通过 `apps.cli.qb.uploader --mode adhoc`（分类 `TORRENT_CATEGORY_ADHOC`）上传到 qBittorrent，之后才提交该 session 的 pending history，因此只有被接受的 magnet 会进入 `TorrentHistory`。如果上传失败（qBittorrent 不可达或 uploader 退出码非 0），该 session 会被回滚，命令以非零退出码结束。
 
 ### 参数
 

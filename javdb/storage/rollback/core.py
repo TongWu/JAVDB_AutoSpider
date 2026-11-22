@@ -133,12 +133,42 @@ def _resolve_target_sessions(
 
     if args.run_started_at is not None:
         if args.include_orphaned or not targets:
+            # The implicit fallback (no --include-orphaned) must not sweep a
+            # concurrent run's live session: with a run identity, keep only
+            # this run's sessions and pre-identity (empty RunId) orphans.
+            restrict = not args.include_orphaned and args.run_id is not None
             for sid in find_window_sessions(
                 run_started_at_normalized, raise_on_error=True,
             ):
+                if restrict and not _window_session_owned_by_run(
+                    sid, args.run_id, args.attempt,
+                ):
+                    logger.info(
+                        "Skipping window session %s: belongs to another run "
+                        "(pass --include-orphaned to target it)", sid,
+                    )
+                    continue
                 targets.add(sid)
 
     return sorted(targets)
+
+
+def _window_session_owned_by_run(
+    session_id: str, run_id: str, attempt: Optional[int],
+) -> bool:
+    """True if *session_id* has an empty RunId or matches (run_id, attempt)."""
+    from javdb.storage.repos.session_lifecycle_repo import SessionLifecycleRepo
+    identity = SessionLifecycleRepo().get_session_run_identity(session_id)
+    if identity is None:
+        return False
+    sess_run_id, sess_attempt = identity
+    if sess_run_id is None or not str(sess_run_id).strip():
+        return True
+    if str(sess_run_id) != str(run_id):
+        return False
+    if attempt is None:
+        return True
+    return sess_attempt is not None and int(sess_attempt) == int(attempt)
 
 
 def _detect_cross_day(

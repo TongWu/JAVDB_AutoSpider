@@ -18,7 +18,7 @@ This document is the operator's reference for rolling back partial Cloudflare D1
 
 > Ingestion Perfect Rollback — `MovieHistory` / `TorrentHistory` are only mutated at commit time. Spider / detail / qb_uploader / pikpak_bridge stage every write into `PendingMovieHistoryWrites` / `PendingTorrentHistoryWrites`; a successful run drains those rows into the live tables in one pass; a failure deletes the staged rows instead of replaying them.
 
-> Every workflow run that performs D1 writes is now logically tied to a single `ReportSessions.Id` — the **session_id** — *and* a `(RunId, RunAttempt)` pair derived from `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT`. Rollback can be addressed by either; the run identity is the primary lookup path because it remains valid even if a prior failed rollback deleted the owning `ReportSessions` row.
+> Every workflow run that performs D1 writes is now logically tied to a single `ReportSessions.Id` — the **session_id** — *and* a `(RunId, RunAttempt)` pair derived from `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT`. Rollback can be addressed by either; the run identity is the primary lookup path because it finds every session of the run even when the spider never printed its session id. It reads `ReportSessions`, so a session whose row is already gone is not found again.
 
 ## Table of Contents
 
@@ -26,7 +26,7 @@ This document is the operator's reference for rolling back partial Cloudflare D1
 - [D1 Recovery Outbox](#d1-recovery-outbox)
 - [Transient D1 outage handling (circuit breaker)](#transient-d1-outage-handling-circuit-breaker)
 - [Strategy summary (Pending only)](#strategy-summary-pending-only)
-  - [Why audit tables for history? *(legacy — kept for context, see Appendix A)*](#why-audit-tables-for-history-legacy--kept-for-context-see-appendix-a)
+  - [Why audit tables for history? *(historical only)*](#why-audit-tables-for-history-historical-only)
   - [SessionId generation (2026-05-08+)](#sessionid-generation-2026-05-08)
   - [Rollback CLI lookup precedence](#rollback-cli-lookup-precedence)
   - [Pending cleanup on commit](#pending-cleanup-on-commit)
@@ -60,11 +60,11 @@ This document is the operator's reference for rolling back partial Cloudflare D1
 
 - **Failed run?** Don't touch anything. The `cleanup-on-failure` job runs automatically on `DailyIngestion` / `AdHocIngestion` and undoes uncommitted D1 writes for that run.
 - **Need to manually clean up?** Run the `Rollback D1 Session` workflow with `dry_run=true` to preview, then re-run with `dry_run=false`.
-- **Lost the session_id?** Pass `run_id` + `attempt` (the failed run's GitHub identity) — the rollback CLI's primary lookup path will find every session that workflow run touched, even if the `ReportSessions` row was already deleted. `run_started_at` is still accepted as a fallback time-window scan, but only when `--include-orphaned` is set (the legacy unconditional sweep is now opt-in to avoid clobbering sibling sessions).
+- **Lost the session_id?** Pass `run_id` + `attempt` (the failed run's GitHub identity) — the rollback CLI's primary lookup path finds every session of that run whose `ReportSessions` row still carries its `RunId`/`RunAttempt`. The RollbackD1 workflow also needs `run_started_at` when `session_id` is blank. `run_started_at` is still accepted as a fallback time-window scan: without `--include-orphaned` it is used only when `session_id` / `run_id` found nothing, and then keeps only that run's sessions and RunId-less ones. `--include-orphaned` makes the scan unconditional and unfiltered (the legacy sweep is opt-in to avoid clobbering sibling sessions).
 - **Cross-day reject:** the CLI refuses any candidate session whose `DateTimeCreated` predates `--run-started-at` by more than one hour. This prevents the 2026-05-08 incident class where a stale `--session-id` accidentally pointed at a session from a prior day. Pass `--force` to override.
 - **Successful runs are protected.** Any session marked `Status='committed'` is refused for rollback unless `force=true` is set. If pending-table residue remains after a crash, `db_resume_finalizing_session` / `db_commit_session_history` cleans it without re-running live-table upserts.
-- **Stale-session cron:** [`StaleSessionCleanup.yml`](../../../../.github/workflows/StaleSessionCleanup.yml) runs daily at 02:00 UTC and unwinds any session stuck `in_progress` for more than 48h, tagging them `FailureReason='stale_timeout'`. The same job now also calls `apps.cli.sweep_movie_claim_stages` to clean up Phase-1 orphaned `staged_complete{}` entries on the MovieClaim Durable Object (cutoff 48h, server-floored to ≥ 1h). Its 90-day configuration-snapshot retention deletion targets Operations D1 only: it applies on the schedule and on manual `all` or `operations` apply runs; manual `history` and `reports` scopes only preview snapshot expiry and do not mutate Operations D1.
-- **MovieClaim cross-session rollback safety (Phase 1):** detail-page completions are now staged per-session on the MovieClaim DO before they enter the permanent `completed_committed[]` list. `apps.cli.commit_session` promotes the stage on success; `apps.cli.rollback` calls `rollback_staged_movies` (with up to 3 retries) before completing the DB rollback. A failed peer session no longer blocks an ad-hoc retry on the same href in another session — only `completed_committed[]` does. See [`docs/handbook/zh/self-hoster/proxy-coordinator.md` §15.2](../../zh/self-hoster/proxy-coordinator.md) for the protocol and `JAVDB_AutoSpider.wiki/Cross-Runner-State.md` §2.3 for the runtime semantics.
+- **Stale-session cron:** [`StaleSessionCleanup.yml`](../../../../.github/workflows/StaleSessionCleanup.yml) runs daily at 02:00 UTC and unwinds any session stuck `in_progress` for more than 48h, tagging them `FailureReason='stale_timeout'`. The same job now also calls `apps.cli.db.sweep_claim_stages` to clean up Phase-1 orphaned `staged_complete{}` entries on the MovieClaim Durable Object (cutoff 6h by default, server-floored to ≥ 1h). Its 90-day configuration-snapshot retention deletion targets Operations D1 only: it applies on the schedule and on manual `all` or `operations` apply runs; manual `history` and `reports` scopes only preview snapshot expiry and do not mutate Operations D1.
+- **MovieClaim cross-session rollback safety (Phase 1):** detail-page completions are now staged per-session on the MovieClaim DO before they enter the permanent `completed_committed[]` list. `apps.cli.db.commit_session` promotes the stage on success; `apps.cli.db.rollback` calls `rollback_staged_movies` (up to 3 attempts in total, `--claim-rollback-attempts`) after the DB rollback, for the sessions whose rollback did not fail (with `--apply` and without `--no-claim-rollback`). A failed peer session no longer blocks an ad-hoc retry on the same href in another session — only `completed_committed[]` does. See [`docs/handbook/zh/self-hoster/proxy-coordinator.md` §15.2](../../zh/self-hoster/proxy-coordinator.md) for the protocol and `JAVDB_AutoSpider.wiki/Cross-Runner-State.md` §2.3 for the runtime semantics.
 
 For a structured advisory before deciding whether rollback is safe, run the ADR-026 diagnosis assistant:
 
@@ -167,7 +167,7 @@ ADR-056 wraps every D1 database connection in a per-endpoint circuit breaker. Th
 - A one-shot run (spider / CLI / Actions) exits on the terminal raise, so the breaker is effectively permanent there. A long-lived process (e.g. the `apps/api` backend on D1) survives the raise: its cached breaker re-arms to CLOSED automatically after one more `D1_BREAKER_MAX_OPEN_SEC` cooldown, so a recovered D1 is retried instead of the process self-locking until restart.
 
 **Operational note — recovery/cleanup workflows:**
-`RollbackD1.yml`, `StaleSessionCleanup.yml`, and the DailyIngestion `cleanup-on-failure` step set `D1_BREAKER_MAX_OPEN_SEC_RECOVERY` to `120` s via a repository variable so a failed run surfaces quickly. Ingestion jobs keep the 900 s default (they have a 6-hour headroom window).
+`RollbackD1.yml`, `StaleSessionCleanup.yml`, and the DailyIngestion `cleanup-on-failure` step set `D1_BREAKER_MAX_OPEN_SEC` from the repository variable `D1_BREAKER_MAX_OPEN_SEC_RECOVERY` (default `120` s) so a failed run surfaces quickly. Ingestion jobs keep the 900 s default (they have a 6-hour headroom window).
 
 **Environment variables:**
 
@@ -191,7 +191,7 @@ The original X3 audit hybrid plan in `.cursor/plans/d1_workflow_rollback_plan_*.
 | `ReportMovies`, `ReportTorrents`, `ReportSessions`, `SpiderStats`, `UploaderStats`, `PikpakStats` | Cascade-delete by `SessionId` (these four FK children declare `REFERENCES ReportSessions(Id)`); refuse to delete `ReportSessions` rows whose `Status='committed'` | `ReportSessions.Status TEXT DEFAULT 'in_progress'`; `CommittedAt TEXT` is stamped on successful commit; Phase 3 added `WriteMode` and the `finalizing` value to `Status` |
 | `MovieHistory`, `TorrentHistory` (Pending mode — Phase 3 default) | All writes stage into `PendingMovie/TorrentHistoryWrites` first; commit recomputes derived fields once and UPSERTs live in one pass; rollback `DELETE`s the staged rows for `Status='in_progress'` and `db_resume_finalizing_session` for `Status='finalizing'`. No audit replay needed. | `PendingMovieHistoryWrites` and `PendingTorrentHistoryWrites` tables (each with explicit application-generated snowflake `Seq`, `ApplyState`, `SessionId` / `RunId` / `RunAttempt`) |
 | `MovieHistory`, `TorrentHistory` (retired audit fallback) | Retired by ADR-005. `JAVDB_HISTORY_WRITE_MODE=audit` no longer enables audit replay; it falls back to pending. | Audit tables and archive/cleanup tooling removed. |
-| `PikpakHistory`, `DedupRecords`, `InventoryAlignNoExactMatch` | Delete session-scoped rows. `DedupRecords` soft-delete/orphan updates first snapshot their pre-image into `DedupRecordsRollback_<session_id>`, so rollback restores pre-existing rows and deletes rows created by the failed session | `SessionId` on each table; per-session `DedupRecordsRollback_<session_id>` backup table |
+| `PikpakHistory`, `DedupRecords`, `InventoryAlignNoExactMatch` | Delete session-scoped rows. Exception: PikPak bridge `submitted` rows are written with `SessionId` NULL, so rollback keeps them; they track a live PikPak task and a paused qB torrent, and must not be deleted by hand. `DedupRecords` soft-delete/orphan updates first snapshot their pre-image into `DedupRecordsRollback_<session_id>`, so rollback restores pre-existing rows and deletes rows created by the failed session | `SessionId` on each table; per-session `DedupRecordsRollback_<session_id>` backup table |
 | `RcloneInventory` | Per-session staging table → atomic D1 batch swap. A failed scan drops staging; the live table never sees a half-written scan | `RcloneInventoryStaging_<session_id>` (created/dropped per run) |
 | `PipelineEvent`, `RunEventSummary`, `RunEventSummaryAppliedEvent`, `ParseRunFieldFill`, `OpsIncidents`, `AcquisitionOutcome`, `EmailNotificationHistory` | **NOT rolled back** — their session id is *provenance*, not an ownership pointer. Cascading a rollback into these would be a bug: it would drop the failed run's own record or orphan a live external resource from its tracker. `PipelineEvent` (ADR-036) records the `SessionFailed` event itself; `RunEventSummary` and its `RunEventSummaryAppliedEvent` idempotency ledger are replay-rebuildable projections; `ParseRunFieldFill` is ADR-035 enrichment off the Pending→Commit path; `OpsIncidents` is the run's own failure diagnosis; `AcquisitionOutcome` (ADR-033 D10 — *bypasses session/rollback*) is keyed by `qb_hash`, so the torrent really sits in qB and the reconcile loop must keep tracking it; `EmailNotificationHistory` logs emails actually sent. None carry an FK to `ReportSessions`, so they never violate `foreign_key_check`. The coverage guard `tests/unit/test_rollback_table_coverage.py` forces every new session-tagged table into either this row or a cascade row | `*.session_id` / `*.SessionId` (provenance only) |
 
@@ -236,7 +236,7 @@ The CLI ([`apps/cli/db/rollback.py`](../../../../apps/cli/db/rollback.py)) walks
 
 1. **`--session-id`** (most specific). Targets that one session and **does not expand** into a window scan unless `--include-orphaned` is set.
 2. **`--run-id` + `--attempt`** (primary path for run-aware lookups). Calls `db_find_sessions_by_run` against `ReportSessions`.
-3. **`--run-started-at` window scan** (legacy fallback). Only consulted when `--include-orphaned` is set OR when no other source yielded any session id (the auto-cleanup job needs this so a run that died before printing its session id can still be cleaned by date window).
+3. **`--run-started-at` window scan** (legacy fallback). Only consulted when `--include-orphaned` is set OR when no other source yielded any session id (the auto-cleanup job needs this so a run that died before printing its session id can still be cleaned by date window). In that implicit fallback, when `--run-id` is given, only in-window sessions whose `RunId` matches this run (and `--attempt`, if given) or is empty are targeted; a concurrent run's live session is skipped when it has a `RunId`, but a session with an empty `RunId` (created without `GITHUB_RUN_ID`, e.g. a local run) can still be selected. `--include-orphaned` keeps the unfiltered window.
 
 Cross-day sanity filter: every candidate session's `DateTimeCreated` is checked against `--run-started-at`. Sessions older than `run_started_at - 1h` are refused (`exit code 2`) unless `--force` is set.
 
@@ -258,7 +258,7 @@ For an intentional `drop_pending` commit:
 `TestIngestion.yml` runs the spider on every push/PR and **must** exercise the full dual-write path (otherwise it can't catch D1 / SQLite drift, schema-migration regressions, `DualWriteIdMismatchError` triggers, etc. before they reach the production DailyIngestion / AdHocIngestion runs). To prevent mock rows from accumulating in production, every TestIngestion run is paired with a guaranteed cleanup:
 
 * **Spider runs in dual mode** (same `STORAGE_BACKEND` / `STORAGE_MODE` as production). It does **not** auto-commit — the spider entrypoint never calls `db_mark_session_committed`, so all sessions it creates stay `Status='in_progress'`.
-* **`always()`-runs cleanup step** at the end of the job calls `apps.cli.rollback --run-id $GITHUB_RUN_ID --attempt $GITHUB_RUN_ATTEMPT --scope all --apply`. The rollback CLI uses the `(RunId, RunAttempt)` query to find every sibling session created by this run (TestIngestion runs both Daily and AdHoc spiders, each with a distinct CSV → distinct session, both rolled back together) and deletes pending rows or resumes finalizing sessions.
+* **`always()`-runs cleanup step** at the end of the job calls `apps.cli.db.rollback --run-id $GITHUB_RUN_ID --attempt $GITHUB_RUN_ATTEMPT --run-started-at "$RUN_STARTED_AT" --scope all --failure-reason "$ROLLBACK_REASON" --apply`. The rollback CLI uses the `(RunId, RunAttempt)` query to find every sibling session created by this run (TestIngestion runs both Daily and AdHoc spiders, each with a distinct CSV → distinct session, both rolled back together) and deletes pending rows or resumes finalizing sessions. Only if that query finds nothing does the `--run-started-at` window fallback run, keeping this run's sessions and RunId-less ones.
 * **Verification steps** run after the rollback (also `always()`) and **fail the workflow** if any row tagged to this `(RunId, RunAttempt)` remains unresolved in the current tables. A leftover row means the rollback machinery has a bug; surfacing it fast is the whole point of TestIngestion.
 
 The `JAVDB_FORBID_DB_WRITES=1` kill switch in `config_helper.py` (`db_writes_forbidden()` → forces `storage_backend='sqlite'` / `storage_mode='csv'`, plus a `RuntimeError` guard inside `db_create_report_session`) remains available as opt-in infrastructure for any unit test or local script that genuinely needs zero-DB execution. **TestIngestion does not engage it** because doing so would skip the very D1 / dual-write code paths the smoke test is supposed to exercise.
@@ -285,11 +285,11 @@ db_create_report_session()       →  Status='in_progress'  (every D1 write tagg
  db_mark_session_   db_rollback_session()
  committed()        ├─ Status='failed' (non-committed)
        │            ├─ DELETE … WHERE SessionId=?
-       ▼            ├─ replay *_Audit in reverse
+       ▼            ├─ DELETE Pending*HistoryWrites (finalizing → resume)
   Status='committed' └─ DROP staging table
 ```
 
-- `Status='in_progress'` rows are the **only** ones cleanup-on-failure / RollbackD1 will touch.
+- cleanup-on-failure / RollbackD1 roll back `Status='in_progress'` sessions, resume pending `finalizing` sessions to `committed`, and touch `committed` sessions only with `--force`.
 - `Status='committed'` rows are immutable (`db_rollback_session` raises `ValueError` unless `force=True`).
 - `Status='failed'` is a debug breadcrumb — for non-committed sessions, it's set by `db_rollback_session` *before* the deletes so a partially-failed rollback leaves the row in a recognisable state for follow-up.
 
@@ -302,11 +302,11 @@ Each ingestion workflow now has a job:
 ```yaml
 cleanup-on-failure:
   needs: [setup, run-pipeline]
-  if: ${{ needs.run-pipeline.result == 'failure' || needs.run-pipeline.result == 'cancelled' }}
+  if: ${{ always() && needs.setup.outputs.paused != 'true' && (needs.run-pipeline.result == 'failure' || needs.run-pipeline.result == 'cancelled') }}
   steps:
     - name: Roll back uncommitted D1 writes
       run: |
-        python3 -m apps.cli.rollback \
+        python3 -m apps.cli.db.rollback \
           --run-id "${{ github.run_id }}" \
           --attempt "${{ github.run_attempt }}" \
           --run-started-at "${{ needs.setup.outputs.pipeline_workflow_run_started_at }}" \
@@ -317,12 +317,12 @@ cleanup-on-failure:
 
 What it does:
 
-1. Looks up every `ReportSessions` row with `Status='in_progress'` and `DateTimeCreated >= run_started_at` when `--run-started-at` is supplied. If `--session-id` is supplied by itself, only that explicit session is targeted; if both are supplied, the explicit session is unioned with the window lookup.
+1. Resolves the target sessions. `--session-id` and `--run-id` are used first. The `--run-started-at` window (`Status='in_progress'` and `DateTimeCreated >= run_started_at`) is scanned when `--include-orphaned` is set or when neither of them yielded a session, so without `--include-orphaned` an explicit `--session-id` is never unioned with the window. In that implicit fallback, `--run-id` keeps only sessions whose `RunId` matches (and `--attempt`, if given) or is empty; a concurrent run's live session is skipped when it has a `RunId`, but a session with an empty `RunId` (created without `GITHUB_RUN_ID`, e.g. a local run) can still be selected. With `--include-orphaned` the window is always scanned, unioned with the explicit targets, and not filtered by run identity — so preview with `--dry-run` before `--apply`.
 2. For each session, runs the X3 rollback orchestration (reports → operations → history).
-3. Marks each session `Status='failed'` for traceability.
+3. Flags each `in_progress` session `Status='failed'` (with `FailureReason`) before its rows are deleted; pending `finalizing` sessions are resumed to `committed` instead.
 4. Uploads `logs/rollback.log` (artifact: `rollback-log`, retention: 14 days).
 
-It's a no-op if the spider failed before `db_create_report_session` returned an id.
+If the spider failed before `db_create_report_session` returned an id, the session row may still exist: the INSERT can reach D1 before a later step fails, and a D1 rollback cannot undo an applied request. That row carries this run's `RunId`, so the `--run-id` lookup normally finds and rolls it back, but a lookup can miss it (e.g. in dual mode a failed D1 read falls back to SQLite, and a CLI run with no targets exits 0). Only when that lookup finds nothing does the window fallback run, and it can then select an in-progress session with an empty `RunId` (e.g. a local run) created in the window. Check `rollback.log`, and confirm on D1 that no `in_progress` session with this run's `RunId`/`RunAttempt` is left.
 
 > **Safety guarantee:** the cleanup job uploads a separate `rollback-log` artifact and never touches `Status='committed'` sessions, so a parallel run that just succeeded is never disturbed and operators can reliably locate rollback evidence.
 
@@ -339,12 +339,12 @@ For incident response, ad-hoc cleanup, or rolling back a specific session you kn
 | Input | Default | Notes |
 |---|---|---|
 | `session_id` | (blank) | Pass `ReportSessions.Id` to include a specific run. |
-| `run_id`, `attempt` | (blank) | For audit/log only. |
-| `run_started_at` | (blank) | ISO timestamp lower bound; discovers all in-progress sessions in that window and unions them with `session_id` when both are supplied. When omitted, `session_id` alone stays targeted to that session. |
+| `run_id`, `attempt` | (blank) | Passed to the CLI as `--run-id` / `--attempt`: finds that run's sessions whose `ReportSessions` row still carries its `RunId`, and restricts the `run_started_at` window fallback to that run. |
+| `run_started_at` | (blank) | ISO timestamp lower bound; scans in-progress sessions in that window only when `session_id` and `run_id` found no session (with `run_id`, only that run's sessions and RunId-less ones are kept). It is never unioned with an explicit `session_id`; this workflow does not pass `--include-orphaned`. |
 | `scope` | `all` | One of `all`, `reports`, `operations`, `history`. |
 | `dry_run` | `true` | **Always preview first.** |
 | `force` | `false` | Set only when you really need to roll back a `Status='committed'` session. Logs a `::warning::`. |
-| `log_level` | `INFO` | `DEBUG` is useful when debugging audit replay. |
+| `log_level` | `INFO` | `DEBUG` is useful when debugging a rollback. |
 | `runner` | `self-hosted` | `ubuntu-latest` for CF-hosted SQLite-only runs. |
 
 **Standard SOP:**
@@ -373,16 +373,18 @@ GitHub's native **Re-run failed jobs** button is convenient, but only safe for s
 | Pipeline step | Safe to re-run directly? | Why |
 |---|---|---|
 | `setup` | ✅ Yes | Pure config bootstrap; no DB writes. |
-| `run-pipeline` → Step 1 (spider) | ⚠️ Only after cleanup | Spider writes `MovieHistory` / `TorrentHistory` (audit-tracked) and `ReportSessions/Movies/Torrents`. Re-running without rollback creates a duplicate session and double-writes. |
+| `run-pipeline` → Step 1 (spider) | ⚠️ Only after cleanup | Spider stages `MovieHistory` / `TorrentHistory` writes (Pending tables) and writes `ReportSessions/Movies/Torrents`. Re-running without rollback creates a duplicate session and double-writes. |
 | `run-pipeline` → Step 2 (qb_uploader) | ⚠️ Only after cleanup | Adds torrents to qBittorrent (external side-effect) and writes `UploaderStats` keyed by `SessionId`. Without cleanup you'll re-upload already-added torrents and duplicate stats rows. |
 | `run-pipeline` → Step 2.5 (qb_file_filter) | ✅ Yes | `continue-on-error: true`, idempotent qB pause/delete operations. |
 | `run-pipeline` → Step 3 (pikpak_bridge) | ⚠️ Only after cleanup | Calls PikPak API (external side-effect) and appends `PikpakHistory` / `PikpakStats`. Re-running without rollback re-uploads torrents that were already PikPak'd. |
 | `run-pipeline` → Step 4 (rclone_dedup) | ✅ Mostly | `continue-on-error: true`; rclone purge is idempotent on already-deleted paths. Rollback now restores pre-existing `DedupRecords` rows that were soft-deleted by the failed session and deletes newly-created rows. |
 | `Mark sessions as committed` | ✅ Yes | Idempotent UPDATE; second run is a no-op. |
-| `cleanup-on-failure` | ✅ Yes | Re-running rollback on already-rolled-back data is idempotent (audit rows already consumed). |
+| `cleanup-on-failure` | ⚠️ Preview first | This run's own rows are already gone, so a re-run finds no run-identity target and falls back to the `--run-started-at` window, which can select an in-progress RunId-less session (e.g. a local run). Preview with `--dry-run`, then apply only the sessions the preview confirmed, one `--session-id <id> --apply` each (no `--run-id` / `--include-orphaned`; an explicit `--session-id` skips the window fallback). If the preview finds nothing, do not run `--apply`. |
 | `email-notification` / `commit-results` | ✅ Yes | No DB writes. |
 
 **Rule of thumb:** if Re-run failed jobs would re-execute Step 1, 2, or 3, run **Rollback D1 Session** first (or wait for the automatic `cleanup-on-failure` job), *then* re-run.
+
+> **Caveat:** if the re-run fails again before printing `SPIDER_SESSION_ID`, the re-run `cleanup-on-failure` job applies the implicit window fallback without a preview. It keeps only this run's sessions and RunId-less ones, so the only exposure is a RunId-less session (a local run against the same D1) created in the window. Do not run local pipelines against production D1 while re-running a failed workflow. Removing RunId-less sessions from the automatic fallback is tracked in BFR-052.
 
 ---
 
@@ -392,33 +394,34 @@ When operating from a developer machine or a terminal session on the runner:
 
 ```bash
 # Dry-run preview (no DB writes):
-python3 -m apps.cli.rollback --session-id 123
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001
 
 # Apply the rollback:
-python3 -m apps.cli.rollback --session-id 123 --apply
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --apply
 
-# Roll back by GitHub run identity (preferred — survives a deleted ReportSessions row):
-python3 -m apps.cli.rollback --run-id 12345 --attempt 1 --apply
+# Roll back by GitHub run identity (preferred — works without the session id):
+python3 -m apps.cli.db.rollback --run-id 12345 --attempt 1 --apply
 
-# Legacy time-window scan (now opt-in via --include-orphaned):
-python3 -m apps.cli.rollback --run-started-at 2026-05-04T00:00:00Z --include-orphaned --apply
+# Time-window scan: with only --run-started-at it already runs (unfiltered, no run identity);
+# --include-orphaned also scans when --session-id/--run-id are given and unions the results:
+python3 -m apps.cli.db.rollback --run-started-at 2026-05-04T00:00:00Z --include-orphaned --apply
 
-# Partial scope (only history audit replay):
-python3 -m apps.cli.rollback --session-id 123 --scope history --apply
+# Partial scope (history only: delete Pending* rows, or resume a finalizing session):
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --scope history --apply
 
 # Force rollback of a committed session (DANGEROUS):
-python3 -m apps.cli.rollback --session-id 123 --force --apply
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --force --apply
 
 # Override cross-day reject for a deliberately ancient session:
-python3 -m apps.cli.rollback --session-id 123 --run-started-at 2026-05-04T00:00:00Z --force --apply
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --run-started-at 2026-05-04T00:00:00Z --force --apply
 ```
 
 **Exit codes:**
 
 - `0` — success / dry-run completed cleanly
-- `2` — refused: session has `Status='committed'` and `--force` was not passed, OR a candidate session predates `--run-started-at` by more than 1 hour (cross-day reject — pass `--force` to override)
+- `2` — refused: session has `Status='committed'` and `--force` was not passed, OR a pending `finalizing` session under `--no-auto-resume-finalizing` (only refused when `--scope` is `reports`, `history` or `all`), OR a candidate session predates `--run-started-at` by more than 1 hour (cross-day reject — pass `--force` to override), OR `--run-started-at` could not be parsed
 - `3` — could not connect to D1 / SQLite
-- `4` — partial failure or rollback drift; inspect the JSON summary and logs
+- `4` — partial failure or rollback drift, or refusals of different kinds in one run (a committed / `finalizing` refusal plus a cross-day reject); inspect the JSON summary and logs
 
 The CLI prints a JSON summary at the end with per-table counts; pipe it to `jq` for inspection. Drift / orphan_pruned counters are also appended to `reports/D1/d1_drift.jsonl` and (under GitHub Actions) `$GITHUB_OUTPUT` so downstream steps and email notifications can react.
 
@@ -428,37 +431,37 @@ For the rare situation where history tables are corrupted or D1 and SQLite need 
 
 ```bash
 # 1. Pull every business table from D1 down into local sqlite (default dry-run):
-python3 -m scripts.sync_d1_to_sqlite                # report what would change
-python3 -m scripts.sync_d1_to_sqlite --apply        # actually overwrite reports/*.db
+python3 -m apps.cli.db.sync_d1_to_sqlite           # report what would change
+python3 -m apps.cli.db.sync_d1_to_sqlite --apply   # actually overwrite reports/*.db
 
 # Retired audit cleanup/archive scripts were removed by ADR-005 PR-4.
 ```
 
-`sync_d1_to_sqlite` is a manual incident-response tool (don't wire into cron). The recurring stale-session cleanup lives in [`StaleSessionCleanup.yml`](../../../../.github/workflows/StaleSessionCleanup.yml) and uses [`apps.cli.cleanup_stale_in_progress`](../../../../apps/cli/db/cleanup_stale_in_progress.py).
+`sync_d1_to_sqlite` is a manual incident-response tool (don't wire into cron). The recurring stale-session cleanup lives in [`StaleSessionCleanup.yml`](../../../../.github/workflows/StaleSessionCleanup.yml) and uses [`apps.cli.db.cleanup_stale_in_progress`](../../../../apps/cli/db/cleanup_stale_in_progress.py).
 
 ### Marking a session committed manually
 
 If a session legitimately succeeded but the workflow died in a non-DB-writing post-step (e.g. email step), you can flip `Status` manually:
 
 ```bash
-python3 -m apps.cli.commit_session --session-id 123
+python3 -m apps.cli.db.commit_session --session-id 20260504T193000.123456Z-0001-0001
 ```
 
 `commit_session` is idempotent and ignores already-committed rows.
 
 ---
 
-## Audit table forensics *(read-only since Phase 4, 2026-05-13)*
+## Retired audit table forensics
 
-> Phase 4 contract: the audit tables are **historical-session forensics only**. No new sessions append rows to them — the Pending write path is the default. Until the sunset date in [Appendix A](#appendix-a-legacy-audit-fallback-sunset-2026-08), rows for any committed/failed session linger long enough for operators to query them; the retired `apps/cli/db/audit_archive.py` cron pruned anything > 30 days old every Monday.
+> Phase 4 contract: the audit tables are **historical-session forensics only**. No new sessions append rows to them — the Pending write path is the default. Since ADR-005 the tables themselves are gone (see [Appendix A](#appendix-a--retired-legacy-audit-fallback)), so audit rows can only be queried on a pre-retirement backup; the retired `apps/cli/db/audit_archive.py` cron pruned anything > 30 days old every Monday.
 
-The `MovieHistoryAudit` and `TorrentHistoryAudit` tables are scratch storage — `db_rollback_session` deletes their rows after a successful replay. Until then, they're a useful diagnostic trail.
+The `MovieHistoryAudit` and `TorrentHistoryAudit` tables were dropped by ADR-005 (migration `v14`); `db_rollback_session` no longer replays or deletes audit rows. The audit queries below only work against a pre-retirement backup.
 
 ```sql
--- What did session 123 do to MovieHistory?
+-- What did session 20260504T193000.123456Z-0001-0001 do to MovieHistory?
 SELECT Id, TargetId, Action, DateTimeCreated, OldRowJson
 FROM MovieHistoryAudit
-WHERE SessionId = 123
+WHERE SessionId = '20260504T193000.123456Z-0001-0001'
 ORDER BY Id;
 
 -- All sessions still pending rollback:
@@ -480,7 +483,7 @@ ORDER BY movie_changes DESC;
 
 ## Drift handling
 
-A "drift" event is logged whenever rollback can't safely undo a change because another run has since touched the same row. The most common causes:
+A "drift" event was logged by the retired audit replay whenever rollback couldn't safely undo a change because another run had since touched the same row. Pending-mode history rollback only deletes the session's own `Pending*` rows (or resumes a `finalizing` session) and reports no drift, so `drift_total` is expected to stay `0`. The historical causes were:
 
 - A concurrent ingestion run upserted the same `MovieHistory.Href` after the failed run did.
 - A manual SQL fix changed the row's `SessionId` after the audit row was written.
@@ -490,7 +493,7 @@ When `drift_total > 0`:
 
 1. Read the warning lines from the rollback log — they include the table name and the conflicting row's `Id`.
 2. Decide whether the concurrent run's data is more recent (usually yes — leave the drift in place).
-3. Optionally re-run `apps.cli.rollback --scope history --session-id <id> --apply` later if you decide the concurrent run was also wrong.
+3. Do not expect a re-run of `apps.cli.db.rollback --scope history --session-id <id> --apply` to undo the concurrent run: it only deletes this session's `Pending*` rows or resumes a `finalizing` session, and no longer replays audit rows.
 
 The CLI exits with code `4` to surface partial failures so an operator notices.
 
@@ -523,11 +526,11 @@ python3 -m apps.cli.db.drift_diagnose --apply --session-id <SessionId>
 
 ## Schema migration
 
-If you upgraded from a pre-X3 build, run the bundled migrations to add the new columns and audit tables:
+If you upgraded from a pre-X3 build, run the bundled migrations to add the new columns and audit tables (migration `v14` later dropped the audit tables):
 
 ```bash
 # Local SQLite — migration is automatic on db init (forward-compat ALTERs).
-python3 -m apps.cli.migration --backup
+python3 -m apps.cli.db.migration --backup
 
 # Cloudflare D1 — apply the SQL bundle:
 wrangler d1 execute history    --file=javdb/migrations/d1/2026_05_04_add_rollback_columns_history.sql
@@ -541,7 +544,7 @@ wrangler d1 execute reports --file=javdb/migrations/d1/2026_05_08_add_run_identi
 wrangler d1 execute history --file=javdb/migrations/d1/2026_05_08_add_run_identity_columns_history.sql
 ```
 
-After migration, `db.SCHEMA_VERSION == 11`. The `_ensure_rollback_columns` helper inside `init_db` adds the columns on subsequent boots if a partial migration occurred.
+After migration, `db.SCHEMA_VERSION == 14`. The `_ensure_rollback_columns` helper inside `init_db` adds the columns on subsequent boots if a partial migration occurred.
 
 ---
 
@@ -569,12 +572,12 @@ in_progress ─(db_begin_finalize)─▶ finalizing ─(db_finish_commit)─▶ 
 | `WriteMode` | `Status` | Cleanup-on-failure action | Stale-session cron action |
 |---|---|---|---|
 | `pending` | `in_progress` | `DELETE FROM PendingMovie/TorrentHistoryWrites WHERE SessionId=?`, no audit replay | Same |
-| `pending` | `finalizing` | **`db_resume_finalizing_session`** drives session to `committed` (default `--auto-resume-finalizing`) | Same — never roll back |
+| `pending` | `finalizing` | **`db_resume_finalizing_session`** drives session to `committed` (default `--auto-resume-finalizing`) | Scheduled run passes `--no-resume-finalizing`: not resumed, reported as `needs_manual_review`. A manual dispatch resumes it only with `apply=true` (the default `apply=false` is a dry-run). Never rolled back |
 | `pending` | `committed` | Refused — re-runs / retries skip these | Skipped (only `in_progress`/`finalizing` candidate) |
 
 ### Pending mode metrics (`pending_session_verify`)
 
-Both `apps.cli.commit_session` (every pending-mode commit) and `apps.cli.rollback` (every pending-mode rollback / resume) emit one `pending_session_verify` JSONL record to `reports/D1/d1_drift.jsonl` per session they handle. Fields:
+Both `apps.cli.db.commit_session` (every pending-mode commit) and `apps.cli.db.rollback` (every pending-mode rollback / resume) emit one `pending_session_verify` JSONL record to `reports/D1/d1_drift.jsonl` per session they handle. Fields:
 
 - `session_id`, `run_id`, `run_attempt`, `write_mode`, `final_status`, `source` (`commit_session` or `rollback`).
 - `pending_staged_count` (how many rows ever entered the pending tables for this session).
@@ -583,7 +586,7 @@ Both `apps.cli.commit_session` (every pending-mode commit) and `apps.cli.rollbac
 - `commit_attempts` (1 for first-pass; ≥ 2 if any resume_commit happened).
 - `commit_duration_ms`, `hrefs_processed`, `movies_upserted`, `torrents_upserted`, `torrents_deleted`.
 - `derived_recompute_drift` + `derived_drift_samples` (only populated when `JAVDB_PENDING_SHADOW_AUDIT=1` — Phase 2 toggle, kept gated in Phase 3 so the comparison can be ramped down once a clean week is on file).
-- `worker_stage_rollback_failed`, `cleanup_path_mismatch_count`, `staged_claim_orphan_count`.
+- `worker_stage_rollback_failed` (always `0` — the rollback CLI never sets it; MovieClaim rollback failures go to `movie_claim_rollback_failures` in the `rollback_summary` record), `cleanup_path_mismatch_count`, `staged_claim_orphan_count`.
 - `stats_read_error` (true when the commit / rollback verifier could not read pending-table stats; treated as data unavailable, not as confirmed zero residue).
 
 The same file also receives `stale_session_cleanup` and `rollback_summary` records; downstream consumers filter by `kind`.
@@ -592,7 +595,7 @@ The same file also receives `stale_session_cleanup` and `rollback_summary` recor
 
 The email step ([`javdb/integrations/notify/email.py`](../../../../javdb/integrations/notify/email.py)) now reads `reports/D1/d1_drift.jsonl`, restricts to `pending_session_verify` records owned by `$GITHUB_RUN_ID` / `$GITHUB_RUN_ATTEMPT`, and renders a **Pending Mode Verification** body block listing every pending session's counts. Any threshold violation flags the row inline (`[CRITICAL]` / `[ALERT]`) and prefixes the email subject:
 
-- **Soft alert** (subject `[PENDING-ALERT] (...)`) — `commit_attempts > Phase3_max`, `worker_stage_rollback_failed > 0`, `staged_claim_orphan_count > 0`, `d1_request_count_audit_baseline_ratio > 1.8`, or `final_status='finalizing'`.
+- **Soft alert** (subject `[PENDING-ALERT] (...)`) — `commit_attempts > Phase3_max`, `worker_stage_rollback_failed > 0` (never fires today, see above), `staged_claim_orphan_count > 0`, `d1_request_count_audit_baseline_ratio > 1.8`, or `final_status='finalizing'`.
 - **Critical alert** (subject `[PENDING-PAUSE] (...)`, was `[PENDING-ROLLBACK-AUTO]` pre-ADR-006) — `pending_residual_count > 0`, `derived_recompute_drift > 0`, `cleanup_path_mismatch_count > 0`, or `stats_read_error=true`. Also engages the [alert + pause](#alert--pause-publish-configyml--adr-006-pr-d) below.
 
 A **Health Snapshot** block follows the per-session table when [`apps/cli/db/pending_health.py`](../../../../apps/cli/db/pending_health.py) has produced `reports/D1/pending_health_24h.json`. Both DailyIngestion and AdHocIngestion call this aggregator before `Run Email Notification` so the snapshot covers the trailing 24h of pending sessions, plus stale-cron resume successes / failures.
@@ -628,8 +631,8 @@ If left untouched, the marker auto-expires after 24h and the pipeline resumes �
 |---|---|---|
 | Email subject `[PENDING-ALERT]` only | `commit_attempts`, ratio, or finalizing flag in body | Inspect `reports/D1/d1_drift.jsonl`; usually transient (Worker lease timeout). No automatic action. |
 | Email subject `[PENDING-PAUSE]` (was `[PENDING-ROLLBACK-AUTO]` pre-ADR-006) | `pending_residual_count`, `derived_recompute_drift`, `cleanup_path_mismatch_count`, `stats_read_error` | Pipeline paused for 24h via `pipeline_paused_until` in `.publish-config.yml`. Investigate the root cause in `reports/D1/d1_drift.jsonl`, fix it, then delete the pause marker (or `git revert` the auto-commit). Letting the marker expire without fixing the bug just queues the same alert for the next run. |
-| Session reported `needs_manual_review` by StaleSessionCleanup | A `finalizing` pending session older than `--max-age-hours`. The cron deliberately does **not** resume these: the resume replays a ≥48h-old payload over the live tables and can overwrite rows a later run has since re-scraped | Check for conflicts first (see the `pending_residual_count > 0` row above), then resume by hand, one session at a time: `python3 -m apps.cli.db.commit_session --session-id <id> --shadow-audit --log-level DEBUG`. Resist dispatching StaleSessionCleanup with `apply` ticked as a shortcut — it takes no session id, so it resumes every eligible stale session at once (only the scheduled run passes `--no-resume-finalizing`), replaying any you have not conflict-checked. If 3 attempts still fail, `python3 -m apps.cli.db.rollback --session-id <id> --no-auto-resume-finalizing --apply` to mark `failed`. |
-| `worker_stage_rollback_failed > 0` | Rollback CLI couldn't reach MovieClaim coordinator | Check coordinator health; orphan sweep cron will reconcile within 4h. |
+| Session reported `needs_manual_review` by StaleSessionCleanup | A `finalizing` pending session older than `--max-age-hours`. The cron deliberately does **not** resume these: the resume replays a ≥48h-old payload over the live tables and can overwrite rows a later run has since re-scraped | Check for conflicts first (see the `pending_residual_count > 0` row above), then resume by hand, one session at a time: `python3 -m apps.cli.db.commit_session --session-id <id> --shadow-audit --log-level DEBUG`. Resist dispatching StaleSessionCleanup with `apply` ticked as a shortcut — it takes no session id, so it resumes every eligible stale session at once (only the scheduled run passes `--no-resume-finalizing`), replaying any you have not conflict-checked. If 3 attempts still fail, stop and investigate: the rollback CLI cannot abandon a `finalizing` session — `python3 -m apps.cli.db.rollback --session-id <id> --no-auto-resume-finalizing --apply` only refuses it (listed in `failed_sessions`, exit `2`) and leaves it `finalizing`. |
+| Non-empty `movie_claim_rollback_failures` in the `rollback_summary` record | Rollback CLI couldn't reach MovieClaim coordinator | Check coordinator health; the daily StaleSessionCleanup orphan sweep (02:00 UTC, stages older than 6h) will reconcile them. |
 | `pending_residual_count > 0` on a `committed` session | Writes not confirmed applied — **drain, never delete** | ⚠ Never clear these rows. Both a manual `DELETE` and `db_commit_session_history` on a `committed` session take the committed-session branch, which deletes `ApplyState IN ('pending','applied')` **without applying anything** — unrecoverable if the writes never landed. Recover instead: `UPDATE ReportSessions SET Status='finalizing', CommittedAt=NULL WHERE Id=? AND Status='committed'`, then `python3 -m apps.cli.db.commit_session --session-id <id> --no-claim-commit`. Resume **one session at a time with `--session-id`** — do not reach for a manual StaleSessionCleanup dispatch instead: that workflow takes no session id, so ticking `apply` resumes *every* eligible stale session, replaying the ones you have not checked. **Two things `pending_residual_count` does *not* tell you.** (1) It is not proof the writes never landed: `_commit_session_bulk` UPSERTs the live tables in one batch and only marks `ApplyState='applied'` in a later one, so a failure between the two leaves applied data with `'pending'` rows. `'pending'` means *unconfirmed*, which is why deleting is never right — but the drain is a **replay**, and on an already-applied row it re-UPSERTs the old payload, overwriting `SessionId`, `DateTimeVisited`, actor fields and the torrent's `MagnetUri`/`Size`/`FileCount`/`ResolutionType`. (2) It counts only `ApplyState='pending'`, while the drain replays more than that — `_pending_distinct_hrefs` selects `ApplyState IN ('pending','applied')` from **both** pending tables, so `applied` residue is re-UPSERTed too, and `pending_marked_applied` in the drain output is measured against that larger set, not against `pending_residual_count`. **Mirror the drain's own scope in every pre-drain check.** Before draining a session more than a run or two old, check whether a later session has taken over any of the rows the drain will touch: `SELECT COUNT(*) FROM (SELECT Href FROM PendingMovieHistoryWrites WHERE SessionId=? AND ApplyState IN ('pending','applied') UNION SELECT Href FROM PendingTorrentHistoryWrites WHERE SessionId=? AND ApplyState IN ('pending','applied')) p JOIN MovieHistory m ON m.Href=p.Href WHERE m.SessionId<>?` (same session id for all three parameters). Narrowing this to one table, or to `ApplyState='pending'` alone, returns a false zero and sends you straight into the clobbering drain. Joining `MovieHistory` alone *is* enough on the live side, though: `TorrentHistory` has no `Href` column — it hangs off `MovieHistoryId … REFERENCES MovieHistory(Id)` — and the drain stamps `MovieHistory.SessionId` unconditionally for every `Href` it touches, torrent-only ones included, so a later session cannot take over the torrents without moving that column. Non-zero means the replay will regress those rows to this session's older payload — drain anyway only if that is acceptable (a re-scrape restores them), otherwise recover the affected `Href`s by re-scraping instead. Do **not** classify by whether the pending `Href`s exist in `MovieHistory`: that table is keyed by `Href` globally, so re-scraped movies are already present and the check returns a false "all applied". |
 
 ---
@@ -692,13 +695,13 @@ If any of these six steps deviates from the expected outcome, **do not** promote
 | **2026-05-13** | **Phase 4 — Audit deprecation announced.** `db_upsert_history` emits `DeprecationWarning`; `JAVDB_AUDIT_WRITES_DISABLED` kill switch becomes available; `apps/cli/db/cleanup_stale_session_audits.py` flips to read-only; `apps/cli/db/audit_archive.py` cron starts running. |
 | **2026-05-16** | **ADR-006 lands.** PR-A flips the Python `_resolve_write_mode` default from `'audit'` to `'pending'`. PR-C removes `audit` from `workflow_dispatch` input options on Daily / AdHoc. PR-D replaces the audit auto-fallback with an alert-and-pause gate (renames script, switches `.publish-config.yml` key from `pending_mode_disabled_until` to `pipeline_paused_until`). 30-day bake period begins. |
 | *bake + ~30 days* | **ADR-005 D10 sign-off.** If bake metrics stay green (audit session count = 0, no orphan audits, pause-script trigger count ≤ 1/month), ADR-005 PR-1 starts. |
-| *after ADR-005 PR-5* | **Hard retirement.** `_resolve_write_mode('audit')` raises; rollback CLI's audit-replay branch removed; audit tables dropped from new SQLite + D1 schemas (`MovieHistoryAudit` / `TorrentHistoryAudit` drop via migration `v14`). |
+| *after ADR-005 PR-5* | **Hard retirement.** `_resolve_write_mode('audit')` logs a warning and falls back to `'pending'`; rollback CLI's audit-replay branch removed; audit tables dropped from new SQLite + D1 schemas (`MovieHistoryAudit` / `TorrentHistoryAudit` drop via migration `v14`). |
 
 ### A.2 What "deprecated" means in practice
 
-- `db_upsert_history()` emits `DeprecationWarning` on every call. The function still works (audit-fallback rollback depends on it for legacy sessions) — direct callers must migrate to `save_parsed_movie_to_history` (which auto-stages under `WriteMode='pending'` and only reaches `db_upsert_history` for explicit audit fallbacks).
+- `db_upsert_history()` emitted `DeprecationWarning` on every call during the deprecation window (it has since been removed with the audit path) — direct callers must migrate to `save_parsed_movie_to_history` (which auto-stages under `WriteMode='pending'`; an explicit `audit` request now falls back to `pending`).
 - The `JAVDB_AUDIT_WRITES_DISABLED=1` env var (added 2026-05-13 in the retired `javdb/storage/db/db.py`) turns every audit-row INSERT into a no-op while still letting `MovieHistory` / `TorrentHistory` UPSERTs land. Default is `0` because the audit fallback still needs audit rows during the deprecation window; flip to `1` once every workflow has been verified to run pending-only.
-- `MovieHistoryAudit` / `TorrentHistoryAudit` rows remain queryable for forensics — manual rollback via `apps.cli.rollback --scope history --session-id <id>` still works for any legacy session that has audit rows. The expectation is that no *new* sessions land in this branch.
+- `MovieHistoryAudit` / `TorrentHistoryAudit` were dropped (migration `v14`), and rollback no longer replays audit rows: for a legacy session whose `WriteMode` is not `pending`, `apps.cli.db.rollback --scope history` logs a warning and skips the history scope (`mode='skipped'`, `reason='audit_retired'`).
 - The destructive cleanup helper `apps/cli/db/cleanup_stale_session_audits.py` is now strictly read-only — passing `--apply` logs a deprecation warning and silently degrades to dry-run.
 
 ### A.3 Audit-archive cron (`AuditArchive.yml`, retired)
@@ -721,7 +724,7 @@ python3 -m scripts.audit_archive --apply --older-than-days 7 --target sqlite
 
 ### A.4 Legacy audit-mode validation playbook (kept for fallback)
 
-The pre-Phase-3 5-step audit playbook still applies when an operator forces `WriteMode='audit'` for a run *before* the 2026-08-13 sunset:
+The pre-Phase-3 5-step audit playbook applied when an operator forced `WriteMode='audit'` for a run before the 2026-05-22 retirement:
 
 1. Push the rollback wiring to `dev`. Confirm `cleanup-on-failure`, `Mark sessions as committed`, and `RollbackD1.yml` are present.
 2. Smoke the success path. Dispatch DailyIngestion / AdHocIngestion with `write_mode_override=audit`. Confirm `Mark sessions as committed` flips `Status` to `committed` and the `MovieHistoryAudit` rows for that session are pruned.
@@ -729,5 +732,5 @@ The pre-Phase-3 5-step audit playbook still applies when an operator forces `Wri
 4. Smoke the manual workflow. Dispatch `Rollback D1 Session` with `dry_run=true` and the just-rolled-back session id. Confirm zero counts.
 5. Revert the injected failure before promoting.
 
-> After 2026-08-13 this playbook is not runnable — the `audit` value is rejected. Pending-mode is the only supported path; manual incidents that need byte-for-byte historical reconstruction have to fall back to `scripts/sync_d1_to_sqlite.py` against a pre-sunset backup.
+> Since the 2026-05-22 retirement this playbook is not runnable — an `audit` request logs a warning and falls back to `pending`. Pending-mode is the only supported path. Byte-for-byte historical reconstruction needs a pre-retirement backup restored by hand; `apps/cli/db/sync_d1_to_sqlite.py` cannot do it, because it only copies the current D1 database into local SQLite.
 - Tests: [`tests/unit/test_rollback.py`](../../../../tests/unit/test_rollback.py), [`tests/unit/test_rollback_pending_mode.py`](../../../../tests/unit/test_rollback_pending_mode.py)
