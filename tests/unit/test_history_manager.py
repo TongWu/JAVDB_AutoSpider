@@ -114,6 +114,47 @@ class TestSaveParsedMovieExplicitSession:
         assert '/v/SKIP-001' not in load_parsed_movies_history(hf)
 
 
+class TestSaveParsedMovieNoPhantomTorrentRows:
+    """BFR-052: categories without a magnet must not be staged as NULL rows."""
+
+    @staticmethod
+    def _save(href, links, sizes=None):
+        from javdb.storage.db import set_active_run_identity, set_active_write_mode
+        sid = db_create_report_session(
+            report_type="DailyReport", report_date="2026-01-01",
+            csv_filename="phantom.csv", write_mode="pending",
+        )
+        set_active_run_identity("rid", 1)
+        set_active_write_mode("pending")
+        try:
+            save_parsed_movie_to_history(
+                None, href, 1, href.rsplit('/', 1)[-1], links,
+                size_links=sizes, session_id=sid,
+            )
+            db_commit_session_history(sid)
+        finally:
+            set_active_run_identity(None, None)
+            set_active_write_mode(None)
+
+    @staticmethod
+    def _torrents(href):
+        return db_load_history()[href]['torrents']
+
+    def test_subtitle_only_stages_no_phantom_rows(self):
+        self._save('/v/PH-001', {'subtitle': 'magnet:?xt=urn:btih:ph1'})
+        assert set(self._torrents('/v/PH-001')) == {(1, 1)}  # subtitle
+
+    def test_new_category_does_not_wipe_existing_magnet(self):
+        self._save('/v/PH-002', {'no_subtitle': 'magnet:?xt=urn:btih:old'},
+                   {'no_subtitle': '5GB'})
+        self._save('/v/PH-002', {'hacked_subtitle': 'magnet:?xt=urn:btih:new'})
+        torrents = self._torrents('/v/PH-002')
+        # (Subtitle, Censor): (0, 1) = no_subtitle, (1, 0) = hacked_subtitle
+        assert set(torrents) == {(0, 1), (1, 0)}
+        assert torrents[(0, 1)]['MagnetUri'] == 'magnet:?xt=urn:btih:old'
+        assert torrents[(0, 1)]['Size'] == '5GB'
+
+
 _RECENT_RELEASE_SKIP_FUNCS = [
     pytest.param(should_skip_recent_yesterday_release, id='yesterday'),
     pytest.param(should_skip_recent_today_release, id='today'),

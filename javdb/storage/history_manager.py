@@ -189,7 +189,9 @@ def save_parsed_movie_to_history(history_file, href, phase, video_code,
                 },
             )
             for cat, magnet in filtered.items():
-                if magnet is None:
+                # An empty magnet means "category not found"; staging it would
+                # commit a NULL-magnet TorrentHistory row (BFR-052).
+                if not magnet:
                     continue
                 history_repo.stage_torrent(
                     active_sid,

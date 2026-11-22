@@ -107,7 +107,9 @@ def test_history_manager_pending_writes_use_history_repo_staging(monkeypatch):
     )
 
     repo.stage_movie.assert_called_once()
-    assert repo.stage_torrent.call_count == 2
+    # Only the found category is staged; no NULL-magnet sibling (BFR-052).
+    repo.stage_torrent.assert_called_once()
+    assert repo.stage_torrent.call_args.args[1]["Category"] == "subtitle"
     repo.upsert_history.assert_not_called()
 
 
