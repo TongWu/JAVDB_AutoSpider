@@ -75,10 +75,9 @@ Every run stayed green, because a NULL magnet is never validated anywhere.
   - The returned task phase is checked. An `ERROR` phase leaves qB untouched.
   - Accepted tasks are recorded as PikpakHistory `submitted`; the task id and the submission time go in `ErrorMessage`, so no schema change is needed. The qB torrent is **paused**, not deleted.
   - Later runs poll `offline_list`:
-    - `COMPLETE`: delete the qB copy, record `success`, and mark the AcquisitionOutcome `completed`, so a waiting dedup record can be released.
+    - `COMPLETE`: delete the qB copy and record `success`. The AcquisitionOutcome is **not** marked `completed` (user decision: a PikPak-only copy is not in the library), so a pending dedup purge waits until the replacement appears in the rclone inventory and is confirmed on the remote.
     - `ERROR`, the task has vanished, or it is still not complete after 7 days: resume the qB torrent and record `failed`.
   - Every failure path resumes the torrent. If a resume fails, no terminal `failed` row is written, so the next run retries it.
-  - One exception: when PikPak reports `COMPLETE` but the completion cannot be recorded, the qB copy stays **paused** and the row stays `submitted` until a later run records it.
   - Submitted torrents are looked up by hash, so a paused torrent outside qB's `downloading` filter is still polled.
   - The `submitted` row is written without a `SessionId`, so a session rollback keeps it. A rollback cannot undo the PikPak task or the pause, and without the row the paused torrent would fall outside every later scan.
   - A history write that fails, CSV included, counts as a failed write: the torrent is resumed instead of the exception aborting the batch.
@@ -106,7 +105,9 @@ Every run stayed green, because a NULL magnet is never validated anywhere.
 - [x] F: commit_session fails closed on a pre-state read error
 - [x] G: alignment purge scheduled through the dedup gate, only for codes whose replacement qB accepted
 - [x] H: inventory dedup keeper must hold content
-- [ ] Follow-up from the B–H review: a PikPak task that expires after 7 days is re-submitted on the next run, so the torrent can alternate between paused and resumed; a PikPak-only copy now counts as completed for the dedup gate; an alignment upgrade torrent that was already in qB before the run has an older `queued_at`, so its scheduled purge waits for the 中字 copy to land in the inventory instead of the completion signal.
+- [x] Follow-up from the B–H review: a PikPak-only copy no longer counts as completed for the dedup gate (the bridge no longer marks the AcquisitionOutcome).
+- [ ] Add an `offloaded` AcquisitionOutcome state for PikPak transfers (D1 table rebuild + API/openapi/TS backend sync).
+- [ ] Follow-up from the B–H review: a PikPak task that expires after 7 days is re-submitted on the next run, so the torrent can alternate between paused and resumed; an alignment upgrade torrent that was already in qB before the run has an older `queued_at`, so its scheduled purge waits for the 中字 copy to land in the inventory instead of the completion signal.
 - [ ] Rollback: the implicit `--run-started-at` fallback with `--run-id` still keeps RunId-less sessions, so a re-run `cleanup-on-failure` can roll back a concurrent local run's session without a preview. Decide whether to drop RunId-less sessions from the automatic fallback (CLI or `DailyIngestion.yml`).
 - [ ] P1 silent-failure findings (green runs that did nothing):
   - index validator "end of content" heuristic;

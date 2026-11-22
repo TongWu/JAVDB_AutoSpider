@@ -801,32 +801,17 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             return
         save_to_pikpak_history(torrent, 'failed', error_msg, session_id=session_id)
 
-    def _mark_outcome_completed(torrent):
-        """PikPak holds the content now: mark the AcquisitionOutcome completed
-        (qB cleanup never sees this hash), so reconcile does not walk it to
-        failed and dedup waiting on this replacement can proceed."""
-        try:
-            res = _apply_cleanup_completed({'hashes': [torrent['hash']]})
-            errors = getattr(res, 'errors', None)
-        except Exception as e:
-            errors = [str(e)]
-        if errors:
-            logger.warning(
-                f"Failed to mark acquisition outcome completed for {torrent['name']}: "
-                f"{'; '.join(errors)}; keeping the qB copy until it can be recorded"
-            )
-            return False
-        return True
-
     def _finalize_completed(torrent):
         """PikPak finished the task: only now drop the qB copy with its files.
 
-        Returns False (qB copy kept, task left 'submitted') when the completion
-        could not be recorded or a qB delete failed, so a later run retries.
+        The AcquisitionOutcome is not marked completed: a PikPak-only copy is
+        not in the library, so a pending dedup purge waits for the replacement
+        to land in the rclone inventory.
+
+        Returns False (task left 'submitted') when a qB delete failed or a qB
+        instance could not be checked, so a later run retries.
         """
         nonlocal delete_failed_count
-        if not _mark_outcome_completed(torrent):
-            return False
         delete_errors = []
         for client in _clients_for(torrent):
             try:

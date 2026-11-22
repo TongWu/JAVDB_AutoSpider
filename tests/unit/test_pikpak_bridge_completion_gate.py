@@ -7,7 +7,10 @@ mostly stalled swarms, so the PikPak task often failed later — after the qB
 torrent and its partial data were already gone.
 """
 import asyncio
+import contextlib
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -246,47 +249,87 @@ def test_load_submitted_reads_csv_history_in_csv_mode(monkeypatch, tmp_path):
     assert svc.load_submitted_pikpak_tasks() == {"h1": ("t1", datetime(2026, 11, 1, 8, 30))}
 
 
-def test_complete_marks_acquisition_outcome_completed(bridge, monkeypatch):
-    marked = []
-    monkeypatch.setattr(svc, "_apply_cleanup_completed", lambda stats: stats and marked.append(stats))
-    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", datetime.now())})
-    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+# A PikPak-only copy is not in the library: the bridge must not mark the
+# AcquisitionOutcome completed, or dedup purges the old GDrive folder early.
+@pytest.mark.parametrize("deferred", [False, True])
+def test_complete_does_not_mark_acquisition_outcome(bridge, monkeypatch, deferred):
+    calls = []
+    monkeypatch.setattr(svc, "_apply_cleanup_completed", lambda stats: calls.append(stats))
+    if deferred:
+        monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", datetime.now())})
+        FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+    else:
+        FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
 
     bridge()
 
-    assert marked == [{"hashes": [HASH]}]
+    assert not any(HASH in (s or {}).get("hashes", []) for s in calls)
+    assert FakeQB.last.deleted == [([HASH], True)]
+    assert bridge.history == [(HASH, "success", None)]
+
+
+# End to end: a PikPak COMPLETE leaves a pending dedup purge held; it is only
+# released once the replacement lands in the rclone inventory (and the remote).
+@patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
+@patch('javdb.integrations.rclone.manager.service.export_dedup_history')
+@patch('javdb.integrations.rclone.dedup.subprocess.run')
+def test_pikpak_complete_does_not_release_dedup_purge(
+        mock_run, _export, _dn, bridge, monkeypatch, tmp_path, acquisition_outcome_conn):
+    from javdb.integrations.rclone.manager import service as rclone_svc
+    from javdb.ops.reconcile.service import apply_cleanup_completed
+    from javdb.spider.services.dedup_store import append_dedup_record, load_dedup_csv
+    from javdb.spider.services.dedup_types import DedupRecord
+    from javdb.storage.repos.acquisition_outcome_repo import AcquisitionOutcomeRepo
+
+    repo = AcquisitionOutcomeRepo(acquisition_outcome_conn)
+
+    @contextlib.contextmanager
+    def fake_open():
+        yield repo
+
+    monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
+    monkeypatch.setattr(svc, "_apply_cleanup_completed", lambda stats: apply_cleanup_completed(stats, repo=repo))
+    inventory = {}
+    monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory", lambda _p: inventory)
+    stat_paths = []
+    monkeypatch.setattr("javdb.integrations.rclone.dedup._get_folder_stats",
+                        lambda p: stat_paths.append(p) or (700, 3))
+    mock_run.return_value = MagicMock(returncode=0)
+
+    # The 中字 replacement was queued in qB after the dedup record was detected.
+    acquisition_outcome_conn.execute(
+        "INSERT INTO AcquisitionOutcome (qb_hash, video_code, category, state, queued_at) "
+        "VALUES (?, 'ABC-123', 'subtitle', 'queued', '2026-11-20T12:05:00Z')", [HASH])
+    loser = '2026/A/ABC-123/有码-无字'
+    path = str(tmp_path / 'dedup.csv')
+    # Detected well before queued_at in any local time zone.
+    append_dedup_record(path, DedupRecord(
+        'ABC-123', '有码', '无字', loser, 100, '中字', 'Subtitle upgrade',
+        '2026-11-19 00:00:00', 'False', ''))
+
+    # PikPak finished the replacement; the bridge drops the qB copy.
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", datetime.now())})
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+    bridge()
     assert FakeQB.last.deleted == [([HASH], True)]
 
+    assert not repo.has_completed_since("ABC-123", "subtitle", "2026-11-19T00:00:00")
+    row = load_dedup_csv(path)[0]
+    assert rclone_svc._filter_accepted_replacements([row]) == []
+    assert rclone_svc.run_execute_from_csv(path, dry_run=False) == 0
+    mock_run.assert_not_called()
+    assert load_dedup_csv(path)[0]['is_deleted'] == 'False'
 
-# The completion record is the only signal dedup and reconcile get, so the qB
-# copy stays (paused, 'submitted') until it can be written; a later run retries.
-def test_outcome_mark_failure_keeps_qb_copy_for_retry(bridge, monkeypatch, caplog):
-    def boom(stats):
-        if stats:  # the qB-cleanup call passes {} in this fixture
-            raise RuntimeError("db down")
-
-    monkeypatch.setattr(svc, "_apply_cleanup_completed", boom)
-    FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
-
-    bridge()
-
-    assert FakeQB.last.deleted == []
-    assert FakeQB.last.stopped == [[HASH]]
-    assert [(h, s) for h, s, _ in bridge.history] == [(HASH, svc.PIKPAK_STATUS_SUBMITTED)]
-    assert "db down" in caplog.text
-
-
-def test_submitted_complete_with_mark_failure_stays_submitted(bridge, monkeypatch):
-    monkeypatch.setattr(svc, "_apply_cleanup_completed",
-                        lambda stats: (_ for _ in ()).throw(RuntimeError("db down")) if stats else None)
-    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", datetime.now())})
-    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
-
-    bridge()
-
-    assert FakeQB.last.deleted == []
-    assert bridge.history == []  # the existing 'submitted' row is kept for the next run
-
+    # The replacement lands on GDrive (non-empty 中字 copy): released via the landed path.
+    inventory["ABC-123"] = [SimpleNamespace(
+        sensor_category="有码", subtitle_category="中字", folder_size=700,
+        folder_path='2026/A/ABC-123/有码-中字')]
+    assert rclone_svc.run_execute_from_csv(path, dry_run=False) == 0
+    # The remote check targets the 中字 keeper; the purge targets only the loser.
+    assert stat_paths and all(p.endswith('有码-中字') for p in stat_paths)
+    purged = [' '.join(map(str, c.args[0])) for c in mock_run.call_args_list]
+    assert purged and all(loser in cmd and '有码-中字' not in cmd for cmd in purged)
+    assert load_dedup_csv(path)[0]['is_deleted'] == 'True'
 
 
 def test_submitted_running_past_deadline_resumes_and_fails(bridge, monkeypatch):

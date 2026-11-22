@@ -496,7 +496,7 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 | `--align-no-login` | 跳过需要 JavDB 登录的电影而非尝试认证 | `False` |
 | `--align-shuffle` | 随机化处理队列以避免相似前缀的连续失败 | `False` |
 | `--align-enqueue-qb` | 将升级磁力链接加入 qBittorrent 队列 | `False` |
-| `--align-execute-delete` | 将 qB 已接受升级种子的清除计划行登记为待处理的去重记录；每日 `apps.cli.rclone.manager --execute` 步骤仅在替代种子下载完成，或 GDrive 库存中已有同一番号的、可替代它的非空副本（无字文件夹对应的中字副本，或字幕状态相同但更大的副本）且已在远端确认非空后，才清除对应文件夹（破坏性操作；需要 `--align-enqueue-qb`） | `False` |
+| `--align-execute-delete` | 将 qB 已接受升级种子的清除计划行登记为待处理的去重记录；每日 `apps.cli.rclone.manager --execute` 步骤仅在替代种子下载完成，或 GDrive 库存中已有同一番号的、可替代它的非空副本（无字文件夹对应的中字副本，或字幕状态相同但更大的副本）且已在远端确认非空后，才清除对应文件夹（PikPak 转存不算下载完成）（破坏性操作；需要 `--align-enqueue-qb`） | `False` |
 | `--align-output-dir` | 生成的报告/计划文件的输出目录 | `""` |
 | `--align-qb-category` | 升级入队时覆盖 qBittorrent 分类 | `""` |
 

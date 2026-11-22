@@ -75,10 +75,9 @@ BFR-051 之后，我们对整条生产链路按同类 bug 做了一次审计。�
   - 检查返回的任务 phase。`ERROR` 时不动 qB。
   - 已接受的任务记为 PikpakHistory `submitted`，任务 id 和提交时间写在 `ErrorMessage` 里，因此不用改表结构。qB 种子改为**暂停**，不再删除。
   - 之后每次运行都轮询 `offline_list`：
-    - `COMPLETE`：删除 qB 副本，记为 `success`，并把 AcquisitionOutcome 标为 `completed`，让等待中的 dedup 记录得以放行。
+    - `COMPLETE`：删除 qB 副本，记为 `success`。AcquisitionOutcome **不**标为 `completed`（用户决定：只存在于 PikPak 的副本不算入库），所以待执行的 dedup 删除要等替换副本出现在 rclone 库存中、并在远端确认后才放行。
     - `ERROR`、任务已消失，或提交 7 天后仍未完成：恢复 qB 种子，记为 `failed`。
   - 所有失败路径都会恢复种子。如果恢复失败，不写终态 `failed`，下次运行会重试。
-  - 唯一例外：PikPak 已报告 `COMPLETE`，但完成状态写不进去时，qB 副本保持**暂停**，记录保持 `submitted`，直到之后某次运行成功写入。
   - 已提交的种子按哈希查询，即使暂停后不在 qB 的 `downloading` 过滤结果里，也仍会被检查。
   - `submitted` 记录写入时不带 `SessionId`，所以 session 回滚会保留它。回滚无法撤销 PikPak 任务和暂停操作；没有这条记录，暂停的种子之后的每次扫描都找不到。
   - 历史记录写入失败（包括 CSV）按写入失败处理：种子会被恢复，而不是让异常中止整个批次。
@@ -106,7 +105,9 @@ BFR-051 之后，我们对整条生产链路按同类 bug 做了一次审计。�
 - [x] F：commit_session 预读状态失败时按失败处理
 - [x] G：alignment 删除改经 dedup 门槛登记，且只针对 qB 已收下替代种子的番号
 - [x] H：库存 dedup 保留的副本必须有内容
-- [ ] B–H 评审遗留：7 天超期的 PikPak 任务会在下次运行被重新提交，种子可能在暂停和恢复之间反复；只存在于 PikPak 的副本现在也会被 dedup 门槛视为已完成；运行前就已在 qB 中的 alignment 升级种子，`queued_at` 早于检测时间，它对应的删除要等中字副本出现在库存中才放行，而不是靠完成信号。
+- [x] B–H 评审遗留：只存在于 PikPak 的副本不再被 dedup 门槛视为已完成（bridge 不再标记 AcquisitionOutcome）。
+- [ ] 为 PikPak 转存新增 `offloaded` AcquisitionOutcome 状态（D1 表重建 + API/openapi/TS 后端同步）。
+- [ ] B–H 评审遗留：7 天超期的 PikPak 任务会在下次运行被重新提交，种子可能在暂停和恢复之间反复；运行前就已在 qB 中的 alignment 升级种子，`queued_at` 早于检测时间，它对应的删除要等中字副本出现在库存中才放行，而不是靠完成信号。
 - [ ] 回滚：带 `--run-id` 的隐式 `--run-started-at` 回退仍会保留 `RunId` 为空的 session，因此重跑的 `cleanup-on-failure` 可能不经预览就回滚并发本地运行的 session。需决定是否把 `RunId` 为空的 session 从自动回退中排除（在 CLI 或 `DailyIngestion.yml` 中实现）。
 - [ ] P1 静默失败项（run 显示绿色但实际什么都没做）：
   - 索引校验器的"内容结束"启发式判断；

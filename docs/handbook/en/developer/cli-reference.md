@@ -497,7 +497,7 @@ These arguments control the `--align-inventory-history` sub-command, which align
 | `--align-no-login` | Skip movies requiring JavDB login instead of attempting authentication | `False` |
 | `--align-shuffle` | Randomise processing queue to avoid consecutive failures on similar prefixes | `False` |
 | `--align-enqueue-qb` | Enqueue upgrade magnets to qBittorrent | `False` |
-| `--align-execute-delete` | Schedule purge-plan rows whose upgrade torrent qB accepted as pending dedup records; the daily `apps.cli.rclone.manager --execute` step purges each folder only once its replacement completes, or once the GDrive inventory holds a superseding non-empty copy of the same code (a 中字 copy of a 无字 folder, or a larger copy with the same subtitle state) that is confirmed non-empty on the remote (destructive; requires `--align-enqueue-qb`) | `False` |
+| `--align-execute-delete` | Schedule purge-plan rows whose upgrade torrent qB accepted as pending dedup records; the daily `apps.cli.rclone.manager --execute` step purges each folder only once its replacement completes, or once the GDrive inventory holds a superseding non-empty copy of the same code (a 中字 copy of a 无字 folder, or a larger copy with the same subtitle state) that is confirmed non-empty on the remote (a PikPak transfer does not count as completion) (destructive; requires `--align-enqueue-qb`) | `False` |
 | `--align-output-dir` | Output directory for generated reports/plan files | `""` |
 | `--align-qb-category` | qBittorrent category override for upgrade enqueue | `""` |
 
