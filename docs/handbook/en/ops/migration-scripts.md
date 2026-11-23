@@ -94,6 +94,8 @@ Procedure:
      - `--recompute-hires` fetches nothing. It walks movies that own a TorrentHistory row written since `--since` (same `DateTimeUpdated`, else `DateTimeCreated` filter, and the same `--movie-ids` or `--after-id` / `--limit` / `--batch-size` selection) and sets `HiResIndicator` from the stored rows wherever it disagrees (`ResolutionType >= 2560`).
      - Dry run unless `--apply`; it prints `flags_fixed=`. It is idempotent and safe to retry, and it works the same on SQLite and D1.
 
+`BackfillTorrentQuality.yml` (manual dispatch, self-hosted runner, `STORAGE_BACKEND=d1`) runs steps 2-3 for you: it runs up to `max_batches` batches of `limit` movies, feeding each `next_after_id` into the next, and stops at `count=0` or at the first non-zero exit (a failed write). The job summary lists every batch and the `after_id` to resume from. It is a dry run unless `dry_run=false` and `confirm_production=I-UNDERSTAND`. Steps 4-5 (`--movie-ids`, `--recompute-hires`) stay manual.
+
 Rows stay unresolved (`rows_unresolved=`) when their magnet is no longer on the detail page, and `ResolutionType` stays NULL when neither the magnet name nor its tags name a resolution.
 
 ```bash

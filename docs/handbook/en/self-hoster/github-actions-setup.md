@@ -371,6 +371,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `CFBypassProbe.yml` | Manual dispatch / scoped branch push | Read-only diagnostic sweep over the proxy pool's CloudFlare bypass tier. Inputs: `proxies`, `limit`, `target`, `verbose`, `bench`, `ports`, `runner` |
 | `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass. Inputs: `only`, `delay`, `runner` |
 | `Migration.yml` | Manual dispatch | Database migration runner |
+| `BackfillTorrentQuality.yml` | Manual dispatch | BFR-052 one-off: re-fetch detail pages to fill TorrentHistory `ResolutionType` / `FileCount` in batches. Dry run unless `dry_run=false` + `confirm_production=I-UNDERSTAND`. Inputs: `after_id`, `limit`, `max_batches`, `since`, `no_proxy` |
 | `TestIngestion.yml` | Push / PR / manual dispatch | Smoke-test the full ingestion path; rollback runs on cleanup |
 | `build-rust-extension.yml` | On push/PR | Build Rust wheel for CI |
 | `unit-tests.yml` | On push/PR | Impact-based test selection |

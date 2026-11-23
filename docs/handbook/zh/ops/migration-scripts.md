@@ -94,6 +94,8 @@ BFR-052 之前，Rust 磁链分类器不返回分辨率和文件数。因此凡�
      - `--recompute-hires` 不抓取任何页面。它遍历拥有在 `--since` 当天或之后写入的 TorrentHistory 行的影片（同样按 `DateTimeUpdated`，没有时取 `DateTimeCreated` 过滤，选择方式同样是 `--movie-ids` 或 `--after-id` / `--limit` / `--batch-size`），凡是 `HiResIndicator` 与已存储的行不一致（`ResolutionType >= 2560`）的，就按已存储的行重写该标记。
      - 不带 `--apply` 时为 dry run；会打印 `flags_fixed=`。它是幂等的，可放心重试，在 SQLite 和 D1 上行为相同。
 
+`BackfillTorrentQuality.yml`（手动触发，self-hosted runner，`STORAGE_BACKEND=d1`）可代为执行第 2-3 步：它最多运行 `max_batches` 批、每批 `limit` 部影片，把每批的 `next_after_id` 作为下一批的起点，遇到 `count=0` 或第一次非零退出（写入失败）即停止。任务摘要会列出每一批以及续跑用的 `after_id`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。第 4-5 步（`--movie-ids`、`--recompute-hires`）仍需手动执行。
+
 当磁链已不在详情页上时，该行保持未解析（`rows_unresolved=`）；当磁链名称和标签都没有标明分辨率时，`ResolutionType` 保持 NULL。
 
 ```bash

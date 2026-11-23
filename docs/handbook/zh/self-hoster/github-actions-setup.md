@@ -361,6 +361,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `CFBypassProbe.yml` | 手动触发 / 指定分支 push | 对代理池的 CloudFlare 绕过层做只读诊断扫描。输入：`proxies`、`limit`、`target`、`verbose`、`bench`、`ports`、`runner` |
 | `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过。输入：`only`、`delay`、`runner` |
 | `Migration.yml` | 手动触发 | 数据库迁移运行器 |
+| `BackfillTorrentQuality.yml` | 手动触发 | BFR-052 一次性工具：分批重新抓取详情页，补全 TorrentHistory 的 `ResolutionType` / `FileCount`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。输入：`after_id`、`limit`、`max_batches`、`since`、`no_proxy` |
 | `TestIngestion.yml` | Push / PR / 手动触发 | 烟雾测试完整摄取路径；清理阶段执行回滚 |
 | `build-rust-extension.yml` | 推送/PR 时 | 为 CI 构建 Rust wheel |
 | `unit-tests.yml` | 推送/PR 时 | 基于影响的测试选择 |
