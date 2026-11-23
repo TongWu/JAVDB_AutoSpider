@@ -27,9 +27,9 @@ on:
         default: false
         type: boolean
       root_path:
-        description: 'Rclone root path (format: remote:/path)'
+        description: 'Rclone root path (remote:/path). Empty uses vars.RCLONE_FOLDER_PATH; any other value must equal it (slashes ignored) or the run exits 1'
         required: false
-        default: 'gdrive:/剧集/不可以色色/JAV-Sync'
+        default: ''
         type: string
       dry_run:
         description: 'Dry run mode — execute only (simulate without deleting)'
@@ -84,7 +84,7 @@ jobs:
       INPUT_SCAN: ${{ inputs.scan }}
       INPUT_REPORT: ${{ inputs.report }}
       INPUT_EXECUTE: ${{ inputs.execute }}
-      INPUT_ROOT_PATH: ${{ inputs.root_path }}
+      INPUT_ROOT_PATH: ${{ inputs.root_path || vars.RCLONE_FOLDER_PATH || 'gdrive:/剧集/不可以色色/JAV-Sync' }}
       INPUT_YEARS: ${{ inputs.years }}
       INPUT_WORKERS: ${{ inputs.workers }}
       INPUT_LOG_LEVEL: ${{ inputs.log_level }}
@@ -216,7 +216,7 @@ jobs:
           INPUT_SCAN: ${{ inputs.scan }}
           INPUT_REPORT: ${{ inputs.report }}
           INPUT_EXECUTE: ${{ inputs.execute }}
-          INPUT_ROOT_PATH: ${{ inputs.root_path }}
+          INPUT_ROOT_PATH: ${{ inputs.root_path || vars.RCLONE_FOLDER_PATH || 'gdrive:/剧集/不可以色色/JAV-Sync' }}
           INPUT_YEARS: ${{ inputs.years }}
           INPUT_WORKERS: ${{ inputs.workers }}
           INPUT_LOG_LEVEL: ${{ inputs.log_level }}

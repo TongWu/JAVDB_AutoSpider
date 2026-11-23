@@ -159,6 +159,35 @@ def test_enqueue_reports_only_codes_qb_accepted(monkeypatch):
     assert queued == [('m1', 'S1')]
 
 
+@pytest.mark.parametrize("queued_result, retry_fails", [(False, False), (True, True)])
+def test_enqueue_fails_when_a_queued_row_is_lost(monkeypatch, queued_result, retry_fails):
+    """BFR-052: the alignment session is already committed, so the enqueue itself
+    retries handed-off 'queued' rows, and fails when one is not written."""
+    from javdb.storage.sessions import queued_retry
+    torrents = [{'magnet': 'm1', 'title': 'ABC-001 [Subtitle]', 'video_code': 'ABC-001'}]
+    monkeypatch.setattr(qb_service, 'initialize_proxy_helper', lambda _p: None)
+    monkeypatch.setattr(qb_service, 'test_qbittorrent_connection', lambda _p: True)
+    monkeypatch.setattr(qb_service, 'login_to_qbittorrent', lambda s, p: True)
+    monkeypatch.setattr(qb_service, 'read_csv_file', lambda path: (torrents, True))
+    monkeypatch.setattr(qb_service, 'get_existing_torrents', lambda s, p: set())
+    monkeypatch.setattr(qb_service, 'is_torrent_exists', lambda magnet, existing: False)
+    monkeypatch.setattr(qb_service, 'add_torrent_to_qbittorrent', lambda *a, **k: True)
+    monkeypatch.setattr(qb_service, '_record_queued_acquisition', lambda t, sid: queued_result)
+    retried = []
+
+    def _retry(sid):
+        retried.append(sid)
+        if retry_fails:
+            raise RuntimeError("D1 down")
+        return 0
+    monkeypatch.setattr(queued_retry, 'retry_failed_queued', _retry)
+
+    ok, accepted = mod._enqueue_qb_from_csv('x.csv', use_proxy=False, session_id='S1')
+
+    assert ok is False and accepted == {'ABC-001'}
+    assert retried == ['S1']
+
+
 def test_enqueue_dry_run_adds_nothing_and_records_nothing(monkeypatch):
     torrents = [{'magnet': 'm1', 'title': 'ABC-001 [Subtitle]', 'video_code': 'ABC-001'}]
     monkeypatch.setattr(qb_service, 'initialize_proxy_helper', lambda _p: None)
@@ -183,6 +212,7 @@ HASH = 'a' * 40
 FOLDER = '/2026/A/ABC-001 [有码-无字]'
 
 
+@pytest.mark.usefixtures("rclone_root_present")
 @patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
 @patch('javdb.integrations.rclone.manager.service.export_dedup_history')
 @patch('javdb.integrations.rclone.dedup.subprocess.run')

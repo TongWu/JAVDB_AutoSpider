@@ -156,7 +156,7 @@ Python API or call external indexer aggregation.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TORRENT_CATEGORY` | `JavDB` | qBittorrent category for daily mode torrents |
+| `TORRENT_CATEGORY` | `Daily Ingestion` | qBittorrent category for daily mode torrents |
 | `TORRENT_CATEGORY_ADHOC` | `Ad Hoc` | qBittorrent category for ad-hoc mode torrents |
 | `TORRENT_SAVE_PATH` | (empty = default) | Override torrent save path |
 | `AUTO_START` | `True` | Auto-start added torrents |
@@ -262,9 +262,18 @@ To verify:
 | `email-notification` | Sends result email, runs alert-and-pause on critical pending alerts |
 | `commit-results` | Commits CSV reports and database files back to the repo |
 
+### Concurrency Rules
+
+GitHub keeps only **one pending run per concurrency group**; a newly queued run cancels the pending one, with no email.
+
+- With `STORAGE_BACKEND=d1`, `DailyIngestion` uses one group per trigger (`daily-ingestion-<ref>-<event>`). A queued cron run only waits behind another cron run, so a manual dispatch can never cancel it. Manual dispatches serialise among themselves.
+- With `sqlite` or `dual`, `DailyIngestion` keeps one shared group (`daily-ingestion-<ref>`). `commit-results` commits whole `reports/*.db` snapshots, and two overlapping runs would overwrite each other's rows. In these modes a manual dispatch can still cancel a pending cron run.
+- With `d1`, a manual `DailyIngestion` run may run alongside the cron, as `AdHocIngestion` and `SubscriptionMonitor` already do. It writes its own `Javdb_Manual_<UTC time>.csv` so it never appends to the cron's `Javdb_TodayTitle_<date>.csv`.
+- `WeeklyDedup` and `RcloneManager` share the `rclone-manager` group so two inventory scans never race. Operator rule: do not dispatch `RcloneManager` while one of these runs is active and the Sunday `WeeklyDedup` is pending, or the pending run is cancelled. Check the Actions list for scheduled runs that ended `cancelled`.
+
 ### Backfill Batches (DailyIngestion dispatch)
 
-A manual `DailyIngestion` dispatch with `backfill_after_id` set runs a **backfill batch** instead of the index scan. It exports zero-torrent movies via `apps.cli.ops.backfill_hrefs` and passes them to the spider with `--href-file`. Everything else is the normal Daily pipeline: same rules, same qBittorrent category, same concurrency group as the cron.
+A manual `DailyIngestion` dispatch with `backfill_after_id` set runs a **backfill batch** instead of the index scan. It exports zero-torrent movies via `apps.cli.ops.backfill_hrefs` and passes them to the spider with `--href-file`. Everything else is the normal Daily pipeline: same rules, same qBittorrent category. It uses the manual-dispatch concurrency rules above: it serialises with other dispatches and, with `STORAGE_BACKEND=d1`, may run alongside the scheduled cron.
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -359,7 +368,6 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `WeeklyDedup.yml` | Weekly cron | Rclone deduplication |
 | `RollbackD1.yml` | Manual dispatch | Manual session rollback |
 | `StaleSessionCleanup.yml` | Daily cron | Auto-cleanup sessions stuck > 48h |
-| `AuditArchive.yml` | Weekly cron | Prune audit rows older than 30 days |
 | `CFBypassProbe.yml` | Manual dispatch / scoped branch push | Read-only diagnostic sweep over the proxy pool's CloudFlare bypass tier. Inputs: `proxies`, `limit`, `target`, `verbose`, `bench`, `ports`, `runner` |
 | `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass. Inputs: `only`, `delay`, `runner` |
 | `Migration.yml` | Manual dispatch | Database migration runner |
@@ -421,9 +429,9 @@ forwarded to both clients.
 
 The whole workflow always runs on the `self-hosted` runner because qBittorrent
 is typically reachable only from the operator's network.
-The generated `config.py` reads `TORRENT_CATEGORY` and `TORRENT_CATEGORY_ADHOC`
-from repository variables, so the default scan follows the same qB categories
-used by the uploader.
+The acquisition pass scans every qB category on each instance (outcomes are
+keyed by hash, and AdHoc runs may use `顶级` or a custom category), so a live
+torrent is never inferred absent because of its category.
 
 Manual dispatch inputs:
 
@@ -431,6 +439,7 @@ Manual dispatch inputs:
 |---|---|---|
 | `stalled_after_days` | `7` | Positive integer. Active outcomes unseen for this many days become `stalled`; after 2x this window they become `failed`. |
 | `dry_run` | `false` | Compute transitions and print JSON without writing rows. |
+| `repair_failed_live` | `off` | One-off repair run instead of the passes. `dry-run` prints how many `failed` outcomes are live in qB; `apply` resets them to `stalled` on D1 so the next hourly run re-tracks them. |
 
 ### CFBypassProbe Workflow
 

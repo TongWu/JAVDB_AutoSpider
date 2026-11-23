@@ -51,30 +51,60 @@ def test_main_falls_back_on_nonpositive_config_default(monkeypatch, capsys, capl
     assert [r.message for r in caplog.records] == ["Invalid RECONCILE_STALLED_DAYS; falling back to 7"]
 
 
-def test_main_uses_configured_categories_by_default(monkeypatch, capsys):
+def test_main_scans_all_categories_by_default(monkeypatch, capsys):
+    """AdHoc can use any qB category (e.g. 顶级); a configured-category scan
+    would infer those live torrents absent and walk them to 'failed'."""
     captured = {}
-
-    def _cfg(name, default):
-        values = {
-            "TORRENT_CATEGORY": "Movies",
-            "TORRENT_CATEGORY_ADHOC": "One Off",
-        }
-        return values.get(name, default)
 
     def _run(options):
         captured["options"] = options
         return ReconcileResult()
 
-    monkeypatch.setattr(reconcile_cli, "cfg", _cfg)
     monkeypatch.setattr(reconcile_cli, "setup_logging", lambda **kwargs: None)
     monkeypatch.setattr(reconcile_cli, "run", _run)
 
-    rc = reconcile_cli.main(["--json"])
+    rc = reconcile_cli.main(["--pass", "acquisition", "--json"])
 
     assert rc == 0
-    assert captured["options"].categories == ("Movies", "One Off")
+    assert captured["options"].categories == (None,)
     assert captured["options"].infer_absent is True
     capsys.readouterr()
+
+
+@pytest.mark.parametrize("argv, apply", [
+    (["--repair-failed-live", "--json"], False),
+    (["--repair-failed-live", "--apply", "--json"], True),
+])
+def test_repair_failed_live_is_dry_run_unless_apply(monkeypatch, capsys, argv, apply):
+    calls = []
+
+    def _repair(*, apply):
+        calls.append(apply)
+        return {"failed_live": 3, "reset": 3 if apply else 0, "errors": []}
+
+    monkeypatch.setattr(reconcile_cli, "setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr(reconcile_cli, "reset_live_failed", _repair)
+    monkeypatch.setattr(reconcile_cli, "run", lambda options: pytest.fail("pass ran"))
+
+    assert reconcile_cli.main(argv) == 0
+    assert calls == [apply]
+    out = json.loads(capsys.readouterr().out)
+    assert out["repair_failed_live"]["failed_live"] == 3
+
+
+def test_apply_without_repair_is_rejected(monkeypatch):
+    monkeypatch.setattr(reconcile_cli, "run", lambda options: pytest.fail("pass ran"))
+    with pytest.raises(SystemExit) as exc:
+        reconcile_cli.main(["--apply"])
+    assert exc.value.code == 2
+
+
+def test_apply_with_dry_run_is_rejected_before_any_write(monkeypatch):
+    monkeypatch.setattr(reconcile_cli, "reset_live_failed",
+                        lambda **kwargs: pytest.fail("repair ran"))
+    with pytest.raises(SystemExit) as exc:
+        reconcile_cli.main(["--repair-failed-live", "--apply", "--dry-run"])
+    assert exc.value.code == 2
 
 
 def test_main_category_override_disables_absent_inference(monkeypatch, capsys):

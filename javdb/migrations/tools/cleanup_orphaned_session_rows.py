@@ -15,7 +15,7 @@ session-OWNED tables a rollback deletes are cleaned here.
                 PendingTorrentHistoryWrites
     reports     ReportMovies (+ ReportTorrents children), SpiderStats,
                 UploaderStats, PikpakStats
-    operations  DedupRecords, PikpakHistory, InventoryAlignNoExactMatch
+    operations  DedupRecords, InventoryAlignNoExactMatch
 
 History uses a movie-aggregate cascade: ``TorrentHistory`` has an enforced
 ``REFERENCES MovieHistory(Id)`` (no ON DELETE), so an orphan movie's torrent
@@ -38,6 +38,8 @@ external resource from its tracker:
                                          keyed by qb_hash — the reconcile loop
                                          tracks the real qB torrent's fate)
                 EmailNotificationHistory (records emails really sent)
+                PikpakHistory           (records qB deletes / PikPak tasks
+                                         really done)
 
 Usage::
 
@@ -80,7 +82,6 @@ REPORTS_FLAT = [
 ]
 OPERATIONS_FLAT = [
     ("DedupRecords", "SessionId"),
-    ("PikpakHistory", "SessionId"),
     ("InventoryAlignNoExactMatch", "SessionId"),
 ]
 # Pending history tables: no FK, flat delete by SessionId.
@@ -101,6 +102,7 @@ EXCLUDED_APPEND_ONLY = [
     (REPORTS, "OpsIncidentFeatures", "session_id"),
     (OPERATIONS, "AcquisitionOutcome", "session_id"),
     (OPERATIONS, "EmailNotificationHistory", "SessionId"),
+    (OPERATIONS, "PikpakHistory", "SessionId"),
 ]
 
 _CLEANUP_MANAGED_PRESERVED = {"MovieHistory", "TorrentHistory"}

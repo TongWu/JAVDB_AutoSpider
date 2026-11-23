@@ -34,7 +34,7 @@ QB_USERNAME = 'your_qbittorrent_username'
 QB_PASSWORD = 'your_qbittorrent_password'
 
 # Torrent settings
-TORRENT_CATEGORY = 'JavDB'  # Category for all JavDB torrents
+TORRENT_CATEGORY = 'Daily Ingestion'  # Category for daily mode torrents
 TORRENT_CATEGORY_ADHOC = 'Ad Hoc'  # Category for adhoc mode torrents
 
 # Optional: Dedicated adhoc qBittorrent instance (leave empty to disable)
@@ -599,7 +599,8 @@ PIKPAK_ROOT_FOLDER = "/Javdb_AutoSpider"
 # Generate with: base64 -w0 ~/.config/rclone/rclone.conf
 RCLONE_CONFIG_BASE64 = ''
 
-# Remote root as rclone remote:path (e.g. 'gdrive:/剧集/MyFolder' or 'gdrive:' for remote root)
+# Library root as rclone remote:/folder (e.g. 'gdrive:/剧集/MyFolder'). A folder is required:
+# a bare remote root such as 'gdrive:' (or an unset value) is rejected and rclone runs exit 1.
 RCLONE_FOLDER_PATH = 'gdrive:/剧集/不可以色色/JAV-Sync'
 
 # =============================================================================

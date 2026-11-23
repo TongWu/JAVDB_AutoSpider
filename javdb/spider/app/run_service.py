@@ -44,7 +44,13 @@ from javdb.spider.app.cli import parse_arguments, OUTPUT_CSV
 from javdb.spider.app.options import SpiderRunOptions, spider_options_from_args
 from javdb.spider.runtime.sleep import ensure_sleep_runtime, movie_sleep_mgr
 from javdb.spider.fetch.index import fetch_all_index_pages, href_file_index_result
-from javdb.spider.fetch.page_scan import POLICY_DERIVED_STOP_REASONS, STOP_FLOOR
+from javdb.spider.fetch.page_scan import (
+    POLICY_DERIVED_STOP_REASONS,
+    STOP_END_OF_CONTENT,
+    STOP_FLOOR,
+    STOP_PROXIES_EXHAUSTED,
+    STOP_UNREADABLE,
+)
 from javdb.spider.detail.parallel_mode import build_parallel_detail_backend
 from javdb.spider.detail.runner import load_content_filter_rules, process_detail_entries
 from javdb.spider.detail.sequential_mode import build_sequential_detail_backend
@@ -59,13 +65,103 @@ from javdb.spider.app.result import (
 
 logger = get_logger(__name__)
 
-# A run that parses at least this many detail pages without a single magnet
-# row fails instead of reporting success (BFR-051: 74 silent days).
+# A run that attempts at least this many detail pages without a single magnet
+# fails instead of reporting success (BFR-051: 74 silent days).
 ZERO_MAGNET_ALERT_MIN_DETAILS = 10
 
 
-def _is_zero_magnet_run(details_parsed: int, details_with_magnets: int) -> bool:
-    return details_parsed >= ZERO_MAGNET_ALERT_MIN_DETAILS and details_with_magnets == 0
+def _detail_health_failure(
+    *, parsed: int, failed: int, with_magnets: int, filter_data_missing: int,
+) -> str | None:
+    """failure_reason when the detail phase extracted nothing usable, else None.
+
+    - No magnet from >= 10 attempted (parsed + failed) pages: markup change,
+      or detail pages walled / unreachable (BFR-051, BFR-052 #8).
+    - >= 10 parsed pages and every one lacked the data a content-filter rule
+      needs: a parser regression hidden by fail-open rules (BFR-052 #6). A
+      strict rule dropping on real data never counts here.
+    """
+    if parsed + failed >= ZERO_MAGNET_ALERT_MIN_DETAILS and with_magnets == 0:
+        return 'detail_fetch_failed' if parsed == 0 else 'zero_magnets_extracted'
+    if parsed >= ZERO_MAGNET_ALERT_MIN_DETAILS and filter_data_missing == parsed:
+        return 'content_filter_data_missing'
+    return None
+
+
+
+def _index_failure_reason(idx_result: dict, *, parse_all: bool) -> str | None:
+    """Why a daily index scan must fail the run before any detail fetch (BFR-052).
+
+    Checked in this order so the reason names the root cause. Keys missing
+    from *idx_result* mean "not measured" (empty range, page 1 not in the
+    scan) and skip their check. Daily runs only: the caller skips ad-hoc and
+    href-file runs, whose range can legitimately run past the last page.
+    """
+    stop_reason = idx_result.get('page_scan_stop_reason')
+    # --all ends on an empty or unreadable page by design, but an unread page
+    # followed by a readable one is a gap in the sweep, not its end.
+    if parse_all:
+        if idx_result.get('unread_pages_before_last_valid'):
+            return 'index_pages_unread'
+    else:
+        if idx_result.get('unread_pages') or stop_reason in (STOP_UNREADABLE, STOP_PROXIES_EXHAUSTED):
+            return 'index_pages_unread'
+        # The homepage has far more pages than PAGE_SCAN_MAX, so a daily scan
+        # never legitimately reaches the end of the listing.
+        if stop_reason == STOP_END_OF_CONTENT:
+            return 'index_end_of_content'
+    fresh = idx_result.get('page1_fresh')
+    if fresh is None:
+        return None
+    # Page 1 lists the newest magnet additions: no today/yesterday badge at all
+    # means badge, tag or card markup drift, never a quiet day.
+    if fresh == 0:
+        return 'index_page1_not_fresh'
+    # A fresh badge means the card just gained a magnet, so it should carry
+    # 含磁鏈/DL or 含中字磁鏈/CnSub DL; a renamed subtitle label leaves those
+    # cards with no known label. Evidence (2026-11-22): no observed fresh card
+    # lacks one (fixture tests/fixtures/parser/index_edge_cases.html; ADR-057
+    # probe, 40/40 fresh, Today/DL). The 30 scheduled DailyIngestion logs of
+    # 2026-10/11 show 0-31 fresh subtitle cards on page 1, so a quarter catches
+    # a rename on days with >= 10 of them. The rule is unverified, hence a
+    # share well above the ~0 expected rather than any single card, with a
+    # floor of 3 so one or two odd cards on a low-fresh day (warn-only) pass.
+    unlabeled = idx_result.get('page1_fresh_unlabeled', 0)
+    if unlabeled >= 3 and unlabeled * 4 >= fresh:
+        return 'index_page1_magnet_labels_missing'
+    return None
+
+
+def _report_index_guard(idx_result: dict, reason: str | None) -> None:
+    """Log the page-1 counts, warn on a stale page 1, and exit 1 on *reason*."""
+    cards = idx_result.get('page1_cards')
+    fresh = idx_result.get('page1_fresh')
+    counts = (
+        f"page 1: {cards} cards, {fresh} fresh, "
+        f"{idx_result.get('page1_fresh_unlabeled')} fresh without a magnet label; "
+        f"{idx_result.get('unread_pages')} unread page(s); "
+        f"stop reason {idx_result.get('page_scan_stop_reason')}"
+    )
+    if reason is not None:
+        logger.error("Index guard: %s (%s) - failing before any detail fetch", reason, counts)
+        sys.exit(1)
+    if fresh is None:
+        return
+    logger.info("Index guard passed (%s)", counts)
+    if fresh * 2 < cards:
+        warning = (
+            f"Index guard warning: only {fresh} of {cards} page-1 cards carry a "
+            "today/yesterday badge - possible badge drift"
+        )
+        logger.warning(warning)
+        summary = os.environ.get('GITHUB_STEP_SUMMARY')
+        if summary:
+            try:
+                with open(summary, 'a', encoding='utf-8') as f:
+                    f.write(f"\n> [!WARNING]\n> {warning}\n")
+            except OSError as e:
+                logger.debug("Could not write step summary: %s", e)
+
 
 _load_content_filter_rules = load_content_filter_rules
 
@@ -470,6 +566,7 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
     no_new_torrents_count = 0
     details_parsed_count = 0
     details_with_magnets_count = 0
+    details_filter_data_missing_count = 0
     total_entries_phase1 = 0
 
     # ======================================================================
@@ -523,6 +620,15 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         page_scan_stop_reason=page_scan_stop_reason,
     )
     result_context.page_range = page_range
+
+    # BFR-052: a broken daily index fails here, before the report session and
+    # any detail fetch exist, so nothing is staged and a rerun starts clean.
+    # Ad-hoc listings (actors, makers, series) rarely carry fresh badges, so
+    # neither the failure checks nor the stale-page-1 warning apply to them.
+    if custom_url is None and not options.href_file:
+        _report_index_guard(
+            idx_result, _index_failure_reason(idx_result, parse_all=parse_all),
+        )
 
     # Create a report session in DB-backed storage (when enabled)
     _session_id = None
@@ -782,6 +888,7 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         no_new_torrents_count += p1_result['no_new_torrents']
         details_parsed_count += p1_result.get('details_parsed', 0)
         details_with_magnets_count += p1_result.get('details_with_magnets', 0)
+        details_filter_data_missing_count += p1_result.get('details_filter_data_missing', 0)
 
         if _cancel_requested(options):
             logger.info("Spider run cancelled after Phase 1")
@@ -858,6 +965,7 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         no_new_torrents_count += p2_result['no_new_torrents']
         details_parsed_count += p2_result.get('details_parsed', 0)
         details_with_magnets_count += p2_result.get('details_with_magnets', 0)
+        details_filter_data_missing_count += p2_result.get('details_filter_data_missing', 0)
 
         if _cancel_requested(options):
             logger.info("Spider run cancelled after Phase 2")
@@ -888,12 +996,25 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         dedup_csv_path=dedup_csv_path if enable_dedup else None,
     )
 
-    zero_magnets = _is_zero_magnet_run(details_parsed_count, details_with_magnets_count)
-    if zero_magnets:
+    detail_failure = _detail_health_failure(
+        parsed=details_parsed_count,
+        failed=failed_count,
+        with_magnets=details_with_magnets_count,
+        filter_data_missing=details_filter_data_missing_count,
+    )
+    if detail_failure == 'content_filter_data_missing':
         logger.error(
-            "Parsed %d detail pages but none had a magnet row: the detail-page "
-            "markup has likely changed (BFR-051). Failing the run so it alerts.",
+            "All %d parsed detail pages lacked the tags / lead gender a content-filter "
+            "rule needs: the detail parser has likely regressed (BFR-052). "
+            "Failing the run so it alerts.",
             details_parsed_count,
+        )
+    elif detail_failure:
+        logger.error(
+            "No magnet extracted from %d detail pages (%d parsed, %d failed): the "
+            "detail-page markup has changed or detail pages are walled "
+            "(BFR-051/052). Failing the run so it alerts.",
+            details_parsed_count + failed_count, details_parsed_count, failed_count,
         )
 
     # Save spider stats and end_page to SQLite (when session exists)
@@ -945,16 +1066,16 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
 
         # Phase-1 ADR-008 — flush the final status now so the dashboard
         # reflects the run even if the process exits before the next
-        # heartbeat tick. Idempotent on session_id. A zero-magnet run exits
-        # non-zero below, so the coordinator must see it as failed too.
+        # heartbeat tick. Idempotent on session_id. A detail-health failure
+        # exits non-zero below, so the coordinator must see it as failed too.
         try:
             from javdb.spider.runtime import state as _runtime_state
             _runtime_state.set_active_runner_session(
                 session_id=str(_session_id),
-                status="failed" if zero_magnets else "committed",
+                status="failed" if detail_failure else "committed",
                 write_mode=str(effective_write_mode or "unknown"),
                 report_type=str(report_type or ""),
-                failure_reason="zero_magnets_extracted" if zero_magnets else None,
+                failure_reason=detail_failure,
                 flush_immediately=True,
             )
         except Exception:
@@ -979,8 +1100,8 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         page_range=page_range,
         started_at=started_at,
         finished_at=utc_now_iso(),
-        exit_code=1 if zero_magnets else 0,
-        failure_reason="zero_magnets_extracted" if zero_magnets else None,
+        exit_code=1 if detail_failure else 0,
+        failure_reason=detail_failure,
     )
 
     from_pipeline = options.from_pipeline

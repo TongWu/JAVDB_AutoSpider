@@ -81,7 +81,7 @@ BFR-051 之后，我们对整条生产链路按同类 bug 做了一次审计。�
   - 已提交的种子按哈希查询，即使暂停后不在 qB 的 `downloading` 过滤结果里，也仍会被检查。
   - `submitted` 记录写入时不带 `SessionId`，所以 session 回滚会保留它。回滚无法撤销 PikPak 任务和暂停操作；没有这条记录，暂停的种子之后的每次扫描都找不到。
   - 历史记录写入失败（包括 CSV）按写入失败处理：种子会被恢复，而不是让异常中止整个批次。
-- **E — 回滚时间窗口兜底**（`rollback/core.py`）：隐式的 `--run-started-at` 兜底只保留本 RunId 与 attempt 的 session，以及没有 RunId 的孤儿 session。`--include-orphaned` 的含义不变。
+- **E — 回滚时间窗口兜底**（`rollback/core.py`）：隐式的 `--run-started-at` 兜底只保留本 RunId 与 attempt 的 session；没有 RunId 的 session 会被跳过（见后续）。`--include-orphaned` 保持原有的不过滤含义。
 - **F — commit 预读状态**（`lifecycle_helpers.SessionPreState.read_failed`、`apps/cli/db/commit_session.py`）：状态读取失败按 commit 失败处理（非零退出、不做状态迁移）。不再退化为已废弃、会跳过排空的 `audit` 模式。
 - **G — alignment 删除**（`align_inventory_with_moviehistory.py`）：
   - `--execute-delete` 必须配合 `--enqueue-qb`。
@@ -106,21 +106,37 @@ BFR-051 之后，我们对整条生产链路按同类 bug 做了一次审计。�
 - [x] G：alignment 删除改经 dedup 门槛登记，且只针对 qB 已收下替代种子的番号
 - [x] H：库存 dedup 保留的副本必须有内容
 - [x] B–H 评审遗留：只存在于 PikPak 的副本不再被 dedup 门槛视为已完成（bridge 不再标记 AcquisitionOutcome）。
-- [ ] 为 PikPak 转存新增 `offloaded` AcquisitionOutcome 状态（D1 表重建 + API/openapi/TS 后端同步）。
+- [x] 为 PikPak 转存新增 `offloaded` AcquisitionOutcome 状态。它是终态：不会被推进到 stalled/failed，不满足 `has_completed_since`，仍可升级为 `in_library`，但不会因此放行删除。迁移 `javdb/migrations/d1/2026_11_22_acquisition_outcome_offloaded_state.sql` **尚未应用**。在应用之前，`mark_offloaded` 在 D1 上会触发 CHECK 失败并记警告（非严格 dual 模式下写入不会报错但不会生效，由写后回读发现），随后改为撤销该行的完成凭据（清除 `completed_at`；`completed` 行变为 `failed`），使已删除 qB 副本的旧完成记录无法放行清理；其他行仍按旧逻辑走 stalled→failed。只有撤销失败才算 bridge 的系统性失败（exit 1）。
+- [x] 兜底 `offloaded` 标记与撤销都失败的 finalize（qB 副本删除后 D1 不可达，之后的 bridge 运行也无法重试）：`has_completed_since` 同时忽略最新 `PikpakHistory` 行为 `submitted` 或 `success` 的 hash（`submitted` 行在任何 qB 暂停/删除之前写入）。之后出现的 `failed` 行表示种子已在 qB 中恢复，因此重新计入；但若该 hash 曾有 `success` 行则不计入：那份 qB 副本已被删除，行上残留的完成记录可能早于 offload。该查询使用 `idx_pikpak_history_hash` 索引（`PikpakHistory(TorrentHash, Id)`）。已知限制：offload 之后在 qB 中重新入队的同一 hash 会一直被拦下，只能等 rclone 落库检查放行；非严格 dual 模式下 `submitted` 行写入 D1 失败只记为 drift，而 dual 读取走 D1，因此该兜底不覆盖这种情况：若此时 `offloaded` 标记与撤销也都失败，dedup 门槛可能放行并删除旧的 GDrive 副本，而替代副本只存在于 PikPak。该路径只出现在用于迁移验证的 dual 模式；生产环境使用 `STORAGE_BACKEND=d1`，不应在 dual 模式下执行真实删除。重新入队会重置凭据（`state` 回到 `queued`，新的 `queued_at` 晚于旧的 `completed_at`）。`record_queued` 写入失败时，该行会转交到 `<REPORTS_DIR>/D1/queued_retry/<session_id>.json`。rclone dedup 执行器在提交之前运行，会先重试这些文件；只要还有文件未写入，就不凭采集完成记录放行任何清理。session 提交在 drain 之前也会重试，重试仍失败则拒绝提交。该行既写不进去也无法转交（或没有可转交的 session）时，上传器以 `1` 退出；库存对齐工具在入队时 session 已提交，因此会立即重试转交文件，失败则以 `1` 退出。转交文件保存在 runner 上，运行失败时会随之丢失；这由对账兜底：若 `completed` / `in_library` 行对应的种子在其 `queued_at` 之后至少 12 小时又被 qB 重新添加，`queued_at` 会更新为 qB 的 `added_on`，只有重新添加的那份副本自身的完成才算数。在该对账运行之前，之后某次运行的 dedup 执行器仍可能看到过期的完成记录。
+- [ ] 将 `offloaded` 迁移和 `2026_11_22_add_pikpak_history_hash_index.sql` 应用到 D1，然后执行 `sync_d1_to_sqlite --force-overwrite-all`。在 `javdb-autospider-web` 中以关联 PR 合入 TS 后端改动（状态列表、汇总 SQL、golden fixture、生成类型），满足 ADR-017 同步规则。
 - [ ] B–H 评审遗留：7 天超期的 PikPak 任务会在下次运行被重新提交，种子可能在暂停和恢复之间反复；运行前就已在 qB 中的 alignment 升级种子，`queued_at` 早于检测时间，它对应的删除要等中字副本出现在库存中才放行，而不是靠完成信号。
-- [ ] 回滚：带 `--run-id` 的隐式 `--run-started-at` 回退仍会保留 `RunId` 为空的 session，因此重跑的 `cleanup-on-failure` 可能不经预览就回滚并发本地运行的 session。需决定是否把 `RunId` 为空的 session 从自动回退中排除（在 CLI 或 `DailyIngestion.yml` 中实现）。
-- [ ] P1 静默失败项（run 显示绿色但实际什么都没做）：
-  - 索引校验器的"内容结束"启发式判断；
-  - 选片结果为 0 时没有保护；
-  - 索引页/详情页失败不影响退出码；
-  - 并行模式下的 ad-hoc 登录；
-  - PikPak 退出码恒为 0；
-  - 设置了 `continue-on-error` 的 dedup/file filter 步骤；
-  - qB 种子列表读取失败时 file filter 仍报成功；
-  - 内容过滤掩盖了解析器回归。
-- [ ] P2 项：
-  - yesterday 跳过判断的截止日期；
-  - file filter 取消勾选种子的全部文件；
-  - Reconcile 漏扫顶级分类；
-  - Rust 分类器丢弃 resolution 和 file_count；
-  - 审计报告中的其余项。
+- [x] 回滚：给定 `--run-id` 时，隐式 `--run-started-at` 回退会排除 `RunId` 为空的 session。`--include-orphaned` 以及不带 `--run-id` 的纯 `--run-started-at` 保持不过滤。
+- [x] P1 静默失败项（run 显示绿色但实际什么都没做）：
+  - [x] 索引校验器的"内容结束"启发式判断：Rust 和 Python 中都已移除 >20KB 规则。新增的每日索引守卫在 session 和详情阶段之前运行，以下四种情况会 exit 1：有未读页、因内容结束而停止、第 1 页没有今日/昨日卡片、新卡片中至少 3 张（且至少四分之一）没有已知磁链标签。第 1 页新卡片不足一半时只警告。ad-hoc 和 `--href-file` 运行不受此守卫约束。
+  - [x] 索引页/详情页失败现在影响退出码：完整回退后仍有未读索引页时 exit 1；尝试了至少 10 个详情页且都没有产出磁链时，运行失败。
+  - [x] 并行模式下的 ad-hoc 登录：放弃登录的任务会让运行失败（`AdhocLoginFailedError`）。租约释放后，或经过一个租约 TTL 仍无进展时，被挂起的登录任务会被放出。登录冷却期内如果没有其他 runner 持有租约，任务会立即失败，除非已有其他 runner 发布了 cookie。
+  - [x] PikPak 退出码：只在系统性故障时 exit 1，包括登录/token 失败、任务列表不可读、批量处理出现意外错误或崩溃、PikpakHistory 写入失败。该步骤设为 `continue-on-error`，邮件显示 FAILED。在任何 qB 暂停或删除之前先写入 `submitted` 记录。回滚会保留 `PikpakHistory`。
+  - [x] 设置了 `continue-on-error` 的 dedup/file filter 步骤：失败时邮件标为 `⚠ DEGRADED`，运行本身保持绿色。
+  - [x] qB 种子列表读取失败时 file filter 现在 exit 1。
+  - [x] 内容过滤掩盖解析器回归：过滤所需数据缺失时，该影片按放行处理。如果至少 10 个已解析页面全部缺少过滤数据，运行失败。
+- [x] P2 项：
+  - [x] yesterday 跳过判断的截止日期：昨日影片只有在今天访问过时才跳过（Python 和 Rust 均已修改）。代价是每天约多抓 140 个详情页。
+  - [x] `has_complete_subtitles` 改为根据 TorrentHistory 类型判断完整性。D1 只读统计显示 PerfectMatch/HiRes 过期漂移为 0（共 45,219 部影片），无需修复数据。
+  - [x] file filter：想要的文件全部过小时，不动该种子，只记 WARNING。完成种子的清理会记入 AcquisitionOutcome。
+  - [x] 被拒种子取消暂存失败时，会在 session 提交时重试（`unstage_retry/<session_id>.json`）；重试仍失败则拒绝提交。
+  - [x] AcquisitionOutcome `queued` 写入失败时按同样方式重试（`queued_retry/<session_id>.json`），dedup 执行器会先重试，转交未完成时不信任任何完成记录。运行失败导致转交文件丢失时，由对账把种子被 qB 重新添加过的已完成行重新入队。
+  - [x] qB 默认分类按 action 统一：daily 用 `Daily Ingestion`，ad hoc 用 `Ad Hoc`。
+  - [x] Reconcile 扫描所有 qB 分类，包括顶级。新增一次性 `--repair-failed-live`，把哈希仍在 qB 中的 `failed` 行重置为 `stalled`；不带 `--apply` 时只是 dry run。
+  - [x] Rust 分类器现在会输出 resolution 和 file count。新增一次性工具 `apps.cli.ops.backfill_torrent_quality`，为写入值为 NULL/0 的行重新抓取详情页，默认 dry run。
+  - [x] rclone：`--root-path` 必须与 `RCLONE_FOLDER_PATH` 一致。删除执行器会先确认远程上存在配置的根目录，此后 `directory not found` 视为已删除。
+  - [x] 当 `STORAGE_BACKEND=d1` 时，DailyIngestion 的并发组按触发源拆分（sqlite / dual 保持一个组：它们会提交完整的 `reports/*.db` 快照）。手动运行写入自己的 `Javdb_Manual_<time>.csv`。
+  - [x] 删除了失效的软告警 `worker_stage_rollback_failed` 和 `d1_request_count_audit_baseline_ratio`，并清理了过时的 audit 模式引用。
+- [ ] 运维操作（本次修复未执行）：
+  - 以 `repair_failed_live=dry-run` 触发 `ReconcileLibrary`，确认后再 apply。
+  - 先 dry run `backfill_torrent_quality`，再加 `--apply`。
+  - 确认 `vars.RCLONE_FOLDER_PATH` 设为媒体库目录。
+- [ ] 仅记录、暂不修复：
+  - rollback 中失效的 drift/orphan_pruned exit-4 路径。
+  - rclone inventory 暂存 session 没有 RunId，因此没有自动清理。
+  - commit_session 把缺失的 session 行视为已提交。
+- 已调查，不是 bug：自 2026-09-10 起 PikpakHistory 没有新增行，是因为没有种子在下载中状态超过 3 天的阈值。2026-11-21 新增的约 2,000 个种子会在 2026-11-24 达到阈值，届时 bridge 会有一次长时间运行。

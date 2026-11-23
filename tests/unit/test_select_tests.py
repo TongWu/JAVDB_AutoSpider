@@ -442,7 +442,6 @@ def test_semantic_string_change_selects_importing_and_domain_tests(
     )
     for name in (
         "test_cleanup_stale_in_progress.py",
-        "test_cleanup_stale_session_audits.py",
         "test_d1_dual.py",
         "test_db.py",
         "test_db_write_kill_switch.py",
@@ -462,7 +461,7 @@ def test_semantic_string_change_selects_importing_and_domain_tests(
     assert "tests/unit/test_semantic_strings.py" in result.pytest_targets
     assert "tests/unit/test_db.py" in result.pytest_targets
     assert any("javdb.storage.repos.semantic_strings impacts 1 test file(s)" in reason for reason in result.reason)
-    assert any("db-d1-rollback impact rule added 6 test file(s)" in reason for reason in result.reason)
+    assert any("db-d1-rollback impact rule added 5 test file(s)" in reason for reason in result.reason)
 
 
 def test_ast_signature_detects_real_code_change():

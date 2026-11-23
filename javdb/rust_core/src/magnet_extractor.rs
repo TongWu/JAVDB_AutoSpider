@@ -1,18 +1,31 @@
 use pyo3::prelude::*;
-use std::collections::HashMap;
+use pyo3::types::PyDict;
 
-#[derive(FromPyObject, Clone)]
+#[derive(Clone)]
 pub struct MagnetInput {
-    #[pyo3(item)]
     href: String,
-    #[pyo3(item)]
     name: String,
-    #[pyo3(item)]
     tags: Vec<String>,
-    #[pyo3(item)]
     size: String,
-    #[pyo3(item)]
+    file_count: u32,
     timestamp: String,
+}
+
+impl<'py> FromPyObject<'py> for MagnetInput {
+    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+        Ok(Self {
+            href: ob.get_item("href")?.extract()?,
+            name: ob.get_item("name")?.extract()?,
+            tags: ob.get_item("tags")?.extract()?,
+            size: ob.get_item("size")?.extract()?,
+            // Optional, like Python's `m.get('file_count', 0)`.
+            file_count: match ob.get_item("file_count") {
+                Ok(v) => v.extract()?,
+                Err(_) => 0,
+            },
+            timestamp: ob.get_item("timestamp")?.extract()?,
+        })
+    }
 }
 
 fn parse_size(size_str: &str) -> f64 {
@@ -90,65 +103,113 @@ fn best_from(magnets: &mut Vec<MagnetInput>) -> Option<MagnetInput> {
     Some(magnets[0].clone())
 }
 
-#[pyfunction]
-pub fn extract_magnets(magnets: Vec<MagnetInput>) -> HashMap<String, String> {
-    let mut result: HashMap<String, String> = HashMap::with_capacity(8);
-    for key in &[
-        "hacked_subtitle",
-        "hacked_no_subtitle",
-        "subtitle",
-        "no_subtitle",
-        "size_hacked_subtitle",
-        "size_hacked_no_subtitle",
-        "size_subtitle",
-        "size_no_subtitle",
-    ] {
-        result.insert(key.to_string(), String::new());
-    }
+/// The four production categories, in output order (mirrors Python
+/// `_QUALITY_CATEGORIES`).
+const CATEGORIES: [&str; 4] = ["hacked_subtitle", "hacked_no_subtitle", "subtitle", "no_subtitle"];
 
-    // --- subtitle ---
-    let mut subtitle_magnets: Vec<MagnetInput> = magnets
+/// Best magnet per category, in `CATEGORIES` order.
+fn pick_magnets(magnets: &[MagnetInput]) -> [Option<MagnetInput>; 4] {
+    // 有码中字 excludes every hacked naming, not just ".无码破解": otherwise
+    // e.g. "ABC-123-UC.torrent" with a 字幕 tag lands in both buckets.
+    let mut subtitle: Vec<MagnetInput> = magnets
         .iter()
-        // 有码中字 excludes every hacked naming, not just ".无码破解": otherwise
-        // e.g. "ABC-123-UC.torrent" with a 字幕 tag lands in both buckets.
         .filter(|m| has_subtitle_tag(&m.tags) && !is_hacked(&m.name))
         .cloned()
         .collect();
 
-    if let Some(best) = best_from(&mut subtitle_magnets) {
-        result.insert("subtitle".into(), best.href);
-        result.insert("size_subtitle".into(), best.size);
-    }
-
-    // --- hacked_subtitle / hacked_no_subtitle ---
     let mut hacked_sub: Vec<MagnetInput> = Vec::new();
     let mut hacked_nosub: Vec<MagnetInput> = Vec::new();
-
-    for m in &magnets {
+    for m in magnets {
         if is_hacked_subtitle(&m.name) {
             hacked_sub.push(m.clone());
         } else if is_hacked_no_subtitle(&m.name) {
             hacked_nosub.push(m.clone());
         }
     }
+    let best_hacked_sub = best_from(&mut hacked_sub);
+    // hacked_no_subtitle is only picked when there is no hacked_subtitle.
+    let best_hacked_nosub = if best_hacked_sub.is_none() {
+        best_from(&mut hacked_nosub)
+    } else {
+        None
+    };
 
-    if let Some(best) = best_from(&mut hacked_sub) {
-        result.insert("hacked_subtitle".into(), best.href);
-        result.insert("size_hacked_subtitle".into(), best.size);
-    } else if let Some(best) = best_from(&mut hacked_nosub) {
-        result.insert("hacked_no_subtitle".into(), best.href);
-        result.insert("size_hacked_no_subtitle".into(), best.size);
-    }
-
-    // --- no_subtitle (resolution in sort_key ranks 4K first) ---
+    // no_subtitle (resolution in sort_key ranks 4K first)
     let mut no_sub: Vec<MagnetInput> = magnets
         .iter()
         .filter(|m| !has_subtitle_tag(&m.tags) && !is_hacked(&m.name))
         .cloned()
         .collect();
-    if let Some(best) = best_from(&mut no_sub) {
-        result.insert("no_subtitle".into(), best.href);
-        result.insert("size_no_subtitle".into(), best.size);
+
+    [
+        best_hacked_sub,
+        best_hacked_nosub,
+        best_from(&mut subtitle),
+        best_from(&mut no_sub),
+    ]
+}
+
+/// Same 16-key contract as Python `_python_categorize`: per category the
+/// href, `size_*`, `file_count_*` (int) and `resolution_*` (int, or None when
+/// unknown). BFR-052: the old 8-key map left TorrentHistory.ResolutionType /
+/// FileCount empty in production.
+#[pyfunction]
+pub fn extract_magnets<'py>(
+    py: Python<'py>,
+    magnets: Vec<MagnetInput>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let result = PyDict::new_bound(py);
+    for (cat, best) in CATEGORIES.iter().zip(pick_magnets(&magnets)) {
+        let (href, size, file_count, resolution) = match &best {
+            Some(m) => {
+                let res = infer_resolution(&m.name, &m.tags);
+                (m.href.as_str(), m.size.as_str(), m.file_count, (res > 0).then_some(res))
+            }
+            None => ("", "", 0, None),
+        };
+        result.set_item(*cat, href)?;
+        result.set_item(format!("size_{cat}"), size)?;
+        result.set_item(format!("file_count_{cat}"), file_count)?;
+        result.set_item(format!("resolution_{cat}"), resolution)?;
     }
-    result
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn magnet(href: &str, name: &str, tags: &[&str], file_count: u32) -> MagnetInput {
+        MagnetInput {
+            href: href.into(),
+            name: name.into(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            size: "1.00GB".into(),
+            file_count,
+            timestamp: "2026-01-01".into(),
+        }
+    }
+
+    fn hrefs(picks: &[Option<MagnetInput>; 4]) -> Vec<Option<&str>> {
+        picks.iter().map(|p| p.as_ref().map(|m| m.href.as_str())).collect()
+    }
+
+    #[test]
+    fn pick_magnets_keeps_the_whole_picked_magnet() {
+        let picks = pick_magnets(&[
+            magnet("sub", "ABC-123.torrent", &["字幕", "4K"], 3),
+            magnet("hacked", "ABC-123-UC.torrent", &[], 1),
+            magnet("plain", "ABC-123-1080p.torrent", &[], 2),
+        ]);
+        assert_eq!(hrefs(&picks), vec![Some("hacked"), None, Some("sub"), Some("plain")]);
+        let sub = picks[2].as_ref().unwrap();
+        assert_eq!(sub.file_count, 3);
+        assert_eq!(infer_resolution(&sub.name, &sub.tags), 3840);
+    }
+
+    #[test]
+    fn hacked_no_subtitle_only_without_hacked_subtitle() {
+        let picks = pick_magnets(&[magnet("u", "ABC-123-U.torrent", &[], 1)]);
+        assert_eq!(hrefs(&picks), vec![None, Some("u"), None, None]);
+    }
 }

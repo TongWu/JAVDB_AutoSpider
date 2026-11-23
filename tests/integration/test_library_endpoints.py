@@ -63,7 +63,7 @@ def test_summary_counts_by_state(admin_client, seeded_outcomes):
     body = r.json()
     assert body == {
         "queued": 1, "downloading": 1, "completed": 1,
-        "stalled": 1, "failed": 0, "total": 4,
+        "stalled": 1, "failed": 0, "offloaded": 0, "total": 4,
     }
 
 
@@ -73,8 +73,22 @@ def test_summary_empty_table_is_all_zero(admin_client):
     assert r.status_code == 200
     assert r.json() == {
         "queued": 0, "downloading": 0, "completed": 0,
-        "stalled": 0, "failed": 0, "total": 0,
+        "stalled": 0, "failed": 0, "offloaded": 0, "total": 0,
     }
+
+
+def test_summary_counts_offloaded(admin_client, _isolate_sqlite):
+    # BFR-052: a torrent moved to PikPak is 'offloaded', its own KPI bucket.
+    with sqlite3.connect(_isolate_sqlite) as conn:
+        conn.execute(
+            "INSERT INTO AcquisitionOutcome (qb_hash, href, state) "
+            "VALUES ('o1', '/v/o1', 'offloaded')"
+        )
+        conn.commit()
+    r = admin_client.get("/api/library/acquisition/summary")
+    assert r.status_code == 200
+    assert r.json()["offloaded"] == 1
+    assert r.json()["total"] == 1
 
 
 def test_recent_returns_rows_newest_first(admin_client, seeded_outcomes):

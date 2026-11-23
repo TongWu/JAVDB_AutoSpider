@@ -207,3 +207,66 @@ def test_lfs_db_paths_resolve_to_lfs_not_union(path):
         f"{path}: must still resolve to merge=lfs — a later glob must never "
         "capture the LFS binaries into the union driver"
     )
+
+
+# ── Behaviour contract (a real rebase in a throwaway repo) ───────────────
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def test_theirs_rung_still_keeps_both_runs_outbox_lines(tmp_path):
+    """Two overlapping runs (e.g. Daily cron + manual under the d1 split
+    concurrency group) both append to the D1 outbox AND rewrite
+    ``d1_port_summary.json``. The non-union summary conflicts, so the push
+    ladder falls through to ``git rebase -X theirs`` — the union driver must
+    still win for the outbox there, keeping the other run's recovery events.
+    """
+    if shutil.which("git") is None:
+        pytest.skip("git unavailable")
+    repo = tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "user.email", "t@example.invalid")
+    _git(repo, "config", "commit.gpgsign", "false")
+    shutil.copy(GITATTRIBUTES, repo / ".gitattributes")
+    d1 = repo / "reports" / "D1"
+    d1.mkdir(parents=True)
+    outbox = d1 / "d1_recovery_outbox.jsonl"
+    summary = d1 / "d1_port_summary.json"
+
+    def commit(name: str, outbox_line: str, summary_value: int) -> None:
+        with outbox.open("a", encoding="utf-8") as handle:
+            handle.write(outbox_line + "\n")
+        summary.write_text(f'{{"run": {summary_value}}}\n', encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", name)
+
+    commit("base", '{"idempotency_key": "base"}', 0)
+    _git(repo, "checkout", "-q", "-b", "other")
+    commit("other run", '{"idempotency_key": "other"}', 1)
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "checkout", "-q", "-b", "mine")
+    commit("this run", '{"idempotency_key": "mine"}', 2)
+
+    # Rung 1 (plain rebase) fails on the whole-document summary...
+    assert _git(repo, "rebase", "other", check=False).returncode != 0
+    _git(repo, "rebase", "--abort")
+    # ...so the ladder reaches `-X theirs`.
+    _git(repo, "rebase", "other", "-X", "theirs")
+
+    keys = outbox.read_text(encoding="utf-8").splitlines()
+    assert sorted(keys) == sorted(
+        [
+            '{"idempotency_key": "base"}',
+            '{"idempotency_key": "other"}',
+            '{"idempotency_key": "mine"}',
+        ]
+    )
+    assert summary.read_text(encoding="utf-8") == '{"run": 2}\n'

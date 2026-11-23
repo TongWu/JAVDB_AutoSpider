@@ -791,6 +791,7 @@ CREATE TABLE IF NOT EXISTS PikpakHistory (
     SessionId TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pikpak_history_session ON PikpakHistory(SessionId);
+CREATE INDEX IF NOT EXISTS idx_pikpak_history_hash ON PikpakHistory(TorrentHash, Id);
 
 CREATE TABLE IF NOT EXISTS InventoryAlignNoExactMatch (
     VideoCode TEXT PRIMARY KEY,
@@ -829,7 +830,7 @@ CREATE TABLE IF NOT EXISTS AcquisitionOutcome (
     video_code    TEXT,
     category      TEXT,
     state         TEXT NOT NULL DEFAULT 'queued'
-        CHECK (state IN ('queued','downloading','completed','in_library','stalled','failed')),
+        CHECK (state IN ('queued','downloading','completed','in_library','stalled','failed','offloaded')),
     queued_at     TEXT,
     completed_at  TEXT,
     landed_at     TEXT,
@@ -1251,6 +1252,64 @@ def _ensure_newworks_composite_pk(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_acquisition_outcome_offloaded_state(conn: sqlite3.Connection) -> None:
+    """Rebuild AcquisitionOutcome so its state CHECK allows 'offloaded'.
+
+    ``CREATE TABLE IF NOT EXISTS`` never rebuilds an existing table, so an
+    already-initialised SQLite mirror would reject the PikPak bridge's
+    'offloaded' writes. Idempotent; mirrors the D1 forward migration
+    2026_11_22_acquisition_outcome_offloaded_state.sql.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='AcquisitionOutcome'"
+    ).fetchone()
+    if row is None or 'offloaded' in row[0]:
+        return
+    logger.info("Rebuilding AcquisitionOutcome to allow state 'offloaded' (BFR-052)")
+    # executescript autocommits each statement, so wrap the rebuild in one
+    # transaction: a failure mid-way must not leave the original table dropped
+    # or a stray AcquisitionOutcome__offloaded that breaks the next retry.
+    try:
+        conn.executescript(
+            """
+            BEGIN;
+            CREATE TABLE AcquisitionOutcome__offloaded (
+                qb_hash       TEXT PRIMARY KEY NOT NULL,
+                href          TEXT NOT NULL DEFAULT '',
+                video_code    TEXT,
+                category      TEXT,
+                state         TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (state IN ('queued','downloading','completed','in_library','stalled','failed','offloaded')),
+                queued_at     TEXT,
+                completed_at  TEXT,
+                landed_at     TEXT,
+                last_seen_at  TEXT,
+                session_id    TEXT,
+                state_changed_at TEXT
+            );
+            INSERT INTO AcquisitionOutcome__offloaded
+                (qb_hash, href, video_code, category, state, queued_at, completed_at,
+                 landed_at, last_seen_at, session_id, state_changed_at)
+            SELECT qb_hash, href, video_code, category, state, queued_at, completed_at,
+                   landed_at, last_seen_at, session_id, state_changed_at
+            FROM AcquisitionOutcome;
+            DROP TABLE AcquisitionOutcome;
+            ALTER TABLE AcquisitionOutcome__offloaded RENAME TO AcquisitionOutcome;
+            CREATE INDEX IF NOT EXISTS idx_acq_outcome_state ON AcquisitionOutcome(state);
+            CREATE INDEX IF NOT EXISTS idx_acq_outcome_video_code ON AcquisitionOutcome(video_code);
+            CREATE INDEX IF NOT EXISTS idx_acq_outcome_session ON AcquisitionOutcome(session_id);
+            CREATE INDEX IF NOT EXISTS idx_acq_outcome_last_seen ON AcquisitionOutcome(last_seen_at);
+            CREATE INDEX IF NOT EXISTS idx_acq_outcome_state_changed
+                ON AcquisitionOutcome(state_changed_at);
+            COMMIT;
+            """
+        )
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+
+
 def _moviehistory_actor_column_names(conn: sqlite3.Connection) -> List[str]:
     rows = conn.execute("PRAGMA table_info(MovieHistory)").fetchall()
     return [r[1] for r in rows]
@@ -1489,6 +1548,7 @@ def _ensure_rollback_columns(conn: sqlite3.Connection) -> None:
         ('idx_report_sessions_run',
          'ReportSessions', 'RunId, RunAttempt'),
         ('idx_pikpak_history_session', 'PikpakHistory', 'SessionId'),
+        ('idx_pikpak_history_hash', 'PikpakHistory', 'TorrentHash, Id'),
         ('idx_dedup_records_session', 'DedupRecords', 'SessionId'),
         ('idx_align_no_match_session',
          'InventoryAlignNoExactMatch', 'SessionId'),
@@ -2221,6 +2281,7 @@ def _init_single_db(db_path: str, ddl: str, *, force: bool = False):
 
         _ensure_moviehistory_actor_columns(conn)
         _ensure_newworks_composite_pk(conn)
+        _ensure_acquisition_outcome_offloaded_state(conn)
         _normalize_moviehistory_actor_column_order(conn)
         _ensure_rollback_columns(conn)
         _ensure_additive_columns(conn)
@@ -2276,6 +2337,7 @@ def _init_single_legacy_db(db_path: str, *, force: bool = False):
 
         _ensure_moviehistory_actor_columns(conn)
         _ensure_newworks_composite_pk(conn)
+        _ensure_acquisition_outcome_offloaded_state(conn)
         _normalize_moviehistory_actor_column_order(conn)
         _ensure_rollback_columns(conn)
         _ensure_additive_columns(conn)

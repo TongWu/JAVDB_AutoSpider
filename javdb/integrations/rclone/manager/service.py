@@ -21,6 +21,7 @@ Valid combinations
 Invalid: ``scan + execute`` without ``report``.
 """
 
+import json
 import os
 import re
 import csv
@@ -1301,10 +1302,23 @@ def _replacement_accepted(
     return _landed_replacement(row, inventory_factory(), excluded_paths, landed_out)
 
 
+class _NoCompletions:
+    """Outcome repo stand-in while a queued-outcome hand-off is pending."""
+
+    @staticmethod
+    def has_completed_since(video_code, category, since) -> bool:
+        return False
+
+
+_NO_COMPLETIONS = _NoCompletions()
+
+
 def _filter_accepted_replacements(
     pending: List[Dict[str, str]],
     inventory_cache: Optional[Dict] = None,
     excluded_paths=frozenset(),
+    *,
+    dry_run: bool = False,
 ) -> List[Dict[str, str]]:
     """Drop pending rows whose replacement torrent has not completed yet.
 
@@ -1341,6 +1355,18 @@ def _filter_accepted_replacements(
 
     from contextlib import ExitStack
     from javdb.ops.reconcile.persistence import open_outcome_repo
+    from javdb.storage.sessions.queued_retry import has_pending_queued, retry_all_failed_queued
+
+    # A 'queued' write the uploader handed off still has to reset an older
+    # completion of a re-queued hash (BFR-052); until it lands, no completion
+    # releases a purge (a confirmed landed copy still does). A dry run only
+    # looks for pending files: it writes nothing.
+    if 'outcomes_trusted' not in inventory_cache:
+        inventory_cache['outcomes_trusted'] = (
+            not has_pending_queued() if dry_run else retry_all_failed_queued())
+        if not inventory_cache['outcomes_trusted']:
+            logger.warning("Queued-outcome hand-offs are still pending; no acquisition "
+                           "completion releases a purge this run")
 
     ready: List[Dict[str, str]] = []
     held = 0
@@ -1349,6 +1375,8 @@ def _filter_accepted_replacements(
 
         def repo_factory():
             nonlocal repo
+            if not inventory_cache['outcomes_trusted']:
+                return _NO_COMPLETIONS
             if repo is None:
                 repo = stack.enter_context(open_outcome_repo())
             return repo
@@ -1378,6 +1406,48 @@ def _filter_accepted_replacements(
             held,
         )
     return ready
+
+
+def _configured_root_on_remote(drive_name: str, root: str, *, context: str) -> bool:
+    """True when ``RCLONE_FOLDER_PATH`` names a folder that exists on the remote.
+
+    ``rclone_purge`` counts "directory not found" as already purged, so an
+    unset or wrong root would mark every pending record deleted while the
+    real folders stay put. Checked once per executor run, before any purge.
+    """
+    import subprocess as _subprocess
+    if not drive_name or not root:
+        logger.error(
+            "%s: refusing to purge — RCLONE_FOLDER_PATH has no remote folder "
+            "(drive=%r, root=%r)", context, drive_name, root,
+        )
+        return False
+    remote_root = f"{drive_name}:{root}"
+    try:
+        result = _subprocess.run(
+            ['rclone', 'lsjson', '--stat', remote_root],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, _subprocess.TimeoutExpired) as e:
+        logger.error("%s: refusing to purge — cannot check %s: %s", context, remote_root, e)
+        return False
+    if result.returncode != 0:
+        logger.error(
+            "%s: refusing to purge — configured root %s not found on the remote: %s",
+            context, remote_root, (result.stderr or '').strip(),
+        )
+        return False
+    try:
+        is_dir = json.loads(result.stdout or '').get('IsDir') is True
+    except (ValueError, AttributeError):
+        is_dir = False
+    if not is_dir:
+        logger.error(
+            "%s: refusing to purge — configured root %s is not a folder: %r",
+            context, remote_root, (result.stdout or '').strip(),
+        )
+        return False
+    return True
 
 
 def _execute_dedup_purge(
@@ -1508,6 +1578,9 @@ def _execute_dedup_purge(
     _assert_remote_drive_resolved(
         drive_name, unique_paths.keys(), context='dedup execute',
     )
+    if not dry_run and unique_paths and not _configured_root_on_remote(
+            drive_name, root, context='dedup execute'):
+        return 1
 
     purged_pairs: list = []
     lease_lost = False
@@ -1542,7 +1615,8 @@ def _execute_dedup_purge(
         # Inventory rows need a non-empty keeper still in the inventory.
         path_rows = unique_paths[folder_path]
         inventory_cache.get('landed', {}).pop(folder_path, None)  # rebuilt by the check below
-        if len(_filter_accepted_replacements(path_rows, inventory_cache, dedup_paths)) != len(path_rows):
+        if len(_filter_accepted_replacements(path_rows, inventory_cache, dedup_paths,
+                                             dry_run=dry_run)) != len(path_rows):
             skip_count += 1
             continue
         if not dry_run and not _keeper_confirmed_on_remote(
@@ -1725,6 +1799,9 @@ def run_execute_inventory_purge_from_csv(
     _assert_remote_drive_resolved(
         drive_name, _candidate_paths, context='inventory-purge execute',
     )
+    if not dry_run and any(_candidate_paths) and not _configured_root_on_remote(
+            drive_name, root, context='inventory-purge execute'):
+        return 1
 
     for row in rows:
         source_path = (row.get('source_path') or row.get('SourcePath') or '').strip()
@@ -1978,6 +2055,20 @@ def run_manager_from_options(
         )
         return 1
     remote_name, root_folder = resolved
+
+    # Only the scan honours --root-path; relativisation, report and purge all
+    # rebuild paths from RCLONE_FOLDER_PATH, so a different root must not run.
+    if options.root_path and options.root_path.strip():
+        configured = (get_configured_drive_name(), get_configured_root_folder())
+        if not all(configured) or (remote_name, root_folder) != configured:
+            logger.error(
+                "--root-path %s:/%s does not match RCLONE_FOLDER_PATH %s:/%s "
+                "(unset or empty counts as a mismatch). Inventory paths, the "
+                "dedup report and purges all use RCLONE_FOLDER_PATH — set it "
+                "to the same remote:/folder or drop --root-path.",
+                remote_name, root_folder, configured[0] or '<unset>', configured[1],
+            )
+            return 1
 
     if options.output:
         output_path = options.output

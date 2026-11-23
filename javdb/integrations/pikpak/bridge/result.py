@@ -17,4 +17,5 @@ class PikPakBridgeResult:
 
     @property
     def exit_code(self) -> int:
-        return 0
+        # Only systemic failures; a per-torrent rejection stays exit 0.
+        return 1 if self.errors else 0

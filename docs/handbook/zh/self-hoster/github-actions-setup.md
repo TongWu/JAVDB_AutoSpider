@@ -154,7 +154,7 @@ GitHub Actions 部署提供：
 
 | Variable | 默认值 | 用途 |
 |---|---|---|
-| `TORRENT_CATEGORY` | `JavDB` | 每日模式种子的 qBittorrent 分类 |
+| `TORRENT_CATEGORY` | `Daily Ingestion` | 每日模式种子的 qBittorrent 分类 |
 | `TORRENT_CATEGORY_ADHOC` | `Ad Hoc` | 临时模式种子的 qBittorrent 分类 |
 | `TORRENT_SAVE_PATH` | （空 = 默认） | 覆盖种子保存路径 |
 | `AUTO_START` | `True` | 自动开始添加的种子 |
@@ -260,9 +260,18 @@ GitHub Actions 的 cron 在高负载时可能延迟最多 15 分钟。cron 仅�
 | `email-notification` | 发送结果邮件，对关键 pending 警报运行告警并暂停 |
 | `commit-results` | 将 CSV 报告和数据库文件提交回仓库 |
 
+### 并发规则
+
+GitHub 对**每个并发组只保留一个排队中的运行**；新排队的运行会取消之前排队的那个，且不会发送邮件。
+
+- 当 `STORAGE_BACKEND=d1` 时，`DailyIngestion` 按触发方式分组（`daily-ingestion-<ref>-<event>`）。排队中的定时运行只会排在其他定时运行之后，因此手动触发永远不会取消它。手动触发之间互相串行。
+- 当后端为 `sqlite` 或 `dual` 时，`DailyIngestion` 保持一个共用组（`daily-ingestion-<ref>`）。`commit-results` 会提交完整的 `reports/*.db` 快照，两个重叠的运行会互相覆盖对方写入的行。在这两种模式下，手动触发仍可能取消排队中的定时运行。
+- 在 `d1` 模式下，手动的 `DailyIngestion` 运行可以与定时运行并行，`AdHocIngestion` 和 `SubscriptionMonitor` 本来就是这样。它会写出自己的 `Javdb_Manual_<UTC 时间>.csv`，因此不会追加到定时运行的 `Javdb_TodayTitle_<日期>.csv`。
+- `WeeklyDedup` 和 `RcloneManager` 共用 `rclone-manager` 组，避免两次库存扫描相互竞争。操作规则：当其中一个运行正在进行且周日的 `WeeklyDedup` 正在排队时，不要手动触发 `RcloneManager`，否则排队中的运行会被取消。请在 Actions 列表中留意以 `cancelled` 结束的定时运行。
+
 ### 回填批次（手动触发 DailyIngestion）
 
-手动触发 `DailyIngestion` 时如果设置了 `backfill_after_id`，就会运行一个**回填批次**，而不是扫描索引页。它先用 `apps.cli.ops.backfill_hrefs` 导出 0 种子的影片，再通过 `--href-file` 交给爬虫。其余都和平时的 Daily 流水线一样：同样的规则、同样的 qBittorrent 分类，并与定时任务共用同一个并发组。
+手动触发 `DailyIngestion` 时如果设置了 `backfill_after_id`，就会运行一个**回填批次**，而不是扫描索引页。它先用 `apps.cli.ops.backfill_hrefs` 导出 0 种子的影片，再通过 `--href-file` 交给爬虫。其余都和平时的 Daily 流水线一样：同样的规则、同样的 qBittorrent 分类。它遵循上面手动触发的并发规则：与其他手动触发串行，并在 `STORAGE_BACKEND=d1` 时可能与定时任务并行。
 
 | 输入 | 默认值 | 含义 |
 |---|---|---|
@@ -349,7 +358,6 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `WeeklyDedup.yml` | 每周定时 | Rclone 去重 |
 | `RollbackD1.yml` | 手动触发 | 手动会话回滚 |
 | `StaleSessionCleanup.yml` | 每日定时 | 自动清理超过 48 小时的卡住会话 |
-| `AuditArchive.yml` | 每周定时 | 清理超过 30 天的 audit 行 |
 | `CFBypassProbe.yml` | 手动触发 / 指定分支 push | 对代理池的 CloudFlare 绕过层做只读诊断扫描。输入：`proxies`、`limit`、`target`、`verbose`、`bench`、`ports`、`runner` |
 | `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过。输入：`only`、`delay`、`runner` |
 | `Migration.yml` | 手动触发 | 数据库迁移运行器 |
@@ -402,8 +410,8 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
    `MEDIA_SERVERS_JSON` 未设置，此轮次为 no-op。
 
 整个工作流始终在 `self-hosted` runner 上运行，因为 qBittorrent 通常只在操作者内网可达。
-生成的 `config.py` 会从仓库 Variables 读取 `TORRENT_CATEGORY` 和
-`TORRENT_CATEGORY_ADHOC`，因此默认扫描会跟随上传器使用的同一组 qB 分类。
+采集轮次会扫描每个实例上的全部 qB 分类（outcome 以 hash 为键，且 AdHoc 运行可能使用
+`顶级` 或自定义分类），因此存活的种子不会因其分类而被推断为缺失。
 
 手动触发输入：
 
@@ -411,6 +419,7 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
 |---|---|---|
 | `stalled_after_days` | `7` | 正整数。活跃 outcome 超过该天数未被观测到会变为 `stalled`；超过 2 倍窗口会变为 `failed`。 |
 | `dry_run` | `false` | 只计算状态迁移并输出 JSON，不写入数据行。 |
+| `repair_failed_live` | `off` | 以一次性修复代替对账轮次。`dry-run` 输出仍在 qB 中存活的 `failed` outcome 数量；`apply` 在 D1 上把它们重置为 `stalled`，由下一次每小时运行重新跟踪。 |
 
 ### CFBypassProbe 工作流
 

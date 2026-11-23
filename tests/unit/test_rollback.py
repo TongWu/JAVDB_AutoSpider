@@ -6,7 +6,7 @@ Covers:
   * `db_mark_session_committed` idempotency
   * `db_rollback_session` reports-scope deletes everything but committed rows
   * `db_rollback_session` operations-scope deletes session-tagged rows in
-    PikpakHistory / DedupRecords / InventoryAlignNoExactMatch and drops
+    DedupRecords / InventoryAlignNoExactMatch (PikpakHistory is kept) and drops
     the per-session RcloneInventory staging table
   * Rclone staging-then-swap atomicity (open / append / swap / drop)
   * Refusal to roll back ``Status='committed'`` sessions without ``force=True``
@@ -328,7 +328,53 @@ class TestRollbackCliTargetResolution:
 
         assert rollback_core._resolve_target_sessions(
             args, "2026-05-04 19:30:00",
-        ) == ["orphan-empty", "orphan-null", "own-attempt"]
+        ) == ["own-attempt"]
+
+    def test_implicit_window_fallback_without_attempt_skips_runid_less(
+        self, monkeypatch,
+    ):
+        self._patch_window_with_identities(monkeypatch, {
+            "own-a1": ("12345", 1),
+            "orphan-null": (None, None),
+        })
+        args = argparse.Namespace(
+            session_id=None,
+            run_id="12345",
+            attempt=None,
+            run_started_at="2026-05-04T19:30:00Z",
+            include_orphaned=False,
+        )
+
+        assert rollback_core._resolve_target_sessions(
+            args, "2026-05-04 19:30:00",
+        ) == ["own-a1"]
+
+    def test_window_fallback_without_run_id_is_unfiltered(self, monkeypatch):
+        """A pure --run-started-at sweep has no run identity to filter by."""
+        from javdb.storage.repos.session_lifecycle_repo import (
+            SessionLifecycleRepo,
+        )
+
+        self._patch_window_with_identities(monkeypatch, {
+            "other-run": ("999", 1),
+            "orphan-null": (None, None),
+        })
+        monkeypatch.setattr(
+            SessionLifecycleRepo,
+            "get_session_run_identity",
+            lambda self, sid: pytest.fail("window must not be filtered"),
+        )
+        args = argparse.Namespace(
+            session_id=None,
+            run_id=None,
+            attempt=None,
+            run_started_at="2026-05-04T19:30:00Z",
+            include_orphaned=False,
+        )
+
+        assert rollback_core._resolve_target_sessions(
+            args, "2026-05-04 19:30:00",
+        ) == ["orphan-null", "other-run"]
 
     def test_include_orphaned_keeps_unfiltered_window_with_run_id(
         self, monkeypatch,
@@ -517,7 +563,7 @@ class TestRollbackRefusesCommitted:
 
 
 class TestRollbackOperations:
-    def test_pikpak_dedup_align_deleted_by_session(self):
+    def test_dedup_align_deleted_by_session_pikpak_kept(self):
         sid_a = _create_session()
         sid_b = _create_session()
 
@@ -543,7 +589,8 @@ class TestRollbackOperations:
         db_upsert_align_no_exact_match("XYZ-002", session_id=sid_b)
 
         result = db_rollback_session(sid_a, scope="operations")
-        assert result["operations"]["PikpakHistory"] == 1
+        # PikpakHistory records qB deletes / PikPak tasks really done: kept.
+        assert "PikpakHistory" not in result["operations"]
         assert result["operations"]["DedupRecords"] == 1
         assert result["operations"]["InventoryAlignNoExactMatch"] == 1
 
@@ -551,7 +598,7 @@ class TestRollbackOperations:
             assert conn.execute(
                 "SELECT COUNT(*) AS n FROM PikpakHistory WHERE SessionId=?",
                 (sid_a,),
-            ).fetchone()["n"] == 0
+            ).fetchone()["n"] == 1
             assert conn.execute(
                 "SELECT COUNT(*) AS n FROM PikpakHistory WHERE SessionId=?",
                 (sid_b,),
@@ -1019,20 +1066,26 @@ class TestRollbackPreservesProvenanceTables:
                 (sid, "a@b.c", "subj", "2026-05-31T00:00:00Z"),
             )
             # A genuinely session-owned ops row that SHOULD be cleared.
+            db_append_dedup_record(
+                {"video_code": "ABC-001", "existing_gdrive_path": "/a/1"},
+                session_id=sid,
+            )
+            # Records an external action (qB delete / PikPak task): kept.
             db_append_pikpak_history(
                 {"torrent_hash": "h1", "torrent_name": "n1"}, session_id=sid,
             )
 
         result = db_rollback_session(sid, scope="operations")
-        # AcquisitionOutcome is preserved → not reported among the deletes.
+        # Preserved tables are not reported among the deletes.
         assert "AcquisitionOutcome" not in result["operations"]
-        assert result["operations"]["PikpakHistory"] == 1
+        assert "PikpakHistory" not in result["operations"]
+        assert result["operations"]["DedupRecords"] == 1
 
         with get_db() as conn:
             assert conn.execute(
                 "SELECT COUNT(*) AS n FROM PikpakHistory WHERE SessionId=?",
                 (sid,),
-            ).fetchone()["n"] == 0
+            ).fetchone()["n"] == 1
             assert conn.execute(
                 "SELECT COUNT(*) AS n FROM AcquisitionOutcome WHERE session_id=?",
                 (sid,),

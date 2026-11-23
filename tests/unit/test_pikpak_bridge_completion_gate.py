@@ -84,6 +84,7 @@ class FakeQB:
 @pytest.fixture
 def bridge(monkeypatch):
     history = []
+    offloaded = []
     FakeQB.start_raises = False
     FakeQB.looked_up = None
     FakePikPak.instances_downloads = []
@@ -98,6 +99,7 @@ def bridge(monkeypatch):
     monkeypatch.setattr(svc, "qb_base_url_candidates", lambda *a, **k: ["http://qb"])
     monkeypatch.setattr(svc, "remove_completed_torrents_keep_files", lambda *a, **k: {})
     monkeypatch.setattr(svc, "_apply_cleanup_completed", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_mark_offloaded", lambda h: offloaded.append(h) or True)
     monkeypatch.setattr(svc, "has_git_credentials", lambda *a, **k: False)
     monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {})
     monkeypatch.setattr(
@@ -111,6 +113,7 @@ def bridge(monkeypatch):
         )
 
     run.history = history
+    run.offloaded = offloaded
     return run
 
 
@@ -139,17 +142,33 @@ def test_error_phase_on_submit_keeps_qb_torrent(bridge, batch_mode):
     assert qb.stopped == []
     assert [(h, s) for h, s, _ in bridge.history] == [(HASH, "failed")]
     assert result["failed_count"] == 1
+    # A per-magnet rejection is not a systemic failure: exit 0.
+    assert result["errors"] == []
 
 
 @pytest.mark.parametrize("batch_mode", [True, False])
-def test_instantly_complete_task_deletes_with_files(bridge, batch_mode):
+def test_instantly_complete_task_deletes_with_files(bridge, batch_mode, monkeypatch):
     FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
+    history_at_delete = []
+    orig_delete = FakeQB.delete_torrents
+
+    def delete(self, hashes, delete_files=True):
+        history_at_delete.append([s for _, s, _ in bridge.history])
+        orig_delete(self, hashes, delete_files)
+
+    monkeypatch.setattr(FakeQB, "delete_torrents", delete)
 
     result = bridge(batch_mode)
 
     assert FakeQB.last.deleted == [([HASH], True)]
-    assert bridge.history == [(HASH, "success", None)]
+    # The task id is recorded before the qB copy is deleted with its files.
+    assert history_at_delete == [[svc.PIKPAK_STATUS_SUBMITTED]]
+    assert [(h, s) for h, s, _ in bridge.history] == [
+        (HASH, svc.PIKPAK_STATUS_SUBMITTED), (HASH, "success"),
+    ]
+    assert bridge.history[0][2].startswith("task-1" + svc._SUBMITTED_AT_SEP)
     assert result["successful_count"] == 1
+    assert result["errors"] == []
 
 
 def test_submitted_then_complete_deletes_and_marks_success(bridge, monkeypatch):
@@ -185,13 +204,14 @@ def test_submitted_still_running_is_left_alone(bridge, monkeypatch):
     monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", datetime.now())})
     FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": "PHASE_TYPE_RUNNING"}]}]
 
-    bridge()
+    result = bridge()
 
     qb = FakeQB.last
     # Re-paused (idempotent) in case the pause at submission failed.
     assert (qb.deleted, qb.started, qb.stopped) == ([], [], [[HASH]])
     assert bridge.history == []
     assert FakePikPak.instances_downloads == []
+    assert result["errors"] == []
 
 
 def test_process_batch_reports_error_phase_as_failure(monkeypatch):
@@ -251,8 +271,9 @@ def test_load_submitted_reads_csv_history_in_csv_mode(monkeypatch, tmp_path):
 
 # A PikPak-only copy is not in the library: the bridge must not mark the
 # AcquisitionOutcome completed, or dedup purges the old GDrive folder early.
+# It marks it 'offloaded' instead, once the qB copy is gone.
 @pytest.mark.parametrize("deferred", [False, True])
-def test_complete_does_not_mark_acquisition_outcome(bridge, monkeypatch, deferred):
+def test_complete_marks_acquisition_outcome_offloaded(bridge, monkeypatch, deferred):
     calls = []
     monkeypatch.setattr(svc, "_apply_cleanup_completed", lambda stats: calls.append(stats))
     if deferred:
@@ -265,18 +286,20 @@ def test_complete_does_not_mark_acquisition_outcome(bridge, monkeypatch, deferre
 
     assert not any(HASH in (s or {}).get("hashes", []) for s in calls)
     assert FakeQB.last.deleted == [([HASH], True)]
-    assert bridge.history == [(HASH, "success", None)]
+    assert bridge.history[-1] == (HASH, "success", None)
+    assert bridge.offloaded == [HASH]
 
 
 # End to end: a PikPak COMPLETE leaves a pending dedup purge held; it is only
 # released once the replacement lands in the rclone inventory (and the remote).
+@pytest.mark.usefixtures("rclone_root_present")
 @patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
 @patch('javdb.integrations.rclone.manager.service.export_dedup_history')
 @patch('javdb.integrations.rclone.dedup.subprocess.run')
 def test_pikpak_complete_does_not_release_dedup_purge(
         mock_run, _export, _dn, bridge, monkeypatch, tmp_path, acquisition_outcome_conn):
     from javdb.integrations.rclone.manager import service as rclone_svc
-    from javdb.ops.reconcile.service import apply_cleanup_completed
+    from javdb.ops.reconcile.service import apply_cleanup_completed, mark_offloaded
     from javdb.spider.services.dedup_store import append_dedup_record, load_dedup_csv
     from javdb.spider.services.dedup_types import DedupRecord
     from javdb.storage.repos.acquisition_outcome_repo import AcquisitionOutcomeRepo
@@ -289,6 +312,7 @@ def test_pikpak_complete_does_not_release_dedup_purge(
 
     monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
     monkeypatch.setattr(svc, "_apply_cleanup_completed", lambda stats: apply_cleanup_completed(stats, repo=repo))
+    monkeypatch.setattr(svc, "_mark_offloaded", lambda h: mark_offloaded(h, repo=repo))
     inventory = {}
     monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory", lambda _p: inventory)
     stat_paths = []
@@ -312,6 +336,7 @@ def test_pikpak_complete_does_not_release_dedup_purge(
     FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
     bridge()
     assert FakeQB.last.deleted == [([HASH], True)]
+    assert repo.get(HASH).state == "offloaded"
 
     assert not repo.has_completed_since("ABC-123", "subtitle", "2026-11-19T00:00:00")
     row = load_dedup_csv(path)[0]
@@ -356,10 +381,12 @@ def test_submitted_past_deadline_when_phase_query_fails(bridge, monkeypatch):
 
     monkeypatch.setattr(svc, "fetch_pikpak_task_phases", broken)
 
-    bridge()
+    result = bridge()
 
     assert FakeQB.last.started == [[HASH]]
     assert [(h, s) for h, s, _ in bridge.history] == [(HASH, "failed")]
+    # An unreadable PikPak task list is a systemic failure.
+    assert any("task list unreadable" in e for e in result["errors"])
 
 
 @pytest.mark.parametrize("batch_mode", [True, False])
@@ -420,15 +447,19 @@ def test_submitted_lookup_failure_blocks_terminal_failed(bridge, monkeypatch):
 
 # Without a persisted 'submitted' row no later run could find the task, so
 # the torrent is handed back to qB instead of staying paused.
-def test_unrecorded_submission_resumes_torrent(bridge, monkeypatch):
+@pytest.mark.parametrize("phase", ["PHASE_TYPE_RUNNING", svc.PIKPAK_PHASE_COMPLETE])
+def test_unrecorded_submission_resumes_torrent(bridge, monkeypatch, phase):
+    FakePikPak.submit_phase = phase
     monkeypatch.setattr(svc, "save_to_pikpak_history", lambda *a, **k: False)
 
     result = bridge()
 
     qb = FakeQB.last
-    assert qb.stopped == [[HASH]] and qb.started == [[HASH]]
+    # Recorded first: a failed write leaves nothing paused and nothing deleted.
+    assert qb.stopped == [] and qb.started == [[HASH]]
     assert qb.deleted == []
     assert result["failed_count"] == 1
+    assert result["errors"]
 
 
 
@@ -446,6 +477,7 @@ def test_qb_delete_failure_keeps_task_submitted(bridge, monkeypatch):
 
     assert bridge.history == []
     assert result["delete_failed_count"] == 1
+    assert bridge.offloaded == []
 
 
 
@@ -532,3 +564,133 @@ def test_submitted_row_is_not_session_tagged(bridge, monkeypatch):
     svc._pikpak_bridge_impl(days=3, dry_run=False, session_id="20261122T000000.000000Z-0001-0001")
 
     assert sessions == [(svc.PIKPAK_STATUS_SUBMITTED, None)]
+
+
+# ── Exit code: systemic failures only (BFR-052 #14) ──────────────────────
+
+
+@pytest.mark.parametrize("batch_mode", [True, False])
+def test_pikpak_login_failure_exits_nonzero(bridge, monkeypatch, caplog, batch_mode):
+    async def login_fails(self):
+        raise RuntimeError("captcha required")
+
+    monkeypatch.setattr(FakePikPak, "login", login_fails)
+
+    with caplog.at_level("ERROR"):
+        result = svc.run_bridge(svc.PikPakBridgeOptions(batch_mode=batch_mode))
+
+    assert result.exit_code == 1
+    assert FakeQB.last.started == [[HASH]]  # handed back to qB
+    assert FakeQB.last.deleted == []
+    assert "PikPak bridge failed: 1 error(s)" in caplog.text
+
+
+def test_nothing_to_process_exits_zero(bridge, monkeypatch):
+    monkeypatch.setattr(FakeQB, "get_torrents_multiple_categories",
+                        lambda self, c, torrent_filter="downloading": [])
+
+    assert svc.run_bridge(svc.PikPakBridgeOptions()).exit_code == 0
+
+
+# PikPak finished and qB was cleaned, but the 'success' row could not be
+# written: the transfer still counts, and the run fails loudly.
+def test_success_history_write_failure_fails_run(bridge, monkeypatch):
+    history = bridge.history
+    monkeypatch.setattr(
+        svc, "save_to_pikpak_history",
+        lambda t, status, msg=None, session_id=None:
+            status != "success" and (history.append((t["hash"], status, msg)) or True),
+    )
+    FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
+
+    result = bridge()
+
+    assert FakeQB.last.deleted == [([HASH], True)]
+    assert [s for _, s, _ in history] == [svc.PIKPAK_STATUS_SUBMITTED]
+    assert result["successful_count"] == 1
+    assert any("'success' write failed" in e for e in result["errors"])
+
+
+# The qB copy is gone and the history row is terminal: when not even the
+# completion credential could be revoked, an old completion of this hash would
+# license a dedup purge, so the run must fail (a mark rejected by the pre-
+# migration CHECK is absorbed by mark_offloaded's revoke fallback).
+def test_offload_credential_revoke_failure_is_systemic(bridge, monkeypatch):
+    monkeypatch.setattr(svc, "_mark_offloaded", lambda h: False)
+    FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
+
+    result = bridge()
+
+    assert FakeQB.last.deleted == [([HASH], True)]
+    assert result["successful_count"] == 1
+    assert any("completion revoke failed" in e for e in result["errors"])
+
+
+# Pre-migration D1: the old CHECK rejects 'offloaded'. A hash reconcile already
+# saw complete (then rechecked back into the downloading filter) must still lose
+# its completion credential, without failing every transfer (BFR-052 #14).
+def test_offload_pre_migration_revokes_old_completion(bridge, monkeypatch):
+    import sqlite3
+
+    from javdb.ops.reconcile.service import mark_offloaded
+    from javdb.storage.repos.acquisition_outcome_repo import AcquisitionOutcomeRepo
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE AcquisitionOutcome (qb_hash TEXT PRIMARY KEY NOT NULL, "
+        "href TEXT NOT NULL DEFAULT '', video_code TEXT, category TEXT, "
+        "state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN "
+        "('queued','downloading','completed','in_library','stalled','failed')), "
+        "queued_at TEXT, completed_at TEXT, landed_at TEXT, last_seen_at TEXT, "
+        "session_id TEXT, state_changed_at TEXT)"
+    )
+    conn.execute("CREATE TABLE PikpakHistory (Id INTEGER PRIMARY KEY, TorrentHash TEXT, "
+                 "TransferStatus TEXT)")
+    conn.execute(
+        "INSERT INTO AcquisitionOutcome (qb_hash, video_code, category, state, queued_at, "
+        "completed_at) VALUES (?, 'ABC-123', 'subtitle', 'completed', "
+        "'2026-11-20T12:05:00Z', '2026-11-21T00:00:00Z')", [HASH])
+    repo = AcquisitionOutcomeRepo(conn)
+    monkeypatch.setattr(svc, "_mark_offloaded", lambda h: mark_offloaded(h, repo=repo))
+    FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
+
+    result = bridge()
+
+    assert FakeQB.last.deleted == [([HASH], True)]
+    assert not repo.has_completed_since("ABC-123", "subtitle", "2026-11-19T00:00:00")
+    assert result["errors"] == []
+
+
+def test_run_bridge_crash_logs_failure_marker_and_exits_1(monkeypatch, caplog):
+    """A crash escaping the bridge (primary qB login) must still emit the
+    'PikPak bridge failed' marker the email keys on, and exit 1."""
+    from javdb.integrations.pikpak.bridge.options import PikPakBridgeOptions
+
+    def boom(*a, **k):
+        raise Exception("Failed to login qBittorrent: 403")
+
+    monkeypatch.setattr(svc, "initialize_proxy_helper", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "should_proxy_module", lambda *a, **k: False)
+    monkeypatch.setattr(svc, "qb_base_url_candidates", lambda *a, **k: ["http://qb"])
+    monkeypatch.setattr(svc, "QBittorrentClient", boom)
+
+    with caplog.at_level("ERROR"):
+        result = svc.run_bridge(PikPakBridgeOptions(days=3, dry_run=False))
+
+    assert result.exit_code == 1
+    assert any("PikPak bridge failed" in r.getMessage() for r in caplog.records)
+
+
+# CSV-only storage has no AcquisitionOutcome table: a completed transfer must
+# neither touch it nor be reported as a systemic failure.
+def test_csv_only_mode_skips_offloaded_mark(bridge, monkeypatch):
+    import javdb.infra.config as config
+    monkeypatch.setattr(config, "use_sqlite", lambda: False)
+    monkeypatch.setattr(svc, "_mark_offloaded", lambda h: pytest.fail("touched AcquisitionOutcome"))
+    FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
+
+    result = bridge()
+
+    assert FakeQB.last.deleted == [([HASH], True)]
+    assert result["successful_count"] == 1
+    assert not result["errors"]

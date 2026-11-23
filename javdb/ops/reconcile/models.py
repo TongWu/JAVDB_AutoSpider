@@ -14,6 +14,7 @@ AcquisitionState = Literal[
     "in_library",
     "stalled",
     "failed",
+    "offloaded",
 ]
 
 ACQUISITION_STATES: tuple[str, ...] = (
@@ -23,10 +24,16 @@ ACQUISITION_STATES: tuple[str, ...] = (
     "in_library",
     "stalled",
     "failed",
+    "offloaded",
 )
 
 # Terminal in Phase 1 (in_library is Phase-2-gated; see ADR-033 D6).
-TERMINAL_STATES: frozenset[str] = frozenset({"completed", "in_library", "failed"})
+# 'offloaded' = moved to PikPak and deleted from qB (BFR-052): never walked to
+# stalled/failed, never a completion, but still eligible for in_library.
+TERMINAL_STATES: frozenset[str] = frozenset({"completed", "in_library", "failed", "offloaded"})
+
+# States the landing pass may promote to in_library ('failed' is left alone).
+LANDING_STATES: tuple[str, ...] = ("queued", "downloading", "completed", "offloaded")
 
 
 def utc_now_iso() -> str:
@@ -60,12 +67,16 @@ class Observation:
     qb_hash: str
     state: AcquisitionState
     observed_at: str
+    # When qB added the torrent (ISO UTC); None when the source does not say.
+    added_on: Optional[str] = None
 
 
 @dataclass
 class ReconcileOptions:
     sources: Sequence[str] = ("qb",)
-    categories: Sequence[str] = ("JavDB", "Ad Hoc")
+    # None = every qB category: outcomes are keyed by hash, and AdHoc runs can
+    # use any category (e.g. 顶级), so a scoped scan would infer them absent.
+    categories: Sequence[Optional[str]] = (None,)
     stalled_after_days: int = 7
     dry_run: bool = False
     infer_absent: bool = True

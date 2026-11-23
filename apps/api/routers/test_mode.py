@@ -94,7 +94,7 @@ def _ensure_schema(history_conn: sqlite3.Connection, reports_conn: sqlite3.Conne
             RunId TEXT,
             RunAttempt INTEGER,
             FailureReason TEXT,
-            WriteMode TEXT DEFAULT 'audit'
+            WriteMode TEXT DEFAULT 'pending'
         );
         """
     )

@@ -14,11 +14,12 @@ Operator tooling — workflow bootstrap, debugging, health checks, profiling, an
 | `profile_hot_paths.py` | Micro-benchmark spider hot paths to locate the next Rust acceleration target. Offline fixtures only; outputs `pstats` dumps under `reports/profiling/`. |
 | `login_probe.py` | Run the JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy and report which pass (BFR-051). Read-only. Invoked by `ProxyLoginProbe.yml`. |
 | `subscription_monitor.py` | Scrape active actor subscriptions through the AdHoc spider path, upload each CSV to qBittorrent before committing, and write the New Works feed. Invoked by `SubscriptionMonitor.yml`. |
+| `backfill_torrent_quality.py` | One-off BFR-052 repair: re-fetch detail pages and fill TorrentHistory `ResolutionType` / `FileCount` (and `HiResIndicator`) left empty by the Rust categorizer. Dry run unless `--apply`. See `docs/handbook/en/ops/migration-scripts.md`. |
 | `dump_openapi.py` | Dump the FastAPI app's OpenAPI schema to `docs/api/openapi.json`. |
 
 ## Invoked by
 
-- **`DailyIngestion.yml` / `AdHocIngestion.yml` / `AuditArchive.yml` / `StaleSessionCleanup.yml` / `RollbackD1.yml`** — every workflow runs `python3 -m apps.cli.config_generator --github-actions` as its bootstrap step.
+- **`DailyIngestion.yml` / `AdHocIngestion.yml` / `StaleSessionCleanup.yml` / `RollbackD1.yml`** — every workflow runs `python3 -m apps.cli.config_generator --github-actions` as its bootstrap step.
 - **`DailyIngestion.yml` / `AdHocIngestion.yml`** — `python3 -m apps.cli.health_check` before the spider step.
 - **`DailyIngestion.yml` / `AdHocIngestion.yml`** — on failed or cancelled runs, `python3 -m apps.cli.ops.diagnose_run` creates a persisted read-only incident record for email/API review.
 - **`SubscriptionMonitor.yml`** — `python3 -m apps.cli.ops.subscription_monitor` scrapes followed actors and updates `NewWorks`.

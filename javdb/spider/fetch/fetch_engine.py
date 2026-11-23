@@ -222,6 +222,12 @@ class EngineTask:
     (the session cookie lives on that worker alone).  It excludes the task
     from speculative execution — every other proxy would just hit the login
     wall.  Set by ``ParallelFetchBackend.submit(login_only=True)``.
+
+    ``login_exhausted`` is set by the login coordinator when its login state
+    machine gave up on this task (budget spent, every proxy failed, or the
+    P2-C cooldown is active with no peer logging in).  It is sticky: a later
+    failure of this task is attributed to the failed login.  The parallel
+    ad-hoc index path aborts the run on it (BFR-052).
     """
 
     url: str
@@ -232,6 +238,7 @@ class EngineTask:
     priority: int = 0
     login_verified_after_refresh: bool = False
     login_only: bool = False
+    login_exhausted: bool = False
     _deadline: Optional[float] = field(default=None, repr=False, compare=False)
     _speculative: bool = field(default=False, repr=False, compare=False)
 

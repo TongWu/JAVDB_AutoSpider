@@ -21,7 +21,7 @@ PIKPAK_EMAIL = cfg('PIKPAK_EMAIL', '')
 PIKPAK_PASSWORD = cfg('PIKPAK_PASSWORD', '')
 PIKPAK_LOG_FILE = cfg('PIKPAK_LOG_FILE', 'logs/pikpak_bridge.log')
 REPORTS_DIR = cfg('REPORTS_DIR', 'reports')
-TORRENT_CATEGORY = cfg('TORRENT_CATEGORY', 'JavDB')
+TORRENT_CATEGORY = cfg('TORRENT_CATEGORY', 'Daily Ingestion')
 TORRENT_CATEGORY_ADHOC = cfg('TORRENT_CATEGORY_ADHOC', 'Ad Hoc')
 
 # Optional adhoc qBittorrent instance
@@ -83,6 +83,7 @@ from javdb.integrations.pikpak.bridge.result import PikPakBridgeResult
 from javdb.workflow.stats_sink import PikPakStats, save_pikpak_stats
 from javdb.workflow.git_side_effects import GitCommitRequest, commit_workflow_outputs
 from javdb.ops.reconcile.service import apply_cleanup_completed as _apply_cleanup_completed
+from javdb.ops.reconcile.service import mark_offloaded as _mark_offloaded
 
 # --------------------------
 # Setup Logging
@@ -465,9 +466,10 @@ def save_to_pikpak_history(torrent_info, transfer_status, error_msg=None,
     """Save torrent transfer information to PikPak history.
 
     ``session_id`` (ADR-046 P5) tags the PikpakHistory row with the active
-    workflow session so a rollback can scope to just these rows. PikpakHistory
-    has a NULLABLE SessionId, so a session-less standalone call (``None``)
-    persists the row untagged — never raises.
+    workflow session as provenance (rollback keeps PikpakHistory: it records
+    qB deletes and PikPak tasks that really happened). PikpakHistory has a
+    NULLABLE SessionId, so a session-less standalone call (``None``) persists
+    the row untagged. Returns False when a write failed; never raises.
     """
     from javdb.infra.config import use_sqlite, use_csv
 
@@ -775,10 +777,21 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     failed_transfers = []
     awaiting_pikpak = []  # submitted to PikPak, not finished: paused in qB
     delete_failed_count = 0
+    # Systemic failures (PikPak login/token, task list unreadable, unexpected
+    # batch error, PikpakHistory write failure) -> exit 1. Per-magnet
+    # rejections are only counted as failed transfers.
+    errors = []
     
     def _clients_for(torrent):
         # Every QB instance that holds this hash (primary + adhoc can both).
         return torrent_qb_map.get(torrent['hash']) or {qb}
+
+    def _save_history(torrent, status, error_msg=None, session_id=None):
+        # A history write never legitimately fails: surface it as an error.
+        if save_to_pikpak_history(torrent, status, error_msg, session_id=session_id):
+            return True
+        errors.append(f"PikpakHistory '{status}' write failed for {torrent['name']}")
+        return False
 
     def _mark_failed(torrent, error_msg):
         """Record a failure and hand the torrent back to qB. An earlier run may
@@ -799,14 +812,14 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             # finds this torrent again and retries the resume.
             logger.warning(f"Not recording '{torrent['name']}' as failed until it is resumed in qB")
             return
-        save_to_pikpak_history(torrent, 'failed', error_msg, session_id=session_id)
+        _save_history(torrent, 'failed', error_msg, session_id=session_id)
 
     def _finalize_completed(torrent):
         """PikPak finished the task: only now drop the qB copy with its files.
 
-        The AcquisitionOutcome is not marked completed: a PikPak-only copy is
-        not in the library, so a pending dedup purge waits for the replacement
-        to land in the rclone inventory.
+        The AcquisitionOutcome becomes 'offloaded', not 'completed': a
+        PikPak-only copy is not in the library, so a pending dedup purge waits
+        for the replacement to land in the rclone inventory.
 
         Returns False (task left 'submitted') when a qB delete failed or a qB
         instance could not be checked, so a later run retries.
@@ -833,7 +846,19 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             return False
         if not delete_errors:
             logger.info(f"Successfully deleted from qBittorrent: {torrent['name']}")
-            save_to_pikpak_history(torrent, 'success', session_id=session_id)
+            # The transfer happened either way; a failed write leaves the row
+            # 'submitted' (with the task id) and fails the run.
+            _save_history(torrent, 'success', session_id=session_id)
+            # With the qB copy gone, an earlier completion of this hash must not
+            # license a dedup purge. mark_offloaded falls back to revoking it
+            # (the D1 CHECK rejects 'offloaded' until its migration is applied);
+            # only a failed revoke is systemic. CSV-only mode has no
+            # AcquisitionOutcome (nor a DB purge gate), like save_to_pikpak_history.
+            from javdb.infra.config import use_sqlite
+            if use_sqlite() and not _mark_offloaded(torrent['hash']):
+                errors.append(
+                    f"AcquisitionOutcome completion revoke failed for {torrent['name']}"
+                )
             successfully_transferred.append(torrent)
             return True
         # PikPak holds the content; only the qB cleanup failed. No terminal row:
@@ -853,21 +878,13 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                 logger.warning(f"Failed to pause qBittorrent torrent {torrent['name']}: {e}")
 
     def _handle_submission(torrent, task_id, phase):
-        """PikPak accepted the task. Delete from qB only if it already
-        completed; otherwise pause (never delete) and record it as
-        ``submitted`` so a later run can finalize it."""
-        if phase == PIKPAK_PHASE_COMPLETE and _finalize_completed(torrent):
-            return
-        logger.info(
-            f"PikPak task {task_id} for {torrent['name']} not finalized yet "
-            f"(phase={phase or 'unknown'}); pausing qBittorrent torrent"
-        )
-        _pause(torrent)
+        """PikPak accepted the task. Record it as ``submitted`` first, so
+        every qB pause or delete has a prior row holding the task id. Then
+        delete from qB only if it already completed; otherwise pause (never
+        delete) so a later run can finalize it."""
         submitted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        # Untagged on purpose: the row tracks a live PikPak task and a paused qB
-        # torrent, which a session rollback cannot undo. Tagged, a rollback
-        # would delete it and leave the torrent paused outside every later scan.
-        if not save_to_pikpak_history(
+        # Untagged: the row tracks a live PikPak task and a paused qB torrent.
+        if not _save_history(
             torrent, PIKPAK_STATUS_SUBMITTED, f"{task_id}{_SUBMITTED_AT_SEP}{submitted_at}",
             session_id=None,
         ):
@@ -883,6 +900,13 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                     )
             failed_transfers.append((torrent, "could not record the PikPak submission"))
             return
+        if phase == PIKPAK_PHASE_COMPLETE and _finalize_completed(torrent):
+            return
+        logger.info(
+            f"PikPak task {task_id} for {torrent['name']} not finalized yet "
+            f"(phase={phase or 'unknown'}); pausing qBittorrent torrent"
+        )
+        _pause(torrent)
         awaiting_pikpak.append(torrent)
 
     # Finalize torrents submitted by earlier runs before uploading anything new.
@@ -894,6 +918,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             task_phases = asyncio.run(fetch_pikpak_task_phases(PIKPAK_EMAIL, PIKPAK_PASSWORD))
         except Exception as e:
             logger.error(f"Failed to query PikPak offline tasks; keeping torrents paused: {e}")
+            errors.append(f"PikPak offline task list unreadable: {e}")
             task_phases = None
         for torrent in awaiting_check:
             task_id, submitted_at = submitted_tasks[torrent['hash']]
@@ -963,6 +988,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
 
         except Exception as e:
             logger.error(f"Unexpected error during batch processing: {e}")
+            errors.append(f"PikPak batch upload failed: {e}")
             # If batch processing fails completely, mark all uploads as failed
             for torrent in to_upload:
                 _mark_failed(torrent, str(e))
@@ -997,6 +1023,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
 
             except Exception as e:
                 logger.error(f"Unexpected error processing torrent {torrent['name']}: {e}")
+                errors.append(f"PikPak upload failed for {torrent['name']}: {e}")
                 _mark_failed(torrent, str(e))
             
             # Add a small delay between processing different torrents to be respectful
@@ -1098,6 +1125,10 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     elif not dry_run:
         logger.info("Skipping git commit - no credentials provided (commit will be handled by workflow)")
 
+    if errors:
+        # Fixed wording, read by the email's analyze_pikpak_log.
+        logger.error("PikPak bridge failed: %d error(s); see above", len(errors))
+
     return {
         'total_torrents': len(torrents),
         'filtered_old': len(old_torrents),
@@ -1105,6 +1136,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
         'failed_count': failed_count,
         'uploaded_count': successful_count + delete_failed_count,
         'delete_failed_count': delete_failed_count,
+        'errors': errors,
     }
 
 
@@ -1113,18 +1145,25 @@ def run_bridge(options: PikPakBridgeOptions) -> PikPakBridgeResult:
 
     Thin wrapper over :func:`pikpak_bridge` (the programmatic entry point used
     by the REST layer). ``pikpak_bridge`` returns a stats dict (or ``None`` if
-    nothing ran) and never raised ``SystemExit`` historically, so the CLI
-    always exited 0 — preserved here via ``PikPakBridgeResult.exit_code``.
+    nothing ran); its ``errors`` (systemic failures only) make
+    ``PikPakBridgeResult.exit_code`` 1.
+
+    An exception escaping the bridge (e.g. primary qB login) is logged with the
+    same fixed marker, so a non-fatal workflow step still reports FAILED.
     """
-    stats = pikpak_bridge(
-        options.days,
-        options.dry_run,
-        options.batch_mode,
-        options.proxy_override,
-        options.from_pipeline,
-        session_id=options.session_id,
-        root_folder=options.root_folder,
-    ) or {}
+    try:
+        stats = pikpak_bridge(
+            options.days,
+            options.dry_run,
+            options.batch_mode,
+            options.proxy_override,
+            options.from_pipeline,
+            session_id=options.session_id,
+            root_folder=options.root_folder,
+        ) or {}
+    except Exception as e:
+        logger.exception("PikPak bridge failed: unexpected error: %s", e)
+        return PikPakBridgeResult(dry_run=options.dry_run, errors=(str(e),))
     return PikPakBridgeResult(
         dry_run=options.dry_run,
         total_torrents=stats.get('total_torrents', 0),
@@ -1133,4 +1172,5 @@ def run_bridge(options: PikPakBridgeOptions) -> PikPakBridgeResult:
         failed_count=stats.get('failed_count', 0),
         uploaded_count=stats.get('uploaded_count', 0),
         delete_failed_count=stats.get('delete_failed_count', 0),
+        errors=tuple(stats.get('errors', ())),
     )

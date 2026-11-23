@@ -4,11 +4,10 @@ name: JavDB Daily Ingestion Pipeline
 # `pending` — every history mutation lands in PendingMovie/Torrent
 # HistoryWrites first, gets recomputed and UPSERTed into the live
 # tables only at commit time, and is rolled back via DELETE-pending
-# (in_progress) or resume_commit (finalizing) instead of the legacy
-# X3 audit replay.  See:
-#   - docs/D1_ROLLBACK.md       (architecture + validation playbook)
-#   - apps/cli/commit_session.py (Status='committed' transition)
-#   - apps/cli/rollback.py      (cleanup-on-failure dispatcher)
+# (in_progress) or resume_commit (finalizing).  See:
+#   - docs/handbook/en/ops/d1-rollback.md (architecture + validation playbook)
+#   - apps/cli/db/commit_session.py (Status='committed' transition)
+#   - apps/cli/db/rollback.py      (cleanup-on-failure dispatcher)
 #   - .publish-config.yml `pipeline_paused_until` (ADR-006 pause
 #     marker written by the alert-and-pause step on critical alert;
 #     the setup-job's pause gate skips downstream jobs while the
@@ -24,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       write_mode_override:
-        description: 'Force JAVDB_HISTORY_WRITE_MODE=pending for this run, bypassing any .publish-config.yml auto-fallback. Leave empty to honour the default (pending) + .publish-config.yml override. Audit is no longer a manual choice per ADR-006.'
+        description: 'Optional: force JAVDB_HISTORY_WRITE_MODE=pending (already the default; pending is the only supported write mode).'
         required: false
         default: ''
         type: choice
@@ -107,14 +106,23 @@ on:
     # Run daily at 12:00 UTC (20:00 Beijing Time)
     # - cron: '00 12 * * *'
 
-# P1: scope the concurrency group so a long-running scheduled run cannot
-# overlap with a manually-triggered one (or a re-run of itself) and
-# corrupt the pending tables / D1 mirror by interleaving INSERTs from
-# two parallel pipelines into the same SessionId space. We keep
-# ``cancel-in-progress: false`` so an in-flight ingestion isn't killed
-# mid-commit; a queued run will start once the active one finishes.
+# Concurrency is split by trigger when STORAGE_BACKEND=d1. GitHub keeps
+# only ONE pending run per group and a newly queued run cancels it, so a
+# shared group let a manual dispatch silently drop the queued cron run
+# (BFR-052 #28). With d1, scheduled runs only queue behind scheduled runs
+# and manual dispatches serialise among themselves. A manual run may then
+# overlap the cron, as AdHoc and SubscriptionMonitor already do: pending
+# writes are session-scoped, the MovieClaim DO dedups hrefs, and a manual
+# run writes its own CSV (see Step 1) so it never appends to the cron's
+# Javdb_TodayTitle_<date>.csv. The shared append-only reports/D1/*.jsonl
+# logs are merge=union in .gitattributes, so even the push ladder's
+# `rebase -X theirs` rung keeps both runs' outbox/drift lines.
+# sqlite / dual keep ONE shared group: commit-results commits whole
+# reports/*.db snapshots and `rebase -X theirs` keeps one run's file, so
+# two overlapping runs would drop the other's DB rows.
+# ``cancel-in-progress: false`` keeps an in-flight ingestion alive.
 concurrency:
-  group: daily-ingestion-${{ github.ref }}
+  group: daily-ingestion-${{ github.ref }}${{ vars.STORAGE_BACKEND == 'd1' && format('-{0}', github.event_name) || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -381,10 +389,15 @@ jobs:
     outputs:
       spider_success: ${{ steps.spider.outcome == 'success' }}
       uploader_success: ${{ steps.uploader.outcome == 'success' }}
-      pikpak_success: ${{ steps.pikpak.outcome == 'success' }}
+      # continue-on-error step: a failure (even a crash with no log marker)
+      # turns the email FAILED via job_status.txt; the run stays green.
+      pikpak_outcome: ${{ steps.pikpak.outcome }}
       csv_filename: ${{ steps.spider.outputs.csv_filename }}
       session_id: ${{ steps.spider.outputs.session_id }}
       health_check_outcome: ${{ steps.health_check.outcome }}
+      # continue-on-error steps: a failure turns the email ⚠ DEGRADED, run stays green.
+      file_filter_outcome: ${{ steps.file_filter.outcome }}
+      dedup_outcome: ${{ steps.dedup.outcome }}
     env:
       TZ: Asia/Singapore
       D1_RECOVERY_OUTBOX_ENABLED: ${{ vars.D1_RECOVERY_OUTBOX_ENABLED || 'false' }}
@@ -547,6 +560,10 @@ jobs:
             # day's regular Daily report is never overwritten.
             SPIDER_CMD+=(--href-file "$BACKFILL_HREF_FILE" --output-file "Javdb_${BACKFILL_LABEL}_$(date -u +%Y%m%d%H%M).csv")
             echo "📦 BACKFILL batch from $BACKFILL_HREF_FILE"
+          elif [ "$GITHUB_EVENT_NAME" != "schedule" ]; then
+            # With d1, manual runs may overlap the cron (per-trigger group):
+            # own CSV so both never append to the same daily report.
+            SPIDER_CMD+=(--output-file "Javdb_Manual_$(date -u +%Y%m%d%H%M).csv")
           fi
           if [ "$INPUT_DISABLE_ALL_FILTERS" = "true" ]; then
             SPIDER_CMD+=(--disable-all-filters)
@@ -697,7 +714,7 @@ jobs:
         env:
           # Filter/clean-up scope = the category the uploader just used for daily mode,
           # plus the shared "顶级" category that lives on the same default qB instance.
-          TORRENT_CATEGORY: ${{ vars.TORRENT_CATEGORY || 'JavDB' }}
+          TORRENT_CATEGORY: ${{ vars.TORRENT_CATEGORY || 'Daily Ingestion' }}
           MIN_SIZE_MB: ${{ vars.QB_FILE_FILTER_MIN_SIZE_MB || '100' }}
         run: |
           set -e
@@ -738,6 +755,10 @@ jobs:
           fi
           echo "Executing: ${CMD_ARGS[*]}"
           "${CMD_ARGS[@]}"
+        # Exits 1 only on a systemic failure (PikPak login / task list /
+        # PikpakHistory write). It works on 3+ day old torrents, so it must not
+        # block today's session commit; the email reports it as FAILED.
+        continue-on-error: true
 
       - name: Step 4 - Run Rclone Dedup Executor
         id: dedup
@@ -761,9 +782,9 @@ jobs:
         continue-on-error: true
 
       - name: Mark sessions as committed
-        # Only flip Status='in_progress' → 'committed' when every D1-writing
-        # step (spider / uploader / pikpak) completed successfully. Failures
-        # in continue-on-error steps (file_filter / dedup) don't block this.
+        # Only flip Status='in_progress' → 'committed' when every required
+        # step (spider / uploader) completed successfully. Failures in
+        # continue-on-error steps (file_filter / pikpak / dedup) don't block this.
         if: ${{ success() }}
         env:
           SPIDER_SESSION_ID: ${{ steps.spider.outputs.session_id }}
@@ -926,7 +947,7 @@ jobs:
   # =============================================================================
   # Job 3: Cleanup on failure — undo any in-progress D1 writes from a failed
   # run-pipeline so the next attempt starts from a consistent baseline.
-  # See docs/D1_ROLLBACK.md for the X3 hybrid strategy.
+  # See docs/handbook/en/ops/d1-rollback.md for the rollback dispatch rules.
   # =============================================================================
   cleanup-on-failure:
     name: Cleanup Failed Pipeline
@@ -948,7 +969,7 @@ jobs:
       # Phase 3 — must match the run-pipeline value so the rollback CLI's
       # WriteMode dispatcher sees the same resolved mode.  The CLI itself
       # then reads each session's recorded WriteMode column to decide
-      # between audit replay / DELETE pending / resume_commit per session,
+      # between DELETE pending / resume_commit per session,
       # so this env var is mostly cosmetic for cleanup (it controls
       # creation of new sessions, which cleanup never does).
       JAVDB_HISTORY_WRITE_MODE: ${{ needs.setup.outputs.effective_write_mode }}
@@ -1002,10 +1023,10 @@ jobs:
           # Ingestion Perfect Rollback (Phase 3): the dispatcher inside
           # `apps.cli.db.rollback` reads each session's WriteMode + Status
           # before deciding what to do, so a single CMD covers the
-          # mixed audit / pending / finalizing cases this run produced.
+          # in_progress / finalizing cases this run produced.
           # `--auto-resume-finalizing` is the default but stated
           # explicitly so the YAML doubles as documentation for the
-          # operator-facing failure SOP in docs/D1_ROLLBACK.md.
+          # operator-facing failure SOP in docs/handbook/en/ops/d1-rollback.md.
           CMD_ARGS=(python3 -m apps.cli.db.rollback
                     --run-id "${{ github.run_id }}"
                     --attempt "${{ github.run_attempt }}"
@@ -1196,6 +1217,9 @@ jobs:
           SETUP_STATUS: ${{ needs.setup.result }}
           HEALTH_STATUS: ${{ needs.run-pipeline.outputs.health_check_outcome }}
           PIPELINE_STATUS: ${{ needs.run-pipeline.result }}
+          FILE_FILTER_STATUS: ${{ needs.run-pipeline.outputs.file_filter_outcome }}
+          DEDUP_STATUS: ${{ needs.run-pipeline.outputs.dedup_outcome }}
+          PIKPAK_STATUS: ${{ needs.run-pipeline.outputs.pikpak_outcome }}
           PIPELINE_CSV_PATH: ${{ needs.run-pipeline.outputs.csv_filename }}
         run: |
           echo "Setup: $SETUP_STATUS"
@@ -1209,6 +1233,13 @@ jobs:
           printf 'SETUP_STATUS=%s\n' "$SETUP_STATUS" >> logs/job_status.txt
           printf 'HEALTH_CHECK_STATUS=%s\n' "$HEALTH_STATUS" >> logs/job_status.txt
           printf 'PIPELINE_STATUS=%s\n' "$PIPELINE_STATUS" >> logs/job_status.txt
+          # Optional steps: never part of has_failure (commit/diagnosis/pause
+          # ignore them); the email reports a failure as ⚠ DEGRADED.
+          printf 'QB_FILE_FILTER_STATUS=%s\n' "$FILE_FILTER_STATUS" >> logs/job_status.txt
+          printf 'DEDUP_EXECUTOR_STATUS=%s\n' "$DEDUP_STATUS" >> logs/job_status.txt
+          # PikPak bridge: also continue-on-error, but a failure is reported as
+          # FAILED (not DEGRADED); still kept out of has_failure below.
+          printf 'PIKPAK_BRIDGE_STATUS=%s\n' "$PIKPAK_STATUS" >> logs/job_status.txt
 
           if [[ "$SETUP_STATUS" == "failure" ]] || [[ "$HEALTH_STATUS" == "failure" ]] || [[ "$PIPELINE_STATUS" == "failure" ]] || [[ "$PIPELINE_STATUS" == "cancelled" ]]; then
             echo "has_failure=true" >> $GITHUB_OUTPUT
@@ -1305,8 +1336,8 @@ jobs:
       # GITHUB_RUN_ID inside the script) and, if any critical metric is
       # over threshold, writes pipeline_paused_until to .publish-config.yml
       # so the next ingestion run is short-circuited by the setup-job
-      # pause gate. Soft alerts (commit_attempts, ratio,
-      # worker_stage_rollback_failed) only annotate the email subject —
+      # pause gate. Soft alerts (commit_attempts,
+      # staged_claim_orphan_count) only annotate the email subject —
       # they do NOT trigger this block.
       - name: Alert + pause on critical pending alert (ADR-006)
         if: always()
@@ -1617,7 +1648,7 @@ jobs:
                     echo "Attempting to resolve conflicts by keeping this run's changes..."
                     if git rebase "origin/$CURRENT_BRANCH" -X theirs; then
                       echo "Rebase with theirs strategy successful (this run's version kept)"
-                      echo "::warning::Push conflict auto-resolved with -X theirs (this run's version kept for conflicting hunks) — verify shared report files (reports/D1/d1_recovery_outbox.jsonl, reports/D1/d1_drift.jsonl, reports/DailyReport/**.csv) for rows dropped from a concurrent run"
+                      echo "::warning::Push conflict auto-resolved with -X theirs (this run's version kept for conflicting hunks) — merge=union files in .gitattributes keep both runs' lines; verify the non-union files (reports/D1/d1_port_summary.json, reports/parsed_movies_history.csv, reports/rclone_inventory.csv, reports/dedup_history.csv, reports/Dedup/*.csv) for a concurrent run's changes overwritten"
                     else
                       git rebase --abort 2>/dev/null || true
                       echo "Could not resolve conflicts, will retry..."

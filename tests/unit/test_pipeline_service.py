@@ -568,6 +568,68 @@ def test_pipeline_main_records_optional_dedup_failure_without_failing(monkeypatc
     )
 
 
+def test_pipeline_main_pikpak_failure_still_commits_session(monkeypatch, tmp_path):
+    # The bridge works on 3+ day old torrents: its failure must not roll back
+    # today's spider session.
+    runner = FakeStepRunner(outcomes={"pikpak_bridge": ("failed", 1, "exit code 1")})
+    result_path = tmp_path / "pipeline-result.json"
+    lifecycle = _patch_runner(monkeypatch, runner)
+    monkeypatch.setattr(
+        pipeline_service,
+        'parse_arguments',
+        lambda: _make_args(result_json=str(result_path)),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        pipeline_service.main()
+
+    assert exc.value.code == 0
+    assert lifecycle.commits == [_SESSION_ID]
+    assert lifecycle.rollbacks == []
+    result = read_pipeline_result(result_path)
+    pikpak_step = next(step for step in result.steps if step.name == "pikpak_bridge")
+    assert pikpak_step.required is False
+    assert pikpak_step.status == "failed"
+
+
+class PikpakLaunchErrorStepRunner(FakeStepRunner):
+    def run(self, policy, command, *, result_path=None):
+        if policy.name == "pikpak_bridge":
+            raise OSError("failed to launch bridge")
+        return super().run(policy, command, result_path=result_path)
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        FakeStepRunner(outcomes={"pikpak_bridge": ("timed_out", None, "timed out after 3600s")}),
+        FakeStepRunner(outcomes={"pikpak_bridge": ("failed", 1, "exit code 1")}),
+        PikpakLaunchErrorStepRunner(),
+    ],
+    ids=["timeout", "exit-code", "launch-error"],
+)
+def test_pipeline_pikpak_failure_reaches_email_via_pipeline_log(
+    monkeypatch, tmp_path, caplog, runner,
+):
+    # The email subprocess only sees logs: whatever way the bridge fails, the
+    # pipeline log line must make analyze_pipeline_log flag it.
+    from javdb.integrations.notify.email.log_analysis import analyze_pipeline_log
+
+    _patch_runner(monkeypatch, runner)
+    # ERROR: the marker must survive LOG_LEVEL=ERROR.
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as exc:
+        pipeline_service.main()
+
+    assert exc.value.code == 0
+    log_path = tmp_path / "pipeline.log"
+    log_path.write_text(
+        "\n".join(r.getMessage() for r in caplog.records), encoding="utf-8",
+    )
+    critical, message, exists = analyze_pipeline_log(str(log_path))
+    assert critical is True and exists is True
+    assert message.startswith("PikPak bridge failed (")
+
+
 def test_pipeline_main_records_optional_dedup_exception_without_failing(monkeypatch, tmp_path):
     runner = DedupExceptionStepRunner()
     result_path = tmp_path / "pipeline-result.json"

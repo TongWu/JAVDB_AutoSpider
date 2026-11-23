@@ -58,6 +58,20 @@ def count_new_release_entries(page_result) -> int:
     return sum(1 for entry in page_result.movies if _has_release_date(entry.tags))
 
 
+def page1_health(page_result) -> dict:
+    """Page-1 counts for the daily index guard in ``run_service``.
+
+    Taken before the blacklists. ``None`` (page 1 unreadable) reads as 0/0/0.
+    """
+    movies = page_result.movies if page_result is not None and page_result.has_movie_list else []
+    fresh = [entry for entry in movies if _has_release_date(entry.tags)]
+    return {
+        'page1_cards': len(movies),
+        'page1_fresh': len(fresh),
+        'page1_fresh_unlabeled': sum(1 for entry in fresh if not _has_magnet(entry.tags)),
+    }
+
+
 def _is_today_release(tags: Iterable[str]) -> bool:
     return bool(_TODAY_TAGS.intersection(tags))
 

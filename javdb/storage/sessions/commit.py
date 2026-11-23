@@ -267,6 +267,8 @@ def commit_session(req: CommitRequest) -> CommitResult:
     # so importing it here (rather than at module top) avoids a circular import
     # while javdb.storage.db is still initializing.
     from javdb.storage.sessions.lifecycle import can_transition, transition
+    from javdb.storage.sessions.queued_retry import retry_failed_queued
+    from javdb.storage.sessions.unstage_retry import retry_failed_unstages
     from javdb.infra.logging import get_logger
 
     logger = get_logger(__name__)
@@ -363,9 +365,20 @@ def commit_session(req: CommitRequest) -> CommitResult:
                 "Dropped pending writes for session %s: %d rows",
                 req.session_id, pending_dropped,
             )
+            # The torrents sit in qB either way, and their 'queued' rows reset
+            # stale completion credentials (BFR-052); best-effort on this path.
+            try:
+                retry_failed_queued(req.session_id)
+            except Exception:
+                logger.warning("Queued-outcome retry failed for failed session %s",
+                               req.session_id, exc_info=True)
         else:
             # Promote pending writes to live tables.
             try:
+                # Rejected torrents the uploader could not unstage (BFR-052 #12).
+                retry_failed_unstages(req.session_id)
+                # Acquisition 'queued' rows the uploader could not write (BFR-052).
+                retry_failed_queued(req.session_id)
                 t0 = time.monotonic()
                 drain = HistoryRepo().commit_session(req.session_id)
                 drained_pending_session = True

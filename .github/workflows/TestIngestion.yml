@@ -81,14 +81,11 @@ jobs:
       D1_CIRCUIT_BREAKER_ENABLED: ${{ vars.D1_CIRCUIT_BREAKER_ENABLED || 'true' }}
       D1_BATCHING_ENABLED: ${{ vars.D1_BATCHING_ENABLED || 'false' }}
       D1_STARTUP_REPLAY_ENABLED: ${{ vars.D1_STARTUP_REPLAY_ENABLED || 'false' }}
-      # Ingestion Perfect Rollback (Phase 2): TestIngestion is the
-      # experimental canary for the pending write path.  Setting
-      # JAVDB_HISTORY_WRITE_MODE=pending makes db_create_report_session
-      # record WriteMode='pending' on every ReportSessions row this
-      # workflow creates, which routes the cleanup-on-failure rollback
-      # through the new DELETE-pending / resume-finalizing path instead
-      # of the legacy X3 audit replay.  DailyIngestion / AdHocIngestion
-      # remain on the default 'audit' until Phase 3.
+      # Pending is the only supported write mode (ADR-005); setting it
+      # explicitly makes db_create_report_session record
+      # WriteMode='pending' on every ReportSessions row this workflow
+      # creates, so the cleanup rollback takes the DELETE-pending /
+      # resume-finalizing path.
       JAVDB_HISTORY_WRITE_MODE: pending
       # Ingestion Perfect Rollback (Phase 2): make TestIngestion's
       # storage backend explicit at the workflow level so the canary
@@ -342,8 +339,8 @@ jobs:
           # write path was actually taken before the cleanup step
           # wipes the rows.  Non-zero counts here + zero counts after
           # rollback = the canary worked.  Zero here means the spider
-          # silently fell back to the audit upsert and we're not
-          # validating Phase 2 at all.
+          # never reached the pending path and we're not validating
+          # it at all.
           set -e
           python3 - <<'PY'
           import os, sqlite3
@@ -377,17 +374,17 @@ jobs:
       # TestIngestion exercises the *full* dual-write pipeline so it
       # catches D1 / SQLite drift before it reaches DailyIngestion.
       # The only thing that distinguishes it from production is that
-      # every ReportSessions / audit row produced by this run must be
+      # every ReportSessions / pending row produced by this run must be
       # rewound at the end — the production DB stays free of mock
       # rows.
       #
-      # We rely on the X3 rollback machinery already used by
+      # We rely on the rollback machinery already used by
       # cleanup-on-failure in DailyIngestion / AdHocIngestion:
       #   * `apps.cli.db.rollback --run-id <id> --attempt <n> --scope all
       #     --apply` finds every sibling session via the (RunId,
-      #     RunAttempt) union query, rewinds each one through the
-      #     audit tables (handles INSERT / UPDATE / DELETE), then
-      #     deletes the ReportSessions row.
+      #     RunAttempt) union query, deletes its pending rows (or
+      #     resumes a finalizing session), then deletes the
+      #     ReportSessions row.
       #   * Spider does NOT auto-commit — sessions stay
       #     `Status='in_progress'` until either a workflow's
       #     `commit_session` step runs (DailyIngestion / AdHoc) or
@@ -436,15 +433,9 @@ jobs:
           # Ingestion Perfect Rollback (Phase 2): also assert the
           # pending tables are empty for this run.  A non-zero count
           # would mean the cleanup rollback dispatcher missed the
-          # `WriteMode='pending'` branch.  Audit-mode columns stay
-          # checked too — TestIngestion may downgrade to audit during
-          # an emergency.
+          # `WriteMode='pending'` branch.
           checks = [
               ('reports/reports.db', 'ReportSessions',
-               "RunId=? AND RunAttempt=?"),
-              ('reports/history.db', 'MovieHistoryAudit',
-               "RunId=? AND RunAttempt=?"),
-              ('reports/history.db', 'TorrentHistoryAudit',
                "RunId=? AND RunAttempt=?"),
               ('reports/history.db', 'PendingMovieHistoryWrites',
                "RunId=? AND RunAttempt=?"),

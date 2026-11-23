@@ -72,6 +72,36 @@ Reclassifies torrents with specific naming patterns.
 python3 javdb/migrations/tools/reclassify_c_hacked_torrents.py
 ```
 
+### backfill_torrent_quality (BFR-052)
+
+Until BFR-052 the Rust magnet categorizer did not return resolution or file count. Every TorrentHistory row written by a run with the Rust wheel installed (all GitHub Actions runs) therefore has `ResolutionType` NULL and `FileCount` 0, and `MovieHistory.HiResIndicator` was never set. `apps.cli.ops.backfill_torrent_quality` repairs those rows by re-fetching each movie's detail page.
+
+- **What it reads:** movies with at least one TorrentHistory row where `ResolutionType IS NULL` or `FileCount = 0`, in `MovieHistory.Id` order after `--after-id`. `--since` limits this to rows last written on or after a date (`DateTimeUpdated`, else `DateTimeCreated`; for example the day the Rust wheel went live), so it also catches older rows that a Rust-era run rewrote. Without it, every such row is scanned.
+- **How it fetches:** through the spider's detail backend. With the spider proxy on (`PROXY_MODULES`, `--use-proxy` / `--no-proxy`) and `PROXY_MODE = 'pool'` with more than one proxy, it fetches in parallel over the pool; otherwise sequentially.
+- **What it writes:** each row's magnet is matched to the page by info-hash. Only a missing `ResolutionType` / `FileCount` is filled; a value set meanwhile by another writer is kept. With `--apply`, `MovieHistory.HiResIndicator` is recomputed for every fetched movie, even when no row changes. The flag is written before the rows, so if a row write fails the movie stays a candidate and the next run fixes both. After the rows it is recomputed once more from the stored values, so it never claims a 4K row that a concurrent writer replaced. Magnets without an info-hash never match. No other column is changed (not even `DateTimeUpdated`). Writes go through `get_db`, so they land on D1 under `STORAGE_BACKEND=d1`.
+- **Dry run by default:** without `--apply` it fetches and logs what would change, and writes nothing.
+- **Resumable:** each run handles at most `--limit` movies, `--batch-size` at a time, then prints `count=` and `next_after_id=` (also appended to `$GITHUB_OUTPUT`). Pass `next_after_id` as the next `--after-id`; `count=0` means the scan is done.
+
+Procedure:
+
+1. Check the size on D1 (read-only): `SELECT COUNT(DISTINCT MovieHistoryId) FROM TorrentHistory WHERE ResolutionType IS NULL OR COALESCE(FileCount, 0) = 0;`
+2. Preview one small batch: `python3 -m apps.cli.ops.backfill_torrent_quality --after-id 0 --limit 20`.
+3. Apply in batches, feeding `next_after_id` back as `--after-id` until `count=0`.
+4. Movies whose fetch failed are skipped by the cursor. The summary prints `fetch_failed=` and, when any failed, `fetch_failed_ids=` with their MovieHistory Ids. Re-run exactly those ids with `--movie-ids <ids> --apply` (comma-separated, same `--since`; not combinable with `--after-id`). Do not use `--after-id <id - 1> --limit 1`: when the target is no longer a candidate it selects the next movie instead. Do not restart from `--after-id 0`: rows that legitimately stay NULL / 0 (no resolution in the magnet name or tags, or a page that reports 0 files) still match, so that pass would re-fetch nearly everything again.
+5. A failed write is reported, not skipped silently: the summary prints `write_failed_ids=` and the tool exits 1. The cursor still moves past those movies, so fix the cause, then:
+   - Re-run the failed ids with `--movie-ids <ids> --apply` and the same `--since`. This fills rows a failed write left empty and recomputes the flag. If every row of a movie is already filled (for example the failure hit the final `HiResIndicator` recompute after a concurrent writer kept a non-4K value), the main mode no longer selects it and simply skips it.
+   - Then always run `--recompute-hires --movie-ids <ids> --apply` with the same `--since`, whatever the previous step printed. Do not decide from `count=`:
+     - `--recompute-hires` fetches nothing. It walks movies that own a TorrentHistory row written since `--since` (same `DateTimeUpdated`, else `DateTimeCreated` filter, and the same `--movie-ids` or `--after-id` / `--limit` / `--batch-size` selection) and sets `HiResIndicator` from the stored rows wherever it disagrees (`ResolutionType >= 2560`).
+     - Dry run unless `--apply`; it prints `flags_fixed=`. It is idempotent and safe to retry, and it works the same on SQLite and D1.
+
+Rows stay unresolved (`rows_unresolved=`) when their magnet is no longer on the detail page, and `ResolutionType` stays NULL when neither the magnet name nor its tags name a resolution.
+
+```bash
+STORAGE_BACKEND=d1 python3 -m apps.cli.ops.backfill_torrent_quality --after-id 0 --limit 20
+STORAGE_BACKEND=d1 python3 -m apps.cli.ops.backfill_torrent_quality --after-id 0 --limit 500 --apply
+STORAGE_BACKEND=d1 python3 -m apps.cli.ops.backfill_torrent_quality --recompute-hires --since 2026-09-01 --after-id 0 --limit 5000 --apply
+```
+
 ## When to Run Migration Scripts
 
 Run migration scripts when:

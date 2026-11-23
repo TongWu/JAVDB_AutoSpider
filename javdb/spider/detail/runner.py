@@ -744,6 +744,7 @@ def process_detail_entries(
             'no_new_torrents': 0,
             'details_parsed': 0,
             'details_with_magnets': 0,
+            'details_filter_data_missing': 0,
             'use_proxy': runtime_state.use_proxy,
             'use_cf_bypass': runtime_state.use_cf_bypass,
         }
@@ -766,6 +767,9 @@ def process_detail_entries(
     # rows means the page markup changed (BFR-051), not that nothing is new.
     details_parsed = 0
     details_with_magnets = 0
+    # Pages where a content-filter rule could not read its data (BFR-052 #6).
+    details_filter_data_missing = 0
+    content_filtered = 0
     previous_runtime_state = runtime_state
 
     # ADR-024 IMP-10: open ONE probe repo for the run (gated; no-op when disabled).
@@ -856,6 +860,11 @@ def process_detail_entries(
 
             data = result.data or {}
             movie_detail = data.get('movie_detail')
+            # Counted before the content filter: a filtered page is still a
+            # parsed page for the parser-health guards (BFR-052 #6).
+            details_parsed += 1
+            if getattr(movie_detail, 'magnets', None) or any((data.get('magnet_links') or {}).values()):
+                details_with_magnets += 1
             if content_filter_rules and movie_detail is not None:
                 actor_ages = None
                 if actor_age_resolver is not None:
@@ -868,7 +877,10 @@ def process_detail_entries(
                         )
                         actor_ages = None
                 decision = evaluate(movie_detail, content_filter_rules, actor_ages)
+                if decision.missing_data:
+                    details_filter_data_missing += 1
                 if not decision.keep:
+                    content_filtered += 1
                     logger.info(
                         "[%s] %s filtered by content rules: %s",
                         idx_str,
@@ -898,9 +910,6 @@ def process_detail_entries(
                     continue
 
             magnet_links = data['magnet_links']
-            details_parsed += 1
-            if getattr(movie_detail, 'magnets', None) or any((magnet_links or {}).values()):
-                details_with_magnets += 1
             outcome = persist_parsed_detail_result(
                 entry=entry,
                 phase=phase,
@@ -1034,7 +1043,8 @@ def process_detail_entries(
     logger.info(
         f"Phase {phase} completed: {total_entries} movies discovered, "
         f"{len(phase_rows)} processed, {skipped_history} skipped (history), "
-        f"{no_new_torrents} no new torrents, {failed} failed"
+        f"{no_new_torrents} no new torrents, {failed} failed, "
+        f"{content_filtered} content-filtered"
     )
     runtime_state = backend.runtime_state()
     return {
@@ -1045,6 +1055,7 @@ def process_detail_entries(
         'no_new_torrents': no_new_torrents,
         'details_parsed': details_parsed,
         'details_with_magnets': details_with_magnets,
+        'details_filter_data_missing': details_filter_data_missing,
         'use_proxy': runtime_state.use_proxy,
         'use_cf_bypass': runtime_state.use_cf_bypass,
     }

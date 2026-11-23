@@ -15,6 +15,8 @@ from javdb.ops.reconcile.models import AcquisitionOutcomeRecord  # noqa: F401  (
 from javdb.storage.repos.acquisition_outcome_repo import AcquisitionOutcomeRepo
 from javdb.integrations.rclone.manager import service
 
+pytestmark = pytest.mark.usefixtures("rclone_root_present")
+
 
 @pytest.fixture
 def repo(acquisition_outcome_conn):
@@ -76,6 +78,58 @@ class TestHasCompletedSince:
         # e.g. the 无字 torrent that produced the folder being replaced
         _queue(repo, "ABC-123", "no_subtitle", "2026-11-19T12:00:00Z")
         assert not repo.has_completed_since("ABC-123", "no_subtitle", "2026-11-20T12:00:00")
+
+    # BFR-052: a PikPak-only copy is not in the library, whatever completed_at says.
+    def test_offloaded_does_not_count(self, repo):
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:00:00Z", state="offloaded")
+        repo._conn.execute(
+            "UPDATE AcquisitionOutcome SET completed_at = '2026-11-20T14:00:00Z'")
+        assert not repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
+
+    # BFR-052: D1 was down when the bridge dropped the qB copy, so neither the
+    # 'offloaded' mark nor the revoke landed and the row still reads completed.
+    # The bridge's PikpakHistory row (latest per hash) withholds the purge;
+    # a 'failed' row means the torrent was resumed in qB, so it still counts —
+    # but not once the hash reached 'success' (its qB copy was deleted, so the
+    # completion may be the stale pre-offload one).
+    @pytest.mark.parametrize("statuses,expected", [
+        ([], True),
+        (["submitted"], False),
+        (["submitted", "success"], False),
+        (["submitted", "failed"], True),
+        (["submitted", "failed", "submitted"], False),
+        (["submitted", "success", "submitted", "failed"], False),
+    ])
+    def test_pikpak_takeover_withholds_stale_completion(self, repo, statuses, expected):
+        _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:00:00Z")
+        repo._conn.execute(
+            "UPDATE AcquisitionOutcome SET completed_at = '2026-11-20T14:00:00Z'")
+        for status in statuses:
+            repo._conn.execute(
+                "INSERT INTO PikpakHistory (TorrentHash, TransferStatus) VALUES ('h1', ?)",
+                [status])
+        assert repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00") is expected
+
+    # The PikpakHistory lookup must seek by hash, not scan the table per row
+    # (D1 bills rows read), on the D1 schema and on a fresh SQLite mirror.
+    @pytest.mark.parametrize("schema", ["d1", "sqlite_mirror"])
+    def test_pikpak_lookup_uses_hash_index(self, repo, schema):
+        import sqlite3
+        from pathlib import Path
+        from javdb.storage.db._db_migrations import _OPERATIONS_DDL
+
+        if schema == "d1":
+            conn = repo._conn
+            conn.executescript((Path(__file__).resolve().parents[2] / "javdb" / "migrations" / "d1"
+                                / "2026_11_22_add_pikpak_history_hash_index.sql").read_text())
+        else:
+            conn = sqlite3.connect(":memory:")
+            conn.executescript(_OPERATIONS_DDL)
+        seen = []
+        spy = SimpleNamespace(execute=lambda sql, params: seen.append((sql, params)) or conn.execute(sql, params))
+        AcquisitionOutcomeRepo(spy).has_completed_since("ABC-123", "subtitle", "2026-11-20T12:00:00")
+        plan = " ".join(r[-1] for r in conn.execute("EXPLAIN QUERY PLAN " + seen[0][0], seen[0][1]))
+        assert "idx_pikpak_history_hash" in plan and "SCAN p" not in plan and "SCAN s" not in plan
 
     def test_failed_does_not_count(self, repo):
         _queue(repo, "ABC-123", "subtitle", "2026-11-20T13:00:00Z", state="failed")
@@ -195,6 +249,55 @@ def test_filter_keeps_ready_rows_and_holds_on_lookup_error(monkeypatch, repo):
 
     monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", broken_open)
     assert service._filter_accepted_replacements([_row("中字"), _inv_row()]) == [_inv_row()]
+
+
+# BFR-052: the uploader handed off a 'queued' write that resets an older
+# completion. The dedup executor runs before the commit, so it retries the
+# hand-off first, and trusts no completion while one is still pending.
+@pytest.mark.parametrize("retry_lands", [True, False])
+def test_pending_queued_handoff_holds_completion_releases(monkeypatch, repo, tmp_path, retry_lands):
+    import contextlib
+    from javdb.storage.sessions import queued_retry
+
+    @contextlib.contextmanager
+    def fake_open():
+        yield repo
+
+    monkeypatch.setenv("REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
+    _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:05:00Z")  # a real completion
+    queued_retry.record_failed_queued("S1", {
+        "qb_hash": "h2", "video_code": "XYZ-1", "category": "subtitle", "state": "queued",
+        "queued_at": "2026-11-21T00:00:00Z", "last_seen_at": "2026-11-21T00:00:00Z"})
+    if not retry_lands:
+        def _boom(sid):
+            raise RuntimeError("D1 down")
+        monkeypatch.setattr(queued_retry, "retry_failed_queued", _boom)
+
+    released = service._filter_accepted_replacements([_row("中字")])
+
+    assert released == ([_row("中字")] if retry_lands else [])
+    assert os.path.exists(queued_retry.retry_file_path("S1")) is not retry_lands
+
+
+def test_dry_run_holds_on_a_pending_handoff_without_replaying_it(monkeypatch, repo, tmp_path):
+    import contextlib
+    from javdb.storage.sessions import queued_retry
+
+    @contextlib.contextmanager
+    def fake_open():
+        yield repo
+
+    monkeypatch.setenv("REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
+    _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:05:00Z")
+    queued_retry.record_failed_queued("S1", {
+        "qb_hash": "h1", "video_code": "ABC-123", "category": "subtitle", "state": "queued",
+        "queued_at": "2026-11-21T00:00:00Z", "last_seen_at": "2026-11-21T00:00:00Z"})
+
+    assert service._filter_accepted_replacements([_row("中字")], dry_run=True) == []
+    assert repo.get("h1").state == "completed"  # nothing replayed
+    assert os.path.exists(queued_retry.retry_file_path("S1"))
 
 
 @patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')

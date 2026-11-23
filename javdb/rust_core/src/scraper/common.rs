@@ -319,9 +319,9 @@ pub fn validate_index_html(html_content: &str) -> (bool, bool) {
                     return (false, true);
                 }
             }
-            if html_content.len() > 20000 {
-                return (false, true); // large HTML without movie list
-            }
+            // No size heuristic: a large page without any of the markers above
+            // (renamed listing markup, ISP block page) is unreadable, not the end
+            // of the listing (BFR-052).
         }
     }
 
@@ -472,5 +472,18 @@ mod tests {
         let a = Selector::parse("a.box").unwrap();
         let el = doc.select(&a).next().unwrap();
         assert_eq!(extract_video_code(&el), "XYZ-99");
+    }
+
+    #[test]
+    fn test_validate_index_html_large_page_without_markers_is_unreadable() {
+        // BFR-052: size alone must not read as "end of listing".
+        let html = format!("<html><body><div class=\"movie-grid\">{}</div></body></html>", "x".repeat(25_000));
+        assert_eq!(validate_index_html(&html), (false, false));
+    }
+
+    #[test]
+    fn test_validate_index_html_empty_message_is_valid_empty() {
+        let html = "<html><body><div class=\"empty-message\">暫無內容</div></body></html>";
+        assert_eq!(validate_index_html(html), (false, true));
     }
 }

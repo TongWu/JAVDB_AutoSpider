@@ -196,6 +196,16 @@ def rclone_purge(folder_path: str, dry_run: bool = False) -> bool:
         if result.returncode == 0:
             logger.info(f"  ✓ Purged: {folder_path}")
             return True
+        error_lines = [
+            line for line in (result.stderr or '').lower().splitlines()
+            if 'error' in line or 'failed' in line
+        ]
+        if error_lines and all('directory not found' in line for line in error_lines):
+            # Already gone (deleted by hand or a previous run): the purge's goal
+            # holds. Callers confirm the configured root exists before purging.
+            # Any other error line means a partial purge, so that is a failure.
+            logger.warning(f"  ⚠ Already absent, treating as purged: {folder_path}")
+            return True
         else:
             logger.error(f"  ✗ Failed to purge {folder_path}: {result.stderr.strip()}")
             return False

@@ -162,7 +162,8 @@ reason is not worth a D1 migration.
   — the same output as today's fixed scan, but with the extension silently
   inert. The cap says nothing here (a zero-freshness scan stops at the floor
   with `exhausted`, never reaching it), so the existing site-contract sentinel
-  is the only thing standing between that drift and a quiet loss of coverage.
+  was the only thing standing between that drift and a quiet loss of coverage.
+  Since 2026-11-22 the daily run fails itself on that drift (see changelog).
 - Evidence is a single day. If a later probe finds holes in the fresh block,
   `PAGE_SCAN_STOP_AFTER` is the knob to raise.
 
@@ -184,3 +185,4 @@ reason is not worth a D1 migration.
 - 2026-08-08: Proposed
 - 2026-08-08: Accepted after the live probe confirmed contiguous, front-loaded freshness
 - 2026-10-03: Amended — the badge contract drifted as the Consequences section warned. JavDB split the freshness badge into `新種` (an existing movie gained a magnet) and `首種` (the movie's first-ever magnet: `今日首種` / `昨日首種`, `今日首种` / `昨日首种`, `1st Today` / `1st Yest.`); the two never share a card. The badge sets only knew `新種`, so 32 of 40 cards on the 2026-10-03 homepage read as not fresh — dropped by phase selection and missing from the freshness count that steers the scan. `首種` is now part of the today/yesterday sets in `index_selection`, and `index_probe` records the new markers
+- 2026-11-22: Amended (BFR-052) — the daily run now fails before any detail fetch when page 1 carries no today/yesterday badge, when at least 3 and a quarter of its fresh cards carry no known magnet label, when the scan reports `end-of-content`, or when any page in the range stays unreadable; fewer than half fresh cards on page 1 only warn. The >20KB "large page = end of content" validator rule is gone: only a positive marker ends a scan.

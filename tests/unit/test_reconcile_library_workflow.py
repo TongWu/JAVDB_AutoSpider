@@ -1,6 +1,7 @@
 """Contracts for the scheduled reconciliation configuration boundary."""
 
 import os
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -84,3 +85,46 @@ def test_generated_qb_config_keeps_tls_verification_enabled_when_unset():
         content = generate_config_content(github_actions_mode=True)
 
     assert "QB_VERIFY_TLS = True" in content
+
+
+def test_reconcile_workflow_repair_failed_live_is_off_by_default_and_wired():
+    """The one-off repair must never run on the hourly cron and must be dry by default."""
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    dispatch = workflow[True]["workflow_dispatch"]["inputs"]["repair_failed_live"]
+    assert dispatch["default"] == "off"
+    assert dispatch["options"] == ["off", "dry-run", "apply"]
+
+    job = workflow["jobs"]["reconcile"]
+    assert job["env"]["INPUT_REPAIR_FAILED_LIVE"] == "${{ inputs.repair_failed_live || 'off' }}"
+    script = next(s["run"] for s in job["steps"] if s.get("name", "").startswith("Run all closed-loop"))
+    assert '--repair-failed-live --json)' in script
+
+
+def _run_reconcile_step(tmp_path, *, dry_run: str, repair: str):
+    """Run the reconcile step's script against a fake python3 that records its argv."""
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    script = next(s["run"] for s in workflow["jobs"]["reconcile"]["steps"]
+                  if s.get("name", "").startswith("Run all closed-loop"))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "python3"
+    fake.write_text('#!/bin/sh\necho "$@" > "$ARGV_OUT"\n')
+    fake.chmod(0o755)
+    argv_out = tmp_path / "argv"
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "ARGV_OUT": str(argv_out),
+           "INPUT_DRY_RUN": dry_run, "INPUT_REPAIR_FAILED_LIVE": repair,
+           "INPUT_STALLED_AFTER_DAYS": "7"}
+    proc = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+    return proc.returncode, (argv_out.read_text().split() if argv_out.exists() else None)
+
+
+def test_reconcile_workflow_repair_apply_runs_only_without_dry_run(tmp_path):
+    rc, argv = _run_reconcile_step(tmp_path, dry_run="false", repair="apply")
+    assert rc == 0
+    assert argv == ["-m", "apps.cli.ops.reconcile", "--repair-failed-live", "--json", "--apply"]
+
+
+def test_reconcile_workflow_repair_apply_with_dry_run_is_rejected(tmp_path):
+    rc, argv = _run_reconcile_step(tmp_path, dry_run="true", repair="apply")
+    assert rc != 0
+    assert argv is None

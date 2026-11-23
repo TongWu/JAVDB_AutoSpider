@@ -23,6 +23,8 @@ import javdb.integrations.rclone.manager.service as rm
 from javdb.spider.services.dedup_store import append_dedup_record, load_dedup_csv
 from javdb.spider.services.dedup_types import DedupRecord
 
+pytestmark = pytest.mark.usefixtures("rclone_root_present")
+
 T0 = datetime(2026, 8, 12, 10, 0, 0, tzinfo=timezone.utc)
 KEY = "lock:test_dedup_execute"
 

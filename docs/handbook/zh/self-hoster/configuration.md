@@ -60,7 +60,7 @@ Web API 和 Docker 的环境变量在[第 16 节](#16-环境变量)中介绍。
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `TORRENT_CATEGORY` | `str` | `'JavDB'` | 每日模式下添加种子时分配的分类。 |
+| `TORRENT_CATEGORY` | `str` | `'Daily Ingestion'` | 每日模式下添加种子时分配的分类。 |
 | `TORRENT_CATEGORY_ADHOC` | `str` | `'Ad Hoc'` | 临时模式下添加种子时分配的分类。 |
 | `TORRENT_SAVE_PATH` | `str` | `''` | 自定义下载保存路径。留空则使用 qBittorrent 默认路径。 |
 | `AUTO_START` | `bool` | `True` | 添加后立即开始下载。设为 `False` 则以暂停状态添加。 |
@@ -274,7 +274,7 @@ PROXY_POOL = [
 | `PAGE_END` | `int` | `10` | 结束抓取页码（含）。每日模式下这是**下限**而非上限——见 `PAGE_SCAN_DYNAMIC`。 |
 | `PAGE_SCAN_DYNAMIC` | `bool` | `True` | 只要页面仍带有今日/昨日新种徽章，就继续扫过 `PAGE_END`，避免集中放种的日子被截断（[ADR-057](https://github.com/TongWu/JAVDB_AutoSpider_CICD/blob/main/docs/design/ADR-057-Dynamic-Daily-Index-Pagination/ADR-057-dynamic-daily-index-pagination.zh.md)）。设为 `False` 则退回固定区间。自定义 URL、`--all`、`--ignore-release-date` 和 `IGNORE_RELEASE_DATE_FILTER` 下不生效。 |
 | `PAGE_SCAN_MAX` | `int` | `30` | 动态扫描的硬上限。触顶会打 WARNING，因为当天新种可能已被截断。 |
-| `PAGE_SCAN_STOP_AFTER` | `int` | `2` | 连续多少页没有新种徽章即结束扫描。抓取失败的页面不算作「无新种」，但连续同样页数读不出来也会结束扫描。 |
+| `PAGE_SCAN_STOP_AFTER` | `int` | `2` | 连续多少页没有新种徽章即结束扫描。抓取失败的页面不算作「无新种」，但连续同样页数读不出来也会结束扫描。每日模式下任何一页读不出来都会让运行失败（BFR-052）。 |
 | `PHASE2_MIN_RATE` | `float` | `4.0` | Phase 2（高评分非字幕条目）中影片的最低用户评分。 |
 | `PHASE2_MIN_COMMENTS` | `int` | `100` | Phase 2 中影片的最低评论数。 |
 | `DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST` | `list[str]` | `['western_studio_date']` | 仅用于每日模式的 family 黑名单，在索引解析和 sentinel 计数之后应用。解析器仍会识别这些 family，而临时抓取会绕过此黑名单。在 GitHub Actions 中，将仓库 Variable `DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST_JSON` 设为 JSON 数组（例如 `[]`）即可退出静态默认值。 |
@@ -422,10 +422,19 @@ ADR-026 新增了一个只读运维诊断助手，用于失败的 ingestion run 
 
 PikPak 云下载桥接的配置。桥接从 qBittorrent 读取磁力链接并将其作为离线下载提交到 PikPak。
 
-只有在 PikPak 报告离线任务完成后，才会从 qBittorrent 删除该种子（及其文件）。在此之前种子会被暂停，并在
-`PikpakHistory` 中记录为 `submitted`；之后每次桥接运行都会重新检查——完成 → 从 qBittorrent 删除并标记
+只有在 PikPak 报告离线任务完成后，才会从 qBittorrent 删除该种子（及其文件）。每个被接受的任务都会先在
+`PikpakHistory` 中记录为 `submitted`（含任务 id），然后才会在 qBittorrent 中暂停或删除任何内容。任务完成前种子保持暂停；之后每次桥接运行都会重新检查——完成 → 从 qBittorrent 删除并标记
 `success`，失败 → 恢复种子并标记 `failed`。提交后 7 天仍未完成的任务按失败处理（恢复种子）。
 任何提交失败也会恢复种子，因此不会有种子在没有待处理 PikPak 任务的情况下一直暂停。
+
+qBittorrent 副本删除后，该种子的 `AcquisitionOutcome` 行变为 `offloaded`（不是 `completed`）。
+只存在于 PikPak 的副本不会放行待执行的 dedup 清理：只有替代副本出现在 rclone 库存中（并在远端确认）后，
+旧的 GDrive 文件夹才会被清理。在 D1 迁移 `2026_11_22_acquisition_outcome_offloaded_state.sql`
+应用前，D1 会拒绝 `offloaded`；此时 bridge 改为撤销该行的完成记录（清除 `completed_at`；`completed`
+行变为 `failed`）。只有撤销本身失败才会让 bridge 失败（exit 1）。若两次写入都失败（例如 D1 不可达），
+清理门槛仍会忽略该行：最新一条 `PikpakHistory` 记录为 `submitted` 或 `success`、或曾有 `success` 记录（其 qB 副本已删除）的种子，永远不算已完成的替代种子。
+该兜底只看得到 D1 中的 `PikpakHistory` 记录：非严格 dual 模式下只写入 SQLite 的 `submitted` 记录不在保护范围内
+（dual 模式仅用于迁移验证，不应执行真实删除）。
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -446,7 +455,7 @@ Google Drive 库存扫描和重复文件清理的设置。
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `RCLONE_CONFIG_BASE64` | `str` | `''` | Base64 编码的 `rclone.conf` 内容。生成方式：`base64 -w0 ~/.config/rclone/rclone.conf`。 |
-| `RCLONE_FOLDER_PATH` | `str` | `'gdrive:/...'` | `remote:path` 格式的远程根路径，例如 `'gdrive:/Movies/JAV-Sync'` 或 `'gdrive:'` 表示远程根目录。 |
+| `RCLONE_FOLDER_PATH` | `str` | `'gdrive:/...'` | `remote:path` 格式的库根路径，例如 `'gdrive:/Movies/JAV-Sync'`。必须包含目录：未设置或仅为 `'gdrive:'` 都会被拒绝。传入 `--root-path`（WeeklyDedup / RcloneManager 的 `root_path`）时，它必须指向同一个 remote 和目录（忽略斜杠），否则运行以 exit 1 结束。清除执行器（`--execute`、inventory purge）在该目录于远程不存在时，会在清除任何内容之前以 exit 1 结束。`root_path` 留空（默认）时，WeeklyDedup 和 RcloneManager 使用本变量。 |
 
 ### 去重
 

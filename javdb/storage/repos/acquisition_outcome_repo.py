@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from javdb.ops.reconcile.models import (
@@ -39,6 +40,31 @@ def _upsert_assignment(column: str) -> str:
     return f"{column}=excluded.{column}"
 
 
+def _parse_utc(iso_ts: str) -> datetime:
+    parsed = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _strictly_after(changed_at: str, stored: Optional[str]) -> str:
+    """*changed_at*, bumped 1µs past *stored* when it would not move past it.
+
+    Keeps the stamp strictly increasing so a compare-and-set on the old value
+    always misses, even when both fall on the same clock tick. Same format as
+    :func:`utc_now_iso`.
+    """
+    if not stored:
+        return changed_at
+    try:
+        floor = _parse_utc(stored) + timedelta(microseconds=1)
+        if _parse_utc(changed_at) >= floor:
+            return changed_at
+    except (TypeError, ValueError):
+        return changed_at  # unparsable stored value: any well-formed stamp differs
+    return floor.isoformat().replace("+00:00", "Z")
+
+
 def _row_to_record(row: Any) -> AcquisitionOutcomeRecord:
     return AcquisitionOutcomeRecord(**{column: row[column] for column in _COLUMNS})
 
@@ -48,18 +74,52 @@ class AcquisitionOutcomeRepo:
         self._conn = conn
         self._conn.row_factory = sqlite3.Row
 
-    def upsert(self, record: AcquisitionOutcomeRecord) -> None:
+    def upsert(
+        self,
+        record: AcquisitionOutcomeRecord,
+        *,
+        expected_state: Optional[str] = None,
+        expected_completed_at: Optional[str] = None,
+        expected_last_seen_at: Optional[str] = None,
+    ) -> bool:
+        """Insert or overwrite a row; return whether a row was written.
+
+        With *expected_state*, an existing row is only updated while it still
+        has that state, *expected_completed_at* and *expected_last_seen_at*
+        (compare-and-set): a read-then-write caller must not clobber a
+        concurrent writer such as the PikPak bridge's 'offloaded' mark, nor a
+        :meth:`revoke_completion` that changed neither state nor (already NULL)
+        ``completed_at`` but always stamps ``last_seen_at``. A lost
+        compare-and-set is a silent no-op in SQL, so it returns False.
+        """
         values = [getattr(record, column) for column in _COLUMNS]
         placeholders = ", ".join(["?"] * len(_COLUMNS))
         columns = ", ".join(_COLUMNS)
         updates = ", ".join(_upsert_assignment(column) for column in _COLUMNS if column != "qb_hash")
-        self._conn.execute(
+        guard = ""
+        if expected_state is not None:
+            guard = (
+                " WHERE AcquisitionOutcome.state = ?"
+                " AND AcquisitionOutcome.completed_at IS ?"
+                " AND AcquisitionOutcome.last_seen_at IS ?"
+            )
+            values += [expected_state, expected_completed_at, expected_last_seen_at]
+        cur = self._conn.execute(
             f"""
             INSERT INTO AcquisitionOutcome ({columns})
             VALUES ({placeholders})
-            ON CONFLICT(qb_hash) DO UPDATE SET {updates}
+            ON CONFLICT(qb_hash) DO UPDATE SET {updates}{guard}
             """,
             values,
+        )
+        if expected_state is None:
+            return self._wrote(cur, record.qb_hash, record.state)
+        # The COALESCE assignment keeps the guarded value when none was supplied.
+        landed_completed_at = (
+            record.completed_at if record.completed_at is not None else expected_completed_at
+        )
+        return self._wrote(
+            cur, record.qb_hash, record.state, completed_at=landed_completed_at
         )
 
     def mark_state(
@@ -70,8 +130,16 @@ class AcquisitionOutcomeRepo:
         completed_at: Optional[str] = None,
         last_seen_at: Optional[str] = None,
         state_changed_at: Optional[str] = None,
-    ) -> None:
+        expected_state: Optional[str] = None,
+        keep_states: tuple[str, ...] = (),
+    ) -> bool:
         """Update state in place, inserting a minimal row when qb_hash is new.
+
+        With *expected_state*, an existing row is only updated while it is still
+        in that state (compare-and-set, see :meth:`upsert`). An existing row in
+        one of *keep_states* is left untouched, checked in the same statement so
+        a concurrent writer cannot slip in between. Returns whether a row was
+        written.
 
         Both timestamps only advance when the state actually changes. The caller
         names a target state, not necessarily a transition: the hourly
@@ -85,7 +153,17 @@ class AcquisitionOutcomeRepo:
         a row that predates the column gets a value backfilled.
         """
         now = utc_now_iso()
-        self._conn.execute(
+        conditions, guard_values = [], []
+        if expected_state is not None:
+            conditions.append("AcquisitionOutcome.state = ?")
+            guard_values.append(expected_state)
+        if keep_states:
+            conditions.append(
+                f"AcquisitionOutcome.state NOT IN ({', '.join('?' * len(keep_states))})"
+            )
+            guard_values.extend(keep_states)
+        where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+        cur = self._conn.execute(
             """
             INSERT INTO AcquisitionOutcome
                 (qb_hash, href, state, completed_at, last_seen_at, state_changed_at)
@@ -106,15 +184,32 @@ class AcquisitionOutcomeRepo:
                   ELSE COALESCE(
                       AcquisitionOutcome.state_changed_at, excluded.state_changed_at)
               END
-            """,
+            """ + where,
             [
                 qb_hash,
                 state,
                 completed_at,
                 last_seen_at or now,
                 state_changed_at or now,
-            ],
+            ] + guard_values,
         )
+        return self._wrote(cur, qb_hash, state)
+
+    def _wrote(self, cur: Any, qb_hash: str, state: str, completed_at: Any = ...) -> bool:
+        if cur.rowcount > 0:
+            return True
+        # A D1 retry after a lost response re-runs a write that already landed;
+        # the retry then misses the compare-and-set guard. Read the row back.
+        # completed_at (when given) is also checked: a revoke clears it without
+        # changing state, so a state match alone cannot tell a miss from a write.
+        if getattr(cur, "response_retried", False):
+            row = self.get(qb_hash)
+            return (
+                row is not None
+                and row.state == state
+                and (completed_at is ... or row.completed_at == completed_at)
+            )
+        return False
 
     def get(self, qb_hash: str) -> AcquisitionOutcomeRecord | None:
         row = self._conn.execute(
@@ -122,6 +217,21 @@ class AcquisitionOutcomeRepo:
             [qb_hash],
         ).fetchone()
         return None if row is None else _row_to_record(row)
+
+    def list_credentialed(self, qb_hashes) -> list[AcquisitionOutcomeRecord]:
+        """'completed' / 'in_library' rows among *qb_hashes* (chunked: D1 caps bound params)."""
+        hashes = list(qb_hashes)
+        out: list[AcquisitionOutcomeRecord] = []
+        for i in range(0, len(hashes), 90):
+            chunk = hashes[i:i + 90]
+            rows = self._conn.execute(
+                f"SELECT {', '.join(_COLUMNS)} FROM AcquisitionOutcome "
+                f"WHERE state IN ('completed', 'in_library') "
+                f"AND qb_hash IN ({', '.join(['?'] * len(chunk))})",
+                chunk,
+            ).fetchall()
+            out.extend(_row_to_record(row) for row in rows)
+        return out
 
     def list_active(self) -> list[AcquisitionOutcomeRecord]:
         placeholders = ", ".join(["?"] * len(_ACTIVE_STATES))
@@ -132,6 +242,12 @@ class AcquisitionOutcomeRepo:
             WHERE state IN ({placeholders})
             """,
             list(_ACTIVE_STATES),
+        ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def list_failed(self) -> list[AcquisitionOutcomeRecord]:
+        rows = self._conn.execute(
+            f"SELECT {', '.join(_COLUMNS)} FROM AcquisitionOutcome WHERE state = 'failed'"
         ).fetchall()
         return [_row_to_record(row) for row in rows]
 
@@ -154,8 +270,13 @@ class AcquisitionOutcomeRepo:
     # already 'in_library' must not move landed_at or state_changed_at to the
     # retry time — same guard as mark_state, for the same reason. COALESCE on the
     # unchanged branch still backfills a row that predates the column.
+    # An 'offloaded' row drops its completed_at: that qB completion was deleted
+    # with the qB copy, and the video_code-only match may be the very folder a
+    # replacement is meant to purge, so it must not license has_completed_since.
     _MARK_IN_LIBRARY_SQL = (
         "UPDATE AcquisitionOutcome SET "
+        "completed_at = CASE WHEN state = 'offloaded' "
+        "THEN NULL ELSE completed_at END, "
         "landed_at = CASE WHEN state IS NOT 'in_library' "
         "THEN ? ELSE COALESCE(landed_at, ?) END, "
         "state_changed_at = CASE WHEN state IS NOT 'in_library' "
@@ -178,6 +299,55 @@ class AcquisitionOutcomeRepo:
         self._conn.executemany(self._MARK_IN_LIBRARY_SQL, params)
         return len(params)
 
+    def revoke_completion(self, qb_hash: str, changed_at: str) -> None:
+        """Drop the row's completion credential for :meth:`has_completed_since`.
+
+        Fallback for an offloaded torrent while the store's CHECK still rejects
+        'offloaded' (BFR-052): clears ``completed_at`` and moves a 'completed'
+        row, whose state alone counts as a completion, to terminal 'failed'.
+        Always stamps ``last_seen_at`` (the bridge just saw the qB copy, as the
+        'offloaded' mark would record), so run()'s compare-and-set misses even
+        when state and ``completed_at`` were already unchanged. The stamp is
+        kept strictly past the stored one (see :func:`_strictly_after`), since
+        an equal *changed_at* would leave that compare-and-set matching.
+
+        Raises when the revoke did not land (including a stamp that kept
+        moving under it): a non-strict DualConnection only
+        counts D1's rejection as drift, and D1 (which dual reads serve) is canonical.
+        """
+        failures_before = getattr(self._conn, "d1_failure_count", 0)
+        # Conditional on the stamp just read, retried on a miss: two concurrent
+        # revokes that read the same stamp would otherwise both write the same
+        # bumped value, letting a run() that read the first one still match.
+        landed = False
+        for _ in range(5):
+            current = self.get(qb_hash)
+            if current is None:
+                landed = True
+                break
+            cur = self._conn.execute(
+                "UPDATE AcquisitionOutcome SET completed_at = NULL, last_seen_at = ?, "
+                "state_changed_at = CASE WHEN state = 'completed' "
+                "THEN ? ELSE state_changed_at END, "
+                "state = CASE WHEN state = 'completed' THEN 'failed' ELSE state END "
+                "WHERE qb_hash = ? AND last_seen_at IS ?",
+                [
+                    _strictly_after(changed_at, current.last_seen_at),
+                    changed_at,
+                    qb_hash,
+                    current.last_seen_at,
+                ],
+            )
+            if cur.rowcount != 0:
+                landed = True
+                break
+        row = self.get(qb_hash)
+        if not landed or getattr(self._conn, "d1_failure_count", 0) > failures_before or (
+            row is not None and row.state not in ("failed", "offloaded")
+            and (row.state == "completed" or row.completed_at is not None)
+        ):
+            raise RuntimeError(f"completion revoke for {qb_hash} did not land")
+
     def has_completed_since(self, video_code: str, category: str, since: str) -> bool:
         """True when a *category* torrent for *video_code* queued at or after *since* has completed.
 
@@ -185,20 +355,38 @@ class AcquisitionOutcomeRepo:
         fractional seconds and a ``Z`` suffix, so a prefix-length *since*
         compares <= any timestamp in the same second. Only a real completion
         counts ('completed', or a ``completed_at`` at or after this row's own
-        ``queued_at`` that ``mark_in_library`` keeps; an older ``completed_at``
+        ``queued_at`` that ``mark_in_library`` keeps — except on a row promoted
+        from 'offloaded', whose ``completed_at`` it clears; an older ``completed_at``
         survives a re-queue via upsert's COALESCE and belongs to a previous
         download), and never a
         'failed' row: a torrent still queued / downloading / stalled may never
-        finish. 'in_library' alone does not count, because the landing pass
+        finish. Never an 'offloaded' row either: a PikPak-only copy is not in
+        the library. 'in_library' alone does not count, because the landing pass
         matches on video_code only and so promotes a queued replacement as
         soon as the very folder it is meant to replace is in the ledger.
+        Nor a hash whose latest PikpakHistory row is 'submitted' / 'success'
+        (the bridge paused or deleted its qB copy): that covers a finalize
+        whose 'offloaded' mark and revoke both failed with D1 down, which no
+        later bridge run can retry once the qB copy is gone. A later 'failed'
+        row means the torrent was resumed in qB, so it counts again — unless
+        the hash ever reached 'success': that copy was deleted from qB, so any
+        completion still on the row may predate the offload (e.g. a re-queue
+        whose record_queued write failed) and never licenses a purge.
         """
+        # shortcut: a hash re-queued in qB after a PikPak offload stays withheld
+        # (purge only waits for the rclone landing check); add a time bound if that matters.
         row = self._conn.execute(
             "SELECT 1 FROM AcquisitionOutcome "
             "WHERE UPPER(video_code) = UPPER(?) AND category = ? "
-            "AND state != 'failed' "
+            "AND state NOT IN ('failed', 'offloaded') "
             "AND (state = 'completed' OR completed_at >= queued_at) "
-            "AND queued_at >= ? LIMIT 1",
+            "AND queued_at >= ? "
+            "AND COALESCE((SELECT p.TransferStatus FROM PikpakHistory p "
+            "WHERE p.TorrentHash = AcquisitionOutcome.qb_hash "
+            "ORDER BY p.Id DESC LIMIT 1), '') NOT IN ('submitted', 'success') "
+            "AND NOT EXISTS (SELECT 1 FROM PikpakHistory s "
+            "WHERE s.TorrentHash = AcquisitionOutcome.qb_hash AND s.TransferStatus = 'success') "
+            "LIMIT 1",
             [video_code, category, since],
         ).fetchone()
         return row is not None

@@ -2,7 +2,8 @@ name: JavDB Ad-Hoc Ingestion Pipeline
 
 # Ingestion Perfect Rollback (Phase 3): default JAVDB_HISTORY_WRITE_MODE
 # is 'pending' — see DailyIngestion.yml header for the architecture
-# overview and docs/D1_ROLLBACK.md for the dispatch / resume rules.
+# overview and docs/handbook/en/ops/d1-rollback.md for the dispatch /
+# resume rules.
 
 permissions:
   contents: read
@@ -11,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       write_mode_override:
-        description: 'Force JAVDB_HISTORY_WRITE_MODE=pending for this run, bypassing any .publish-config.yml auto-fallback. Leave empty to honour the default (pending) + .publish-config.yml override. Audit is no longer a manual choice per ADR-006.'
+        description: 'Optional: force JAVDB_HISTORY_WRITE_MODE=pending (already the default; pending is the only supported write mode).'
         required: false
         default: ''
         type: choice
@@ -359,10 +360,15 @@ jobs:
     outputs:
       spider_success: ${{ steps.spider.outcome == 'success' }}
       uploader_success: ${{ steps.uploader.outcome == 'success' }}
-      pikpak_success: ${{ steps.pikpak.outcome == 'success' }}
+      # continue-on-error step: a failure (even a crash with no log marker)
+      # turns the email FAILED via job_status.txt; the run stays green.
+      pikpak_outcome: ${{ steps.pikpak.outcome }}
       csv_filename: ${{ steps.spider.outputs.csv_filename }}
       session_id: ${{ steps.spider.outputs.session_id }}
       health_check_outcome: ${{ steps.health_check.outcome }}
+      # continue-on-error steps: a failure turns the email ⚠ DEGRADED, run stays green.
+      file_filter_outcome: ${{ steps.file_filter.outcome }}
+      dedup_outcome: ${{ steps.dedup.outcome }}
     env:
       TZ: Asia/Singapore
       D1_RECOVERY_OUTBOX_ENABLED: ${{ vars.D1_RECOVERY_OUTBOX_ENABLED || 'false' }}
@@ -740,6 +746,10 @@ jobs:
           fi
           echo "Executing: ${CMD_ARGS[*]}"
           "${CMD_ARGS[@]}"
+        # Exits 1 only on a systemic failure (PikPak login / task list /
+        # PikpakHistory write). It works on 3+ day old torrents, so it must not
+        # block today's session commit; the email reports it as FAILED.
+        continue-on-error: true
 
       - name: Step 4 - Run Rclone Dedup Executor
         id: dedup
@@ -760,9 +770,9 @@ jobs:
         continue-on-error: true
 
       - name: Mark sessions as committed
-        # Only flip Status='in_progress' → 'committed' when every D1-writing
-        # step (spider / uploader / pikpak) completed successfully. Failures
-        # in continue-on-error steps (file_filter / dedup) don't block this.
+        # Only flip Status='in_progress' → 'committed' when every required
+        # step (spider / uploader) completed successfully. Failures in
+        # continue-on-error steps (file_filter / pikpak / dedup) don't block this.
         if: ${{ success() }}
         env:
           SPIDER_SESSION_ID: ${{ steps.spider.outputs.session_id }}
@@ -929,7 +939,7 @@ jobs:
   # =============================================================================
   # Job 3: Cleanup on failure — undo any in-progress D1 writes from a failed
   # run-pipeline so the next attempt starts from a consistent baseline.
-  # See docs/D1_ROLLBACK.md for the X3 hybrid strategy.
+  # See docs/handbook/en/ops/d1-rollback.md for the rollback dispatch rules.
   # =============================================================================
   cleanup-on-failure:
     runs-on: ubuntu-latest
@@ -946,8 +956,8 @@ jobs:
       D1_STARTUP_REPLAY_ENABLED: ${{ vars.D1_STARTUP_REPLAY_ENABLED || 'false' }}
       STORAGE_BACKEND: ${{ vars.STORAGE_BACKEND || 'sqlite' }}
       # Phase 3 — must match the run-pipeline value so the rollback CLI
-      # dispatches per-session (audit replay / DELETE pending /
-      # resume_commit) consistently.
+      # dispatches per-session (DELETE pending / resume_commit)
+      # consistently.
       JAVDB_HISTORY_WRITE_MODE: ${{ needs.setup.outputs.effective_write_mode }}
 
     steps:
@@ -993,7 +1003,7 @@ jobs:
           # Ingestion Perfect Rollback (Phase 3): the dispatcher inside
           # `apps.cli.db.rollback` reads each session's WriteMode + Status
           # before deciding what to do, so a single CMD covers the
-          # mixed audit / pending / finalizing cases this run produced.
+          # in_progress / finalizing cases this run produced.
           # `--auto-resume-finalizing` is the default but stated
           # explicitly so the YAML doubles as docs for the operator
           # SOP.
@@ -1178,6 +1188,9 @@ jobs:
           SETUP_STATUS: ${{ needs.setup.result }}
           HEALTH_STATUS: ${{ needs.run-pipeline.outputs.health_check_outcome }}
           PIPELINE_STATUS: ${{ needs.run-pipeline.result }}
+          FILE_FILTER_STATUS: ${{ needs.run-pipeline.outputs.file_filter_outcome }}
+          DEDUP_STATUS: ${{ needs.run-pipeline.outputs.dedup_outcome }}
+          PIKPAK_STATUS: ${{ needs.run-pipeline.outputs.pikpak_outcome }}
           INPUT_URL: ${{ inputs.url }}
           INPUT_START_PAGE: ${{ inputs.start_page }}
           INPUT_END_PAGE: ${{ inputs.end_page }}
@@ -1195,6 +1208,13 @@ jobs:
           printf 'SETUP_STATUS=%s\n' "$SETUP_STATUS" >> logs/job_status.txt
           printf 'HEALTH_CHECK_STATUS=%s\n' "$HEALTH_STATUS" >> logs/job_status.txt
           printf 'PIPELINE_STATUS=%s\n' "$PIPELINE_STATUS" >> logs/job_status.txt
+          # Optional steps: never part of has_failure (commit/diagnosis/pause
+          # ignore them); the email reports a failure as ⚠ DEGRADED.
+          printf 'QB_FILE_FILTER_STATUS=%s\n' "$FILE_FILTER_STATUS" >> logs/job_status.txt
+          printf 'DEDUP_EXECUTOR_STATUS=%s\n' "$DEDUP_STATUS" >> logs/job_status.txt
+          # PikPak bridge: also continue-on-error, but a failure is reported as
+          # FAILED (not DEGRADED); still kept out of has_failure below.
+          printf 'PIKPAK_BRIDGE_STATUS=%s\n' "$PIKPAK_STATUS" >> logs/job_status.txt
           printf 'ADHOC_URL=%s\n' "$INPUT_URL" >> logs/job_status.txt
           printf 'ADHOC_START_PAGE=%s\n' "$INPUT_START_PAGE" >> logs/job_status.txt
           printf 'ADHOC_END_PAGE=%s\n' "$INPUT_END_PAGE" >> logs/job_status.txt
@@ -1597,7 +1617,7 @@ jobs:
                     echo "Attempting to resolve conflicts by keeping this run's changes..."
                     if git rebase "origin/$CURRENT_BRANCH" -X theirs; then
                       echo "Rebase with theirs strategy successful (this run's version kept)"
-                      echo "::warning::Push conflict auto-resolved with -X theirs (this run's version kept for conflicting hunks) — verify shared report files (reports/D1/d1_recovery_outbox.jsonl, reports/D1/d1_drift.jsonl, reports/AdHoc/**.csv) for rows dropped from a concurrent run"
+                      echo "::warning::Push conflict auto-resolved with -X theirs (this run's version kept for conflicting hunks) — merge=union files in .gitattributes keep both runs' lines; verify the non-union files (reports/D1/d1_port_summary.json, reports/parsed_movies_history.csv, reports/dedup_history.csv, reports/Dedup/*.csv) for a concurrent run's changes overwritten"
                     else
                       git rebase --abort 2>/dev/null || true
                       echo "Could not resolve conflicts, will retry..."

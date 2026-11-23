@@ -549,8 +549,13 @@ by another runner do not block -- the LoginCoordinator pushes `LoginRequired`
 tasks into the local `_pending_login_tasks` deque, and the
 `_poll_login_state_loop` daemon polls the DO every 3s; once it observes a
 `version` increment, it injects the new cookie into the corresponding worker
-and redistributes parked tasks. **Workers on other proxies are completely
-unaffected** during this time and continue fetching non-login pages normally.
+and redistributes parked tasks. If the lease is free and no new `version` was
+published (the holder's login failed), or no new `version` appears within one
+lease TTL (60s, e.g. the holder crashed), the parked tasks go back through the
+normal login flow: this runner then logs in itself, waits behind a live peer
+again, or fails within its own login budget instead of waiting forever.
+**Workers on other proxies are completely unaffected** during this time and
+continue fetching non-login pages normally.
 
 ### 13.2 Endpoint Reference
 
@@ -889,10 +894,19 @@ accumulate attempts **against their own independent budgets** -- 5 runners x
 **P2-C** adds `recent_attempts[]` (24h rolling window + buffer cap) to
 `GlobalLoginStateData`, and when `acquire_lease` exceeds the threshold, **it
 still grants the lease but also returns `cooldown_until_ms > 0`**. The Python
-side `LoginCoordinator` detects the cooldown and immediately releases the lease,
-pushing all `LoginRequired` tasks into the `_pending_login_tasks` deque; the
-daemon `_poll_login_state_loop` polls every 3s, and after the cooldown lifts,
-automatically redistributes them.
+side `LoginCoordinator` detects the cooldown, immediately releases the lease and
+makes no login attempt:
+
+- If no other runner holds the lease and the DO has no cookie newer than this
+  runner's (a peer may already have published one; then the task is parked and
+  the poller adopts it), nobody will publish a cookie before the cooldown lifts,
+  so the `LoginRequired` task fails at once as a login failure
+  (an ad-hoc run then exits 1 with `ADHOC SPIDER FAILED`) instead of stalling
+  the run for the 30-minute cooldown.
+- If another runner holds the lease, the task is parked in the
+  `_pending_login_tasks` deque; the daemon `_poll_login_state_loop` polls every
+  3s and redistributes it when that runner publishes, releases the lease, or
+  the cooldown lifts.
 
 ### 17.2 Protocol Changes (Backward Compatible)
 
@@ -914,7 +928,7 @@ automatically redistributes them.
 
 | Symptom | Investigation |
 |---|---|
-| After startup, spider logs continuously show `parking <N> tasks (cooldown active)` | Expected behavior; check `wrangler tail` to confirm whether cooldown_until_ms is reasonable |
+| Spider logs show `P2-C login cooldown active and no runner is logging in — treating task as login failure` | Expected: login-gated pages fail fast during the cooldown. Check `wrangler tail` to confirm cooldown_until_ms is reasonable, and fix the cause of the repeated login failures (e.g. the captcha solver) |
 | Cooldown triggers too frequently | Increase `LOGIN_COOLDOWN_THRESHOLD` or `LOGIN_COOLDOWN_WINDOW_SEC` |
 | Old Worker does not return `cooldown_until_ms` | Python client defaults to 0, i.e., "no cooldown" -- behavior identical to today |
 

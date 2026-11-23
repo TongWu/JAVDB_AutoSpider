@@ -60,7 +60,7 @@
 
 - **运行失败？** 无需操作。`cleanup-on-failure` 任务会在 `DailyIngestion` / `AdHocIngestion` 上自动运行，撤销该次运行的未提交 D1 写入。
 - **需要手动清理？** 运行 `Rollback D1 Session` 工作流，先设 `dry_run=true` 预览，然后再以 `dry_run=false` 重新运行。
-- **找不到 session_id？** 传入 `run_id` + `attempt`（失败运行的 GitHub 标识）— rollback CLI 的首选查找路径会找到该运行中 `ReportSessions` 行仍带有其 `RunId`/`RunAttempt` 的每个 session。`session_id` 为空时，RollbackD1 工作流还需要提供 `run_started_at`。`run_started_at` 仍可作为回退时间窗口扫描：未设置 `--include-orphaned` 时，仅在 `session_id` / `run_id` 都没有找到 session 时使用，并只保留该运行的 session 和 `RunId` 为空的 session。`--include-orphaned` 让扫描无条件执行且不过滤（遗留的扫描改为可选，以避免误伤兄弟 session）。
+- **找不到 session_id？** 传入 `run_id` + `attempt`（失败运行的 GitHub 标识）— rollback CLI 的首选查找路径会找到该运行中 `ReportSessions` 行仍带有其 `RunId`/`RunAttempt` 的每个 session。`session_id` 为空时，RollbackD1 工作流还需要提供 `run_started_at`。`run_started_at` 仍可作为回退时间窗口扫描：未设置 `--include-orphaned` 时，仅在 `session_id` / `run_id` 都没有找到 session 时使用，并只保留该运行的 session（`RunId` 为空的 session 会被跳过；请用 `session_id` 指定它们）。`--include-orphaned` 让扫描无条件执行且不过滤（遗留的扫描改为可选，以避免误伤兄弟 session）。
 - **跨日拒绝：** CLI 会拒绝任何 `DateTimeCreated` 早于 `--run-started-at` 超过一小时的候选 session。这防止了 2026-05-08 事件类型——一个过期的 `--session-id` 意外指向了前一天的 session。传入 `--force` 可覆盖。
 - **成功运行受保护。** 任何标记为 `Status='committed'` 的 session 在未设置 `force=true` 时拒绝回滚。如果 crash 在 status flip 后留下 pending-table 残留，`db_resume_finalizing_session` / `db_commit_session_history` 只清理残留，不会重跑正式表 upsert。
 - **过期 session 定时任务：** [`StaleSessionCleanup.yml`](../../../../.github/workflows/StaleSessionCleanup.yml) 每天 UTC 02:00 运行，清理任何停留在 `in_progress` 超过 48 小时的 session，标记为 `FailureReason='stale_timeout'`。同一任务现在还调用 `apps.cli.db.sweep_claim_stages` 清理 Phase-1 中在 MovieClaim Durable Object 上孤立的 `staged_complete{}` 条目（默认截止 6h，服务器端下限 ≥ 1h）。其 90 天配置快照保留删除仅针对 Operations D1：定时运行，以及手动 `all` 或 `operations` apply 运行会执行删除；手动 `history` 和 `reports` 范围仅预览快照过期情况，不会变更 Operations D1。
@@ -189,9 +189,9 @@ ADR-056 为每个 D1 数据库连接按端点 URL 加装独立熔断器。熔断
 | `ReportMovies`, `ReportTorrents`, `ReportSessions`, `SpiderStats`, `UploaderStats`, `PikpakStats` | 按 `SessionId` 级联删除（这四个 FK 子表声明了 `REFERENCES ReportSessions(Id)`）；拒绝删除 `Status='committed'` 的 `ReportSessions` 行 | `ReportSessions.Status TEXT DEFAULT 'in_progress'`；成功提交时会写入 `CommittedAt TEXT`；Phase 3 新增 `WriteMode` 和 `Status` 的 `finalizing` 值 |
 | `MovieHistory`, `TorrentHistory`（Pending 模式 — Phase 3 默认） | 所有写入先暂存到 `PendingMovie/TorrentHistoryWrites`；提交时一次性重算派生字段并 UPSERT 到正式表；回滚时对 `Status='in_progress'` 的行执行 `DELETE`，对 `Status='finalizing'` 的行执行 `db_resume_finalizing_session`。无需 audit 重放。 | `PendingMovieHistoryWrites` 和 `PendingTorrentHistoryWrites` 表（各含显式应用生成的雪花 `Seq`、`ApplyState`、`SessionId` / `RunId` / `RunAttempt`） |
 | `MovieHistory`, `TorrentHistory`（已退役 audit 回退） | 已由 ADR-005 退役。`JAVDB_HISTORY_WRITE_MODE=audit` 不再启用 audit replay；会降级为 pending。 | Audit 表和 archive/cleanup 工具已删除。 |
-| `PikpakHistory`, `DedupRecords`, `InventoryAlignNoExactMatch` | 删除按 session 范围划定的行。例外：PikPak bridge 的 `submitted` 行写入时 `SessionId` 为 NULL，回滚会保留它们；它们跟踪仍在运行的 PikPak 任务和已暂停的 qB 种子，不要手动删除。`DedupRecords` 的软删除/孤立更新会先将其前像快照到 `DedupRecordsRollback_<session_id>`，因此回滚可恢复已有行并删除失败 session 创建的行 | 每个表上的 `SessionId`；按 session 的 `DedupRecordsRollback_<session_id>` 备份表 |
+| `DedupRecords`, `InventoryAlignNoExactMatch` | 删除按 session 范围划定的行。`DedupRecords` 的软删除/孤立更新会先将其前像快照到 `DedupRecordsRollback_<session_id>`，因此回滚可恢复已有行并删除失败 session 创建的行 | 每个表上的 `SessionId`；按 session 的 `DedupRecordsRollback_<session_id>` 备份表 |
 | `RcloneInventory` | 按 session 暂存表 → 原子 D1 批量交换。失败的扫描丢弃暂存表；正式表永远不会看到半写入的扫描 | `RcloneInventoryStaging_<session_id>`（每次运行创建/丢弃） |
-| `PipelineEvent`, `RunEventSummary`, `RunEventSummaryAppliedEvent`, `ParseRunFieldFill`, `OpsIncidents`, `AcquisitionOutcome`, `EmailNotificationHistory` | **不回滚**——其 session id 是*溯源*信息，而非归属指针。把回滚级联进这些表是 bug：会丢掉失败运行自身的记录，或让一个仍存活的外部资源与其跟踪器脱节。`PipelineEvent`（ADR-036）记录的正是 `SessionFailed` 事件本身；`RunEventSummary` 及其 `RunEventSummaryAppliedEvent` 幂等账本均为可 replay-rebuild 的投影；`ParseRunFieldFill` 是 ADR-035 在 Pending→Commit 路径之外的 enrichment；`OpsIncidents` 是该运行自身的失败诊断；`AcquisitionOutcome`（ADR-033 D10——*绕过 session/rollback*）以 `qb_hash` 为键，种子真实存在于 qB 中,reconcile 循环必须持续跟踪它；`EmailNotificationHistory` 记录真实发出的邮件。它们都对 `ReportSessions` 没有 FK，因此永远不会触发 `foreign_key_check` 违规。覆盖守卫 `tests/unit/test_rollback_table_coverage.py` 会强制每个新增的 session 标记表归入本行或某一级联行 | `*.session_id` / `*.SessionId`（仅作溯源） |
+| `PipelineEvent`, `RunEventSummary`, `RunEventSummaryAppliedEvent`, `ParseRunFieldFill`, `OpsIncidents`, `AcquisitionOutcome`, `EmailNotificationHistory`, `PikpakHistory` | **不回滚**——其 session id 是*溯源*信息，而非归属指针。把回滚级联进这些表是 bug：会丢掉失败运行自身的记录，或让一个仍存活的外部资源与其跟踪器脱节。`PipelineEvent`（ADR-036）记录的正是 `SessionFailed` 事件本身；`RunEventSummary` 及其 `RunEventSummaryAppliedEvent` 幂等账本均为可 replay-rebuild 的投影；`ParseRunFieldFill` 是 ADR-035 在 Pending→Commit 路径之外的 enrichment；`OpsIncidents` 是该运行自身的失败诊断；`AcquisitionOutcome`（ADR-033 D10——*绕过 session/rollback*）以 `qb_hash` 为键，种子真实存在于 qB 中,reconcile 循环必须持续跟踪它；`EmailNotificationHistory` 记录真实发出的邮件；`PikpakHistory` 记录真实发生的 PikPak 任务和 qB 删除（含文件），包括跟踪仍在运行的 PikPak 任务和已暂停 qB 种子的 `submitted` 行（不要手动删除这些行）。它们都对 `ReportSessions` 没有 FK，因此永远不会触发 `foreign_key_check` 违规。覆盖守卫 `tests/unit/test_rollback_table_coverage.py` 会强制每个新增的 session 标记表归入本行或某一级联行 | `*.session_id` / `*.SessionId`（仅作溯源） |
 
 ### 为什么 history 需要 audit 表？*（仅历史背景）*
 
@@ -234,7 +234,7 @@ CLI（[`apps/cli/db/rollback.py`](../../../../apps/cli/db/rollback.py)）按顺�
 
 1. **`--session-id`**（最精确）。仅针对该 session，除非设置了 `--include-orphaned`，否则**不会扩展**为窗口扫描。
 2. **`--run-id` + `--attempt`**（运行感知查找的首选路径）。调用 `db_find_sessions_by_run` 查询 `ReportSessions`。
-3. **`--run-started-at` 窗口扫描**（遗留回退）。仅在设置了 `--include-orphaned` 时或其他来源未产生任何 session id 时才使用（自动清理任务需要此功能，以便在运行在打印 session id 之前就终止的情况下仍能按日期窗口清理）。在这一隐式回退中，若提供了 `--run-id`，仅针对窗口内 `RunId` 与本次运行一致（若提供 `--attempt` 则也需一致）或 `RunId` 为空的 session；带 `RunId` 的并发运行活跃 session 会被跳过，但 `RunId` 为空的 session（未设置 `GITHUB_RUN_ID` 时创建，例如本地运行）仍可能被选中。`--include-orphaned` 保留不过滤的窗口扫描。
+3. **`--run-started-at` 窗口扫描**（遗留回退）。仅在设置了 `--include-orphaned` 时或其他来源未产生任何 session id 时才使用。在这一隐式回退中，若提供了 `--run-id`，仅针对窗口内 `RunId` 与本次运行一致（若提供 `--attempt` 则也需一致）的 session——它在按运行查找悄然失败时重新找回本次运行自己的 session。并发运行的 session 和 `RunId` 为空的 session（未设置 `GITHUB_RUN_ID` 时创建，例如本地运行）会被跳过；请用 `--session-id` 或 `--include-orphaned` 指定它们。这与 `commit_session` 采用的“只认本运行 RunId”规则一致。`--include-orphaned` 保留不过滤的窗口扫描。
 
 跨日完整性过滤：每个候选 session 的 `DateTimeCreated` 都与 `--run-started-at` 进行比对。早于 `run_started_at - 1h` 的 session 将被拒绝（`exit code 2`），除非传入 `--force`。
 
@@ -256,7 +256,7 @@ CLI（[`apps/cli/db/rollback.py`](../../../../apps/cli/db/rollback.py)）按顺�
 `TestIngestion.yml` 在每次 push/PR 时运行 spider，并且**必须**执行完整的双写路径（否则它无法在达到生产环境 DailyIngestion / AdHocIngestion 运行之前捕获 D1 / SQLite 漂移、schema 迁移回归、`DualWriteIdMismatchError` 触发等问题）。为防止模拟行在生产中累积，每次 TestIngestion 运行都配有保证的清理：
 
 * **Spider 以双写模式运行**（与生产相同的 `STORAGE_BACKEND` / `STORAGE_MODE`）。它**不会**自动提交——spider 入口点从不调用 `db_mark_session_committed`，所以它创建的所有 session 保持 `Status='in_progress'`。
-* **`always()` 运行的清理步骤**在任务末尾调用 `apps.cli.db.rollback --run-id $GITHUB_RUN_ID --attempt $GITHUB_RUN_ATTEMPT --run-started-at "$RUN_STARTED_AT" --scope all --failure-reason "$ROLLBACK_REASON" --apply`。Rollback CLI 使用 `(RunId, RunAttempt)` 查询找到该运行创建的每个兄弟 session（TestIngestion 同时运行 Daily 和 AdHoc spider，各自有不同的 CSV → 不同的 session，一起回滚），并删除 pending 行或恢复 finalizing session。只有该查询没有结果时，才会执行 `--run-started-at` 窗口回退，且只保留本次运行的 session 和 `RunId` 为空的 session。
+* **`always()` 运行的清理步骤**在任务末尾调用 `apps.cli.db.rollback --run-id $GITHUB_RUN_ID --attempt $GITHUB_RUN_ATTEMPT --run-started-at "$RUN_STARTED_AT" --scope all --failure-reason "$ROLLBACK_REASON" --apply`。Rollback CLI 使用 `(RunId, RunAttempt)` 查询找到该运行创建的每个兄弟 session（TestIngestion 同时运行 Daily 和 AdHoc spider，各自有不同的 CSV → 不同的 session，一起回滚），并删除 pending 行或恢复 finalizing session。只有该查询没有结果时，才会执行 `--run-started-at` 窗口回退，且只保留本次运行自己的 session（`RunId` 为空的 session 会被跳过）。
 * **验证步骤**在 rollback 之后运行（同样 `always()`），如果当前表里仍有标记为此 `(RunId, RunAttempt)` 的未解决行，则**使工作流失败**。残留行意味着 rollback 机制存在 bug；快速暴露正是 TestIngestion 的意义所在。
 
 `config_helper.py` 中的 `JAVDB_FORBID_DB_WRITES=1` 终止开关（`db_writes_forbidden()` → 强制 `storage_backend='sqlite'` / `storage_mode='csv'`，加上 `db_create_report_session` 内部的 `RuntimeError` 守卫）仍可作为可选基础设施，供确实需要零数据库执行的任何单元测试或本地脚本使用。**TestIngestion 不启用它**，因为这样做会跳过冒烟测试应该验证的 D1 / 双写代码路径。
@@ -315,16 +315,20 @@ cleanup-on-failure:
 
 功能说明：
 
-1. 确定目标 session。先使用 `--session-id` 和 `--run-id`。设置了 `--include-orphaned`，或这两者都没有找到 session 时，才扫描 `--run-started-at` 窗口（`Status='in_progress'` 且 `DateTimeCreated >= run_started_at`），因此未设置 `--include-orphaned` 时，显式的 `--session-id` 不会与窗口结果合并。在这一隐式回退中，`--run-id` 只保留 `RunId` 与本次运行一致（若提供 `--attempt` 则也需一致）或 `RunId` 为空的 session；带 `RunId` 的并发运行活跃 session 会被跳过，但 `RunId` 为空的 session（未设置 `GITHUB_RUN_ID` 时创建，例如本地运行）仍可能被选中。设置 `--include-orphaned` 时，总是扫描窗口，结果与显式目标合并，且不按运行身份过滤——`--apply` 前请先用 `--dry-run` 预览。
-2. 对每个 session 执行 X3 rollback 编排（reports → operations → history）。
+1. 确定目标 session。先使用 `--session-id` 和 `--run-id`。设置了 `--include-orphaned`，或这两者都没有找到 session 时，才扫描 `--run-started-at` 窗口（`Status='in_progress'` 且 `DateTimeCreated >= run_started_at`），因此未设置 `--include-orphaned` 时，显式的 `--session-id` 不会与窗口结果合并。在这一隐式回退中，`--run-id` 只保留 `RunId` 与本次运行一致（若提供 `--attempt` 则也需一致）的 session；并发运行的 session 和 `RunId` 为空的 session（未设置 `GITHUB_RUN_ID` 时创建，例如本地运行）会被跳过——请用 `--session-id` 或 `--include-orphaned` 指定它们。设置 `--include-orphaned` 时，总是扫描窗口，结果与显式目标合并，且不按运行身份过滤——`--apply` 前请先用 `--dry-run` 预览。
+2. 对每个 session 执行 rollback 编排（reports → operations → history）。
 3. 在删除各 `in_progress` session 的行之前，先将其标记为 `Status='failed'`（附 `FailureReason`）；pending 模式下 `finalizing` 的 session 则改为续提交为 `committed`。
 4. 上传 `logs/rollback.log`（制品名：`rollback-log`，保留期：14 天）。
 
-如果 spider 在 `db_create_report_session` 返回 id 之前就失败了，session 行仍可能已经存在：INSERT 可能在后续步骤失败前到达 D1，而 D1 回滚无法撤销已生效的请求。该行带有本次运行的 `RunId`，因此 `--run-id` 查找通常会找到并回滚它，但也可能漏掉（例如 dual 模式下 D1 读取失败会退回 SQLite，而没有目标时 CLI 以 0 退出）。只有该查找没有结果时才会执行窗口回退，此时可能选中窗口内创建的、`RunId` 为空的进行中 session（例如本地运行）。请查看 `rollback.log`，并在 D1 上确认本次运行的 `RunId`/`RunAttempt` 没有遗留 `in_progress` 的 session。
+如果 spider 在 `db_create_report_session` 返回 id 之前就失败了，session 行仍可能已经存在：INSERT 可能在后续步骤失败前到达 D1，而 D1 回滚无法撤销已生效的请求。该行带有本次运行的 `RunId`，因此 `--run-id` 查找通常会找到并回滚它，但也可能漏掉（例如 dual 模式下 D1 读取失败会退回 SQLite，而没有目标时 CLI 以 0 退出）。只有该查找没有结果时才会执行窗口回退；提供 `--run-id` 时它只重新找回本次运行自己在窗口内的 session（用于覆盖按运行查找悄然失败的情况），`RunId` 为空的 session 需要用 `--session-id` 或 `--include-orphaned` 指定。请查看 `rollback.log`，并在 D1 上确认本次运行的 `RunId`/`RunAttempt` 没有遗留 `in_progress` 的 session。
 
 > **安全保证：** cleanup 任务上传独立的 `rollback-log` 制品，且不会接触 `Status='committed'` 的 session，因此同时成功的并行运行不会受到干扰，操作员可以可靠地找到 rollback 证据。
 
-配套的**标记 session 为已提交**步骤在 `run-pipeline` 成功路径末尾运行（`if: ${{ success() }}`），在 `spider`、`qb_uploader`、`qb_file_filter`、`pikpak_bridge` 和 `dedup` 依次完成后。可选的 `qb_file_filter` / `dedup` 步骤保持 `continue-on-error: true`，因此它们的暂时性失败不会阻止 session 在必需的 D1 写入步骤成功后被保护。
+配套的**标记 session 为已提交**步骤在 `run-pipeline` 成功路径末尾运行（`if: ${{ success() }}`），在 `spider`、`qb_uploader`、`qb_file_filter`、`pikpak_bridge` 和 `dedup` 依次完成后。可选的 `qb_file_filter` / `pikpak_bridge` / `dedup` 步骤保持 `continue-on-error: true`，因此它们的失败不会阻止 session 在必需步骤（`spider`、`qb_uploader`）成功后被保护。它们的结果仍会进入运行邮件，而运行本身保持绿色：
+
+- `pikpak_bridge` 步骤失败（exit 1 = 系统性故障）时，邮件标记为 `FAILED`。
+- `qb_file_filter` 或 `dedup` 步骤失败（非零退出）时，邮件主题为 `⚠ DEGRADED`，并在开头注明失败的步骤。
+- 无可过滤内容、无待处理记录或租约被其他运行持有时退出码为 0，仍为 `✓ SUCCESS`。
 
 ---
 
@@ -338,7 +342,7 @@ cleanup-on-failure:
 |---|---|---|
 | `session_id` | （空） | 传入 `ReportSessions.Id` 以包含特定运行。 |
 | `run_id`, `attempt` | （空） | 以 `--run-id` / `--attempt` 传给 CLI：查找该运行中 `ReportSessions` 行仍带有其 `RunId` 的 session，并将 `run_started_at` 窗口回退限定为该运行。 |
-| `run_started_at` | （空） | ISO 时间戳下界；仅当 `session_id` 和 `run_id` 都没有找到 session 时，才扫描该窗口内进行中的 session（提供 `run_id` 时只保留属于该运行的 session，以及 `RunId` 为空的 session）。不会与显式的 `session_id` 合并；本 workflow 不传 `--include-orphaned`。 |
+| `run_started_at` | （空） | ISO 时间戳下界；仅当 `session_id` 和 `run_id` 都没有找到 session 时，才扫描该窗口内进行中的 session（提供 `run_id` 时只保留属于该运行的 session；`RunId` 为空的 session 会被跳过）。不会与显式的 `session_id` 合并；本 workflow 不传 `--include-orphaned`。 |
 | `scope` | `all` | `all`、`reports`、`operations`、`history` 之一。 |
 | `dry_run` | `true` | **务必先预览。** |
 | `force` | `false` | 仅在确实需要回滚 `Status='committed'` 的 session 时设置。会记录 `::warning::`。 |
@@ -374,15 +378,13 @@ GitHub 原生的**重新运行失败任务**按钮很方便，但仅在步骤幂
 | `run-pipeline` → 步骤 1（spider） | ⚠️ 仅在清理后 | Spider 将 `MovieHistory` / `TorrentHistory` 写入暂存到 Pending 表，并写入 `ReportSessions/Movies/Torrents`。不回滚就重新运行会创建重复 session 和双重写入。 |
 | `run-pipeline` → 步骤 2（qb_uploader） | ⚠️ 仅在清理后 | 向 qBittorrent 添加种子（外部副作用）并写入按 `SessionId` 键控的 `UploaderStats`。不清理就会重新上传已添加的种子并产生重复统计行。 |
 | `run-pipeline` → 步骤 2.5（qb_file_filter） | ✅ 是 | `continue-on-error: true`，幂等的 qB 暂停/删除操作。 |
-| `run-pipeline` → 步骤 3（pikpak_bridge） | ⚠️ 仅在清理后 | 调用 PikPak API（外部副作用）并追加 `PikpakHistory` / `PikpakStats`。不回滚就重新运行会重新上传已 PikPak 处理的种子。 |
-| `run-pipeline` → 步骤 4（rclone_dedup） | ✅ 基本安全 | `continue-on-error: true`；rclone purge 对已删除路径幂等。Rollback 现在恢复被失败 session 软删除的已有 `DedupRecords` 行并删除新创建的行。 |
+| `run-pipeline` → 步骤 3（pikpak_bridge） | ⚠️ 仅在清理后 | 调用 PikPak API（外部副作用）并追加 `PikpakHistory` / `PikpakStats`。回滚会保留 `PikpakHistory`。重新运行是安全的：已转存到 PikPak 的种子已从 qB 删除，未完成的任务会通过其 `submitted` 行再次找到。 |
+| `run-pipeline` → 步骤 4（rclone_dedup） | ✅ 基本安全 | `continue-on-error: true`；rclone purge 对已删除路径幂等（rclone 返回 `directory not found` 视为已清除，并以 WARNING 记录，但仅当 rclone 的每一条错误行都是 `directory not found` 时成立；执行器会先确认 `RCLONE_FOLDER_PATH` 在远程存在且是目录，不存在时不清除任何内容并以 exit 1 结束）。Rollback 现在恢复被失败 session 软删除的已有 `DedupRecords` 行并删除新创建的行。 |
 | `Mark sessions as committed` | ✅ 是 | 幂等 UPDATE；第二次运行为空操作。 |
-| `cleanup-on-failure` | ⚠️ 先预览 | 本次运行自己的行已被删除，所以重跑时按运行标识找不到目标，会回退到 `--run-started-at` 窗口扫描，可能选中窗口内进行中、`RunId` 为空的 session（例如本地运行）。请先用 `--dry-run` 预览，然后只对预览确认的 session 逐个执行 `--session-id <id> --apply`（不要带 `--run-id` / `--include-orphaned`；显式 `--session-id` 会跳过窗口回退）。预览没有目标时不要执行 `--apply`。 |
+| `cleanup-on-failure` | ✅ 安全；请确认目标 | 只重跑这个 job 时，`run-pipeline` 保留上一次 attempt 的输出。如果上一次 attempt 输出了 `session_id`，重跑会把它作为 `--session-id` 传入，只选中这一个 session。`--run-id`/`--attempt` 查找和 `--run-started-at` 回退都使用*新的* `(RunId, RunAttempt)`，因此上一次 attempt 的其他 session（未输出 `session_id` 时则是全部 session）不会被选中，job 也可能以退出码 0 结束。重跑后请检查 `rollback.log`，再直接在 D1 上按上一次 attempt 的 `RunId` 和 `RunAttempt` 查询 `in_progress`/`finalizing` session。如有残留，用 `run_id=<id>`、`attempt=<上一次 attempt>` 和 `run_started_at=<上一次 attempt 的开始时间或更早>`（或显式 `session_id`）运行 **Rollback D1 Session**，先 dry-run。若 `run_started_at` 更晚，跨日保护会拒绝早于它 1 小时以上创建的 session。 |
 | `email-notification` / `commit-results` | ✅ 是 | 无 DB 写入。 |
 
 **经验法则：** 如果重新运行失败任务会重新执行步骤 1、2 或 3，先运行 **Rollback D1 Session**（或等待自动 `cleanup-on-failure` 任务），*然后*再重新运行。
-
-> **注意：** 如果重跑后在输出 `SPIDER_SESSION_ID` 之前再次失败，重跑的 `cleanup-on-failure` 任务会不经预览直接执行隐式窗口回退。它只保留本次运行的 session 和 `RunId` 为空的 session，所以唯一的风险是窗口内创建的 `RunId` 为空的 session（针对同一 D1 的本地运行）。重跑失败的工作流期间，不要对生产 D1 运行本地 pipeline。把 `RunId` 为空的 session 从自动回退中排除，作为 BFR-052 的后续事项跟踪。
 
 ---
 
@@ -584,7 +586,7 @@ in_progress ─(db_begin_finalize)─▶ finalizing ─(db_finish_commit)─▶ 
 - `commit_attempts`（首次为 1；如果发生了 resume_commit 则 ≥ 2）。
 - `commit_duration_ms`、`hrefs_processed`、`movies_upserted`、`torrents_upserted`、`torrents_deleted`。
 - `derived_recompute_drift` + `derived_drift_samples`（仅在 `JAVDB_PENDING_SHADOW_AUDIT=1` 时填充——Phase 2 开关，在 Phase 3 中保持门控，以便在记录一个干净周后可以逐步减少比较）。
-- `worker_stage_rollback_failed`（始终为 `0` —— rollback CLI 从不设置它；MovieClaim 回滚失败记录在 `rollback_summary` 记录的 `movie_claim_rollback_failures` 中）、`cleanup_path_mismatch_count`、`staged_claim_orphan_count`。
+- `cleanup_path_mismatch_count`、`staged_claim_orphan_count`。MovieClaim 回滚失败不在此记录中；见[操作员恢复 SOP](#操作员恢复-sop) 中 `movie_claim_rollback_failures` 那一行。
 - `stats_read_error`（提交 / 回滚校验器无法读取 pending 表统计时为 true；这表示数据不可用，不是确认无残留）。
 
 同一文件还接收 `stale_session_cleanup` 和 `rollback_summary` 记录；下游消费者按 `kind` 过滤。
@@ -593,7 +595,7 @@ in_progress ─(db_begin_finalize)─▶ finalizing ─(db_finish_commit)─▶ 
 
 邮件步骤（[`javdb/integrations/notify/email.py`](../../../../javdb/integrations/notify/email.py)）现在读取 `reports/D1/d1_drift.jsonl`，限制为 `$GITHUB_RUN_ID` / `$GITHUB_RUN_ATTEMPT` 拥有的 `pending_session_verify` 记录，并渲染 **Pending Mode Verification** 正文块，列出每个 pending session 的计数。任何阈值违规会在行内标记（`[CRITICAL]` / `[ALERT]`）并在邮件主题前添加前缀：
 
-- **软告警**（主题 `[PENDING-ALERT] (...)`）— `commit_attempts > Phase3_max`、`worker_stage_rollback_failed > 0`（目前不会触发，见上文）、`staged_claim_orphan_count > 0`、`d1_request_count_audit_baseline_ratio > 1.8`、或 `final_status='finalizing'`。
+- **软告警**（主题 `[PENDING-ALERT] (...)`）— `commit_attempts > Phase3_max`、`staged_claim_orphan_count > 0`、或 `final_status='finalizing'`。
 - **严重告警**（主题 `[PENDING-PAUSE] (...)`，ADR-006 之前为 `[PENDING-ROLLBACK-AUTO]`）— `pending_residual_count > 0`、`derived_recompute_drift > 0`、`cleanup_path_mismatch_count > 0`、或 `stats_read_error=true`。同时触发下方的[告警 + 暂停](#告警--暂停publish-configyml-adr-006-pr-d)。
 
 当 [`apps/cli/db/pending_health.py`](../../../../apps/cli/db/pending_health.py) 生成了 `reports/D1/pending_health_24h.json` 时，**健康快照**块跟随在每 session 表后面。DailyIngestion 和 AdHocIngestion 都在 `Run Email Notification` 之前调用此聚合器，使快照覆盖过去 24 小时的 pending session 以及过期定时任务的 resume 成功/失败。
@@ -627,10 +629,10 @@ pipeline_paused_reason: 'DailyIngestion run 12345: pending_residual_count=2 sess
 
 | 症状 | 查找内容 | 修复方法 |
 |---|---|---|
-| 邮件主题仅有 `[PENDING-ALERT]` | 正文中的 `commit_attempts`、ratio 或 finalizing 标志 | 检查 `reports/D1/d1_drift.jsonl`；通常是暂时性的（Worker 租约超时）。无自动操作。 |
+| 邮件主题仅有 `[PENDING-ALERT]` | 正文中的 `commit_attempts`、`staged_claim_orphan_count` 或 finalizing 标志 | 检查 `reports/D1/d1_drift.jsonl`；通常是暂时性的（Worker 租约超时）。无自动操作。 |
 | 邮件主题为 `[PENDING-PAUSE]`（ADR-006 之前为 `[PENDING-ROLLBACK-AUTO]`） | `pending_residual_count`、`derived_recompute_drift`、`cleanup_path_mismatch_count`、`stats_read_error` | Pipeline 已通过 `.publish-config.yml` 中的 `pipeline_paused_until` 暂停 24 小时。调查 `reports/D1/d1_drift.jsonl` 中的根因，修复后从 `.publish-config.yml` 删除 pause marker（或 `git revert` 自动提交）。让 marker 过期但不修根因只会让下次运行再次触发同一告警。 |
 | StaleSessionCleanup 报告 session 为 `needs_manual_review` | 超过 `--max-age-hours` 的 `finalizing` pending session。定时任务**刻意不**恢复这类 session：恢复会把一份 ≥48 小时前的 payload 重放到正式表上，可能覆盖更晚的 run 已重爬的行 | 先检查冲突（见上方 `pending_residual_count > 0` 那一行），再逐个手动恢复：`python3 -m apps.cli.db.commit_session --session-id <id> --shadow-audit --log-level DEBUG`。不要图省事去 dispatch StaleSessionCleanup 并勾选 `apply` —— 它没有 session id 输入，会一次性恢复所有符合条件的过期 session（只有定时任务会传 `--no-resume-finalizing`），把你没做过冲突检查的那些一并重放。如果 3 次尝试仍失败，停下来调查：rollback CLI 无法放弃 `finalizing` session —— `python3 -m apps.cli.db.rollback --session-id <id> --no-auto-resume-finalizing --apply` 只会拒绝它（列入 `failed_sessions`，退出码 `2`），session 仍保持 `finalizing`。 |
-| `rollback_summary` 记录中 `movie_claim_rollback_failures` 非空 | Rollback CLI 无法连接到 MovieClaim coordinator | 检查 coordinator 健康状态；每日 StaleSessionCleanup 孤立清扫（UTC 02:00，清理超过 6 小时的暂存）会对账。 |
+| MovieClaim 回滚失败（`rollback-log` artifact 中的 `MovieClaim rollback gave up for session=…` ERROR 行；本地运行时为 `rollback_summary` 记录中 `movie_claim_rollback_failures` 非空 —— CI 不保留该记录） | Rollback CLI 无法连接到 MovieClaim coordinator | 检查 coordinator 健康状态；每日 StaleSessionCleanup 孤立清扫（UTC 02:00，清理超过 6 小时的暂存）会对账。 |
 | 已提交 session 上 `pending_residual_count > 0` | 无法确认已应用的写入 —— **只能 drain，绝不能删** | ⚠ 绝对不要清除这些行。手动 `DELETE` 和对 `committed` session 调用 `db_commit_session_history` 走的都是 committed 分支，会删除 `ApplyState IN ('pending','applied')` 的行而**不做任何应用** —— 如果这些写入确实没落地，删除即不可恢复。正确做法是恢复：`UPDATE ReportSessions SET Status='finalizing', CommittedAt=NULL WHERE Id=? AND Status='committed'`，然后执行 `python3 -m apps.cli.db.commit_session --session-id <id> --no-claim-commit`。**每次只用 `--session-id` 恢复一个 session** —— 不要改用手动 dispatch StaleSessionCleanup：该 workflow 没有 session id 输入，勾选 `apply` 会恢复**所有**符合条件的过期 session，把你没检查过的那些一并重放。**`pending_residual_count` 不能告诉你的两件事。**（1）它不能证明写入从未落地：`_commit_session_bulk` 先在一个批次里 UPSERT 正式表，之后才在另一个批次里标记 `ApplyState='applied'`，两者之间失败就会留下「数据已应用、行仍为 `'pending'`」的状态。`'pending'` 的含义是**未确认**，这正是不能删除的原因 —— 但 drain 是一次**重放**，对已应用的行会用旧 payload 重新 UPSERT，覆盖 `SessionId`、`DateTimeVisited`、演员字段以及种子的 `MagnetUri`/`Size`/`FileCount`/`ResolutionType`。（2）它只统计 `ApplyState='pending'`，而 drain 重放的范围更大 —— `_pending_distinct_hrefs` 从**两张** pending 表里取 `ApplyState IN ('pending','applied')`，因此 `applied` 残留也会被重新 UPSERT，drain 输出里的 `pending_marked_applied` 对应的是这个更大的集合，而不是 `pending_residual_count`。**drain 前的每一项检查都必须与 drain 自身的范围一致。** 对于隔了一两个 run 以上的 session，drain 前先查 drain 将要触及的行里是否有已被更晚 session 接管的：`SELECT COUNT(*) FROM (SELECT Href FROM PendingMovieHistoryWrites WHERE SessionId=? AND ApplyState IN ('pending','applied') UNION SELECT Href FROM PendingTorrentHistoryWrites WHERE SessionId=? AND ApplyState IN ('pending','applied')) p JOIN MovieHistory m ON m.Href=p.Href WHERE m.SessionId<>?`（三个参数都填同一个 session id）。把范围收窄到单张表、或只查 `ApplyState='pending'`，都会返回假零值，直接把你送进那次会覆盖数据的 drain。不过正式表一侧只 JOIN `MovieHistory` **是**足够的：`TorrentHistory` 没有 `Href` 列 —— 它挂在 `MovieHistoryId … REFERENCES MovieHistory(Id)` 上 —— 而 drain 对它触及的每个 `Href`（含只有种子的）都会无条件写 `MovieHistory.SessionId`，因此更晚的 session 无法在不改动该列的情况下接管种子。非零意味着重放会把这些行回退到本 session 的旧 payload —— 只有在可接受的前提下才继续 drain（重爬即可恢复），否则改为直接重爬受影响的 `Href`。**不要**用「pending 的 `Href` 是否存在于 `MovieHistory`」来做分类：该表按 `Href` 全局去重，重爬的影片本来就在表里，这个检查会给出「全部已应用」的假阴性。 |
 
 ---
@@ -649,10 +651,10 @@ pipeline_paused_reason: 'DailyIngestion run 12345: pending_residual_count=2 sess
    - 邮件正文显示 `final_status='failed'`，无严重告警。
 3. **Finalizing 失败** — 在 dev 工作流文件中，对 `Mark sessions as committed` 步骤的 Python 进程运行中途注入 `kill -9`（或临时猴子补丁 `db_finish_commit_session` 使其抛异常）。重新分发。预期结果：
    - `cleanup-on-failure` 发现 session 处于 `Status='finalizing'`，调度 `db_resume_finalizing_session`，驱动其到 `committed`。
-   - 邮件主题前缀 `[PENDING-ALERT]`（`commit_attempts=2`）；正文确认恢复成功。
-4. **强制软告警** — 以环境覆盖 `JAVDB_PENDING_BATCH_SIZE=1` 分发（强制每行 N 次 D1 调用）。预期结果：
-   - `d1_request_count_audit_baseline_ratio > 1.8` 触发 `[PENDING-ALERT]`。
-   - **无**暂停触发（软告警仅标注主题）。
+   - `rollback-log` 制品显示恢复过程（`mode='resume_commit'`）。其验证记录（`commit_attempts=2`）只写入 `cleanup-on-failure` runner 上的 `reports/D1/d1_drift.jsonl`；`email-notification` 不等待该 job，因此本次运行的邮件不会显示它。
+4. **软告警不触发暂停** — 在本地检查（无需运行工作流）：`pytest tests/unit/test_email_notification_p0.py -k resume_commit_attempts`。预期结果：
+   - `commit_attempts=2 > Phase3_max (1)` 产生一条 `soft` 告警（`[PENDING-ALERT]`）。
+   - `has_critical` 为 false，因此**不**写入暂停标记（软告警仅标注主题）。
 5. **强制严重告警（ADR-006 暂停路径）** — 在 `dev` 上临时猴子补丁 `_commit_one_movie` 写入错误的 `PerfectMatchIndicator`，确保 `JAVDB_PENDING_SHADOW_AUDIT=1`。重新分发。预期结果：
    - 邮件主题前缀 `[PENDING-PAUSE]`。
    - `.publish-config.yml` 通过邮件任务的 `Alert + pause on critical pending alert (ADR-006)` 步骤获得 `pipeline_paused_until` 块。

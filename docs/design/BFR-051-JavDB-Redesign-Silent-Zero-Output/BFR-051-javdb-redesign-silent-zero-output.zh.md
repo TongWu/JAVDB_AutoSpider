@@ -76,13 +76,13 @@
      ```
   2. 对 `javdb-history` 执行 `2026_11_20_delete_ed2k_torrent_history.sql`。
   3. 把导出结果写成 `<href>\t<video_code>` 格式的行，运行 `python3 -m apps.cli.spider --href-file <文件>`，再照常上传。在 GitHub Actions 中，可手动触发 `DailyIngestion`，把这些成对条目填入 `href_list`，并设 `enable_dedup=false`、`enable_redownload=false`。这样会从真正的磁链里重新选出被清掉的类别。这一步不要开去重：目的只是恢复被清掉的类别，而不是替换已有目录。
-  4. 检查这次运行的上传器日志中的 `Failed to add torrent` / `Error adding torrent` 行。上传器会撤下被拒绝添加的待提交行（见下文对应事项），但这只是尽力而为：在该改动之前的运行中，或运行日志出现 `Could not unstage history` 时，被拒绝的磁链仍会被记为已下载并阻止该类别重试，需按下列步骤清理。
+  4. 检查这次运行的上传器日志中的 `Failed to add torrent` / `Error adding torrent` 行。上传器会撤下被拒绝添加的待提交行（见下文对应事项）；自 BFR-052 后续修复起，撤下失败的行会交给 session 提交重试，重试仍失败则拒绝提交。只有在这些改动之前的运行中，被拒绝的磁链才会被记为已下载并阻止该类别重试，需按下列步骤清理。
      - 日志行只有标题 `<video_code> [<label>]`。磁链从这次运行写出的 CSV 中取：找到该 `video_code` 的行，标签 `Hacked+Subtitle` / `Hacked-NoSubtitle` / `Subtitle` / `NoSubtitle` 分别对应列 `hacked_subtitle` / `hacked_no_subtitle` / `subtitle` / `no_subtitle`。
      - 只删除这一行：`DELETE FROM TorrentHistory WHERE MagnetUri = '<CSV 中的磁链>';`。
      - 对这些影片重复第 3–4 步，直到某次运行的日志中不再有被拒绝的添加。重试后仍被拒绝的影片记入本 BFR 中明确的未恢复清单，不要无限重试。
      - 最后把运行日志与导出清单对照：每部影片都应被处理、带原因被跳过，或在未恢复清单中。
 - [x] 让去重删除等到替代种子真正被 qBittorrent 接受之后再执行（#331：只有 `AcquisitionOutcome` 显示 qB 在检测之后已接受替代种子，执行器才会删除爬虫产生的去重记录）。
-- [x] 只为 qBittorrent 已接受的种子提交 `TorrentHistory`：添加循环结束后，上传器会删除本会话中整轮都未被接受的磁链对应的 `PendingTorrentHistoryWrites` 行，提交时就不会再把它记为已下载。这一步是尽力而为；出现 `Could not unstage history` 警告时仍需执行第 4 步。
+- [x] 只为 qBittorrent 已接受的种子提交 `TorrentHistory`：添加循环结束后，上传器会删除本会话中整轮都未被接受的磁链对应的 `PendingTorrentHistoryWrites` 行，提交时就不会再把它记为已下载。撤下失败（`Could not unstage history`）的行会写入 `reports/D1/unstage_retry/<session_id>.json`，由 session 提交在 drain 之前重试；重试仍失败时提交会失败，而不会把该磁链记为已下载（BFR-052）。
 - [x] 运行回填批次（`DailyIngestion`，`backfill_after_id=0`，每批 300 部），直到摘要显示已无剩余。
   - 2026-11-21 完成，共 8 次运行。第一次只读入了 300 部中的 109 部（`VideoCode` 为空，见副作用）。
   - 修复"VideoCode 为空"后，从 `backfill_after_id=0` 跑了 7 批，覆盖其余 1,845 部。

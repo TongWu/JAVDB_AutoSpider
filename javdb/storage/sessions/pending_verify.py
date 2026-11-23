@@ -21,12 +21,8 @@ F_HREFS_PROCESSED = "hrefs_processed"
 F_TORRENTS_UPSERTED = "torrents_upserted"
 F_TORRENTS_DELETED = "torrents_deleted"
 F_MOVIES_UPSERTED = "movies_upserted"
-F_WORKER_STAGE_ROLLBACK_FAILED = "worker_stage_rollback_failed"
 F_CLEANUP_PATH_MISMATCH_COUNT = "cleanup_path_mismatch_count"
 F_STAGED_CLAIM_ORPHAN_COUNT = "staged_claim_orphan_count"
-F_D1_REQUEST_COUNT_AUDIT_BASELINE_RATIO = (
-    "d1_request_count_audit_baseline_ratio"
-)
 F_SHADOW_AUDIT_ENABLED = "shadow_audit_enabled"
 F_DERIVED_RECOMPUTE_DRIFT = "derived_recompute_drift"
 F_DERIVED_DRIFT_SAMPLES = "derived_drift_samples"
@@ -61,7 +57,6 @@ def build_pending_verify_record(
     shadow_audit_enabled: bool = False,
     shadow_audit_result: Optional[Mapping[str, Any]] = None,
     rollback_extras: Optional[Mapping[str, Any]] = None,
-    worker_stage_rollback_failed: int = 0,
     stats_read_error: bool = False,
 ) -> Dict[str, Any]:
     """Build a ``pending_session_verify`` record without writing it.
@@ -97,9 +92,6 @@ def build_pending_verify_record(
         F_TORRENTS_UPSERTED: _int_value(drain.get("torrents_upserted")),
         F_TORRENTS_DELETED: _int_value(drain.get("torrents_deleted")),
         F_MOVIES_UPSERTED: _int_value(drain.get("movies_upserted")),
-        F_WORKER_STAGE_ROLLBACK_FAILED: _int_value(
-            worker_stage_rollback_failed,
-        ),
         F_STATS_READ_ERROR: bool(stats_read_error),
         F_SHADOW_AUDIT_ENABLED: bool(shadow_audit_enabled),
     }

@@ -149,7 +149,7 @@ Re-run `python3 -m apps.cli.login` when:
 
 ### GitHub Actions
 
-The `DailyIngestion.yml` and `AdHocIngestion.yml` workflows include a login step that refreshes the session cookie automatically before each run.
+The `DailyIngestion.yml` and `AdHocIngestion.yml` workflows have no separate login step. The spider logs in on demand when a page hits the login wall, and shares the cookie with other runners through the Proxy Coordinator (see below).
 
 ## Sharing Login With CI Runners
 
@@ -206,3 +206,8 @@ If auto login fails, extract the cookie manually:
 - Verify cookie was updated in `config.py`
 - Use the same proxy/network for login and spider
 - Try logging in again
+
+**Ad-hoc run (`--url`) fails with `ADHOC SPIDER FAILED`:**
+- The spider could not refresh the login for an index page, so it stopped with exit code 1 instead of writing a partial or empty CSV. This applies to both sequential and parallel (proxy pool) mode.
+- In parallel (proxy pool) mode only, it also stops early when the cross-runner login cooldown is active and no other runner is logging in.
+- Refresh the session (`python3 -m apps.cli.login`) or fix the captcha solver, then re-run.

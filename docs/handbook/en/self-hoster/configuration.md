@@ -63,7 +63,7 @@ Controls how the uploader connects to the qBittorrent Web UI and adds torrents.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `TORRENT_CATEGORY` | `str` | `'JavDB'` | Category assigned to torrents added in daily mode. |
+| `TORRENT_CATEGORY` | `str` | `'Daily Ingestion'` | Category assigned to torrents added in daily mode. |
 | `TORRENT_CATEGORY_ADHOC` | `str` | `'Ad Hoc'` | Category assigned to torrents added in ad-hoc mode. |
 | `TORRENT_SAVE_PATH` | `str` | `''` | Custom download save path. Leave empty to use the qBittorrent default. |
 | `AUTO_START` | `bool` | `True` | Start torrents immediately after adding. Set to `False` to add in paused state. |
@@ -306,7 +306,7 @@ Controls page range and filtering thresholds for the scraping phases.
 | `PAGE_END` | `int` | `10` | Last page number to scrape (inclusive). In daily mode this is a **floor**, not a ceiling — see `PAGE_SCAN_DYNAMIC`. |
 | `PAGE_SCAN_DYNAMIC` | `bool` | `True` | Keep scanning past `PAGE_END` while pages still carry today/yesterday new-torrent badges, so a heavy day is not truncated ([ADR-057](https://github.com/TongWu/JAVDB_AutoSpider_CICD/blob/main/docs/design/ADR-057-Dynamic-Daily-Index-Pagination/ADR-057-dynamic-daily-index-pagination.md)). Set `False` for a plain fixed range. Inert for ad-hoc URLs, `--all`, `--ignore-release-date` and `IGNORE_RELEASE_DATE_FILTER`. |
 | `PAGE_SCAN_MAX` | `int` | `30` | Hard ceiling for the dynamic scan. Reaching it logs a warning, because the day's new torrents may have been cut short. |
-| `PAGE_SCAN_STOP_AFTER` | `int` | `2` | How many consecutive pages with no new-torrent badges end the scan. Pages that fail to load don't count as empty, but the same number of consecutive unreadable pages also ends it. |
+| `PAGE_SCAN_STOP_AFTER` | `int` | `2` | How many consecutive pages with no new-torrent badges end the scan. Pages that fail to load don't count as empty, but the same number of consecutive unreadable pages also ends it. In daily mode any page left unreadable fails the run (BFR-052). |
 | `PHASE2_MIN_RATE` | `float` | `4.0` | Minimum user rating for a movie to qualify in Phase 2 (high-rated non-subtitle entries). |
 | `PHASE2_MIN_COMMENTS` | `int` | `100` | Minimum comment count for a movie to qualify in Phase 2. |
 | `DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST` | `list[str]` | `['western_studio_date']` | Daily-only family blacklist applied after index parsing and sentinel accounting. The parser still recognizes these families, and ad-hoc ingestion bypasses this blacklist. In GitHub Actions, set repo Variable `DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST_JSON` to a JSON array such as `[]` to opt out of the static default. |
@@ -470,12 +470,28 @@ Configuration for the PikPak cloud download bridge. The bridge reads magnet
 links from qBittorrent and submits them as offline downloads to PikPak.
 
 A qBittorrent torrent (and its files) is deleted only after PikPak reports the
-offline task complete. Until then the torrent is paused and recorded in
-`PikpakHistory` as `submitted`; each later bridge run re-checks it — complete →
+offline task complete. Every accepted task is first recorded in `PikpakHistory`
+as `submitted` (with the task id), before anything is paused or deleted in
+qBittorrent. Until the task completes the torrent stays paused; each later bridge run re-checks it — complete →
 delete from qBittorrent and mark `success`, failed → resume the torrent and mark
 `failed`. A task still not complete 7 days after submission is treated as failed
 (torrent resumed). Any failed submission also resumes the torrent, so nothing is
 left paused without a pending PikPak task.
+
+Once the qBittorrent copy is deleted, the torrent's `AcquisitionOutcome` row
+becomes `offloaded` (not `completed`). A PikPak-only copy does not release a
+pending dedup purge: the old GDrive folder is purged only once the replacement
+appears in the rclone inventory (and is confirmed on the remote). Until the
+D1 migration `2026_11_22_acquisition_outcome_offloaded_state.sql` is applied,
+D1 rejects `offloaded`; the bridge then revokes the row's completion instead
+(clears `completed_at`; a `completed` row becomes `failed`). Only a failed
+revoke fails the bridge (exit 1). If both writes fail (e.g. D1 unreachable),
+the purge gate still ignores the row: a torrent whose latest `PikpakHistory`
+row is `submitted` or `success`, or that ever reached `success` (its qB copy
+was deleted), never counts as a completed replacement. This
+backstop only sees `PikpakHistory` rows visible in D1: in non-strict dual mode a
+`submitted` row that reached only SQLite is not covered (dual mode is for
+migration validation, not for real purges).
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
@@ -496,7 +512,7 @@ Settings for Google Drive inventory scanning and duplicate file cleanup.
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `RCLONE_CONFIG_BASE64` | `str` | `''` | Base64-encoded `rclone.conf` content. Generate with: `base64 -w0 ~/.config/rclone/rclone.conf`. |
-| `RCLONE_FOLDER_PATH` | `str` | `'gdrive:/...'` | Remote root path in `remote:path` format, e.g. `'gdrive:/Movies/JAV-Sync'` or `'gdrive:'` for the remote root. |
+| `RCLONE_FOLDER_PATH` | `str` | `'gdrive:/...'` | Library root in `remote:path` format, e.g. `'gdrive:/Movies/JAV-Sync'`. A folder is required: unset or a bare `'gdrive:'` is rejected. When `--root-path` is passed (WeeklyDedup / RcloneManager `root_path`), it must name the same remote and folder (slashes ignored), or the run exits 1. The purge executors (`--execute`, inventory purge) exit 1 before purging anything when this folder is missing on the remote. WeeklyDedup and RcloneManager use this variable when `root_path` is left empty (the default). |
 
 ### Dedup
 

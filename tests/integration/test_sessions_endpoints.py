@@ -246,7 +246,7 @@ def test_commit_runtime_error_returns_commit_failed(
 def test_rollback_dry_run_returns_plan(admin_client, seeded_session_id):
     r = admin_client.post(
         f"/api/sessions/{seeded_session_id}/rollback",
-        json={"dry_run": True, "include_pending": True, "restore_from_audit": True},
+        json={"dry_run": True, "include_pending": True},
     )
     assert r.status_code == 200
     body = r.json()
@@ -257,7 +257,7 @@ def test_rollback_dry_run_returns_plan(admin_client, seeded_session_id):
 def test_rollback_requires_admin(readonly_client):
     r = readonly_client.post(
         "/api/sessions/any-id/rollback",
-        json={"dry_run": True, "include_pending": False, "restore_from_audit": True},
+        json={"dry_run": True, "include_pending": False},
     )
     assert r.status_code in (401, 403)
 
@@ -265,6 +265,6 @@ def test_rollback_requires_admin(readonly_client):
 def test_rollback_unknown_session_404(admin_client):
     r = admin_client.post(
         "/api/sessions/nonexistent/rollback",
-        json={"dry_run": True, "include_pending": False, "restore_from_audit": True},
+        json={"dry_run": True, "include_pending": False},
     )
     assert r.status_code == 404

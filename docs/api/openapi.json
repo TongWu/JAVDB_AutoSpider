@@ -95,6 +95,10 @@
             "title": "Failed",
             "type": "integer"
           },
+          "offloaded": {
+            "title": "Offloaded",
+            "type": "integer"
+          },
           "queued": {
             "title": "Queued",
             "type": "integer"
@@ -114,6 +118,7 @@
           "completed",
           "stalled",
           "failed",
+          "offloaded",
           "total"
         ],
         "title": "AcquisitionSummary",

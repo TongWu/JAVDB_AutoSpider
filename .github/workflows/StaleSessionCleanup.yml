@@ -6,15 +6,15 @@ name: Stale Session Cleanup
 # of writing rows but before its cleanup-on-failure step ran.
 #
 # Ingestion Perfect Rollback (Phase 3) dispatch (per-session):
-#   in_progress (audit or pending) → DB-side rollback through
+#   in_progress                    → DB-side rollback through
 #     :func:`db_rollback_session`, FailureReason='stale_timeout'.
 #   finalizing  (pending only)     → :func:`db_resume_finalizing_session`
 #     drives the half-applied session to ``committed``.  This branch
 #     is critical: rolling back a finalizing session would lose every
 #     UPSERT that already landed in MovieHistory / TorrentHistory.
-# An audit-mode session in ``finalizing`` is not expected (audit only
-# uses in_progress / committed / failed); the CLI refuses to act and
-# logs ``audit_finalizing_unexpected`` so an operator investigates.
+# A ``finalizing`` session with a non-pending WriteMode is not expected;
+# the CLI refuses to act and logs ``audit_finalizing_unexpected`` so an
+# operator investigates.
 #
 # The first run after merging this workflow MUST be invoked with
 # `apply=false` so the operator can review the dry-run output before
@@ -78,7 +78,7 @@ on:
           - 'self-hosted'
 
 # Serialize so two cron invocations (e.g. retry within retry) don't
-# clobber each other's audit state.
+# clobber each other's session state.
 concurrency:
   group: stale-session-cleanup
   cancel-in-progress: false

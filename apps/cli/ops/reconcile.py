@@ -16,7 +16,7 @@ from javdb.infra.config import cfg
 from javdb.infra.logging import log_section, log_summary_block, setup_logging
 from javdb.ops.reconcile.media_config import parse_media_servers
 from javdb.ops.reconcile.models import ConsumptionOptions, OwnershipOptions, ReconcileOptions
-from javdb.ops.reconcile.service import run, run_consumption, run_ownership
+from javdb.ops.reconcile.service import reset_live_failed, run, run_consumption, run_ownership
 
 logger = logging.getLogger(__name__)
 
@@ -30,18 +30,6 @@ def _default_stalled_after_days() -> int:
         logger.warning("Invalid RECONCILE_STALLED_DAYS; falling back to 7")
         return 7
     return value
-
-
-def _default_categories() -> tuple[str, ...]:
-    categories = []
-    for value in (
-        cfg("TORRENT_CATEGORY", "JavDB"),
-        cfg("TORRENT_CATEGORY_ADHOC", "Ad Hoc"),
-    ):
-        category = str(value or "").strip()
-        if category and category not in categories:
-            categories.append(category)
-    return tuple(categories or ("JavDB", "Ad Hoc"))
 
 
 def _positive_int(value: str) -> int:
@@ -73,8 +61,8 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="categories",
         default=None,
         help=(
-            "qB category to scan (repeatable). Default: TORRENT_CATEGORY and "
-            "TORRENT_CATEGORY_ADHOC from config.py"
+            "qB category to scan (repeatable); disables absent-state inference. "
+            "Default: all categories on each qB instance"
         ),
     )
     parser.add_argument(
@@ -99,13 +87,45 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("acquisition", "ownership", "consumption", "all"),
         help="Which reconcile pass to run. Default: all (acquisition then ownership then consumption).",
     )
+    parser.add_argument(
+        "--repair-failed-live",
+        action="store_true",
+        help=(
+            "One-off repair: report 'failed' outcomes whose hash is live in qB "
+            "(any category); with --apply, reset them to 'stalled'. Runs no "
+            "reconcile pass. Dry run unless --apply."
+        ),
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="With --repair-failed-live: write the reset (default: count only).",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        args = _build_parser().parse_args(argv)
+        parser = _build_parser()
+        args = parser.parse_args(argv)
+        if args.apply and not args.repair_failed_live:
+            parser.error("--apply requires --repair-failed-live")
+        if args.apply and args.dry_run:
+            parser.error("--apply cannot be combined with --dry-run")
         setup_logging(log_level=args.log_level)
+
+        if args.repair_failed_live:
+            repair = reset_live_failed(apply=args.apply)
+            if args.json_output:
+                print(json.dumps({"repair_failed_live": repair}, ensure_ascii=False))
+            else:
+                log_summary_block(logger, "Repair Failed-But-Live Outcomes", {
+                    "Mode": "apply" if args.apply else "dry-run",
+                    "Failed rows live in qB": repair["failed_live"],
+                    "Reset to stalled": repair["reset"],
+                    "Errors": len(repair["errors"]),
+                })
+            return 2 if repair["errors"] else 0
 
         acquisition_result = None
         ownership_result = None
@@ -117,14 +137,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.stalled_after_days is not None
                 else _default_stalled_after_days()
             )
-            categories = (
-                tuple(args.categories)
-                if args.categories is not None
-                else _default_categories()
-            )
             options = ReconcileOptions(
                 sources=tuple(args.sources or ("qb",)),
-                categories=categories,
+                # None makes qB return every category (see ReconcileOptions).
+                categories=tuple(args.categories or (None,)),
                 stalled_after_days=stalled_after_days,
                 dry_run=args.dry_run,
                 infer_absent=args.categories is None,

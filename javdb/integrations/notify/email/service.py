@@ -58,8 +58,10 @@ from javdb.integrations.notify.email.log_analysis import (
     analyze_pipeline_log,
     analyze_spider_log,
     analyze_uploader_log,
+    check_optional_step_failures,
     check_workflow_job_status,
     extract_dedup_statistics,
+    extract_index_warnings,
     extract_pikpak_statistics,
     extract_spider_statistics,
     extract_uploader_statistics,
@@ -216,6 +218,7 @@ def _build_notify_summary(
     show_spider: bool,
     show_uploader: bool,
     show_pikpak: bool,
+    degraded_steps=(),
 ) -> str:
     """Compact plaintext digest for secondary notify backends (ADR-039 D4).
 
@@ -229,6 +232,9 @@ def _build_notify_summary(
         lines.append("Critical errors:")
         for err in list(pipeline_errors)[:5]:
             lines.append(f"  • {err}")
+    elif degraded_steps:
+        lines.append("Optional steps failed:")
+        lines.extend(f"  • {step}" for step in degraded_steps)
     if show_spider and spider_stats:
         overall = spider_stats.get("overall", {})
         lines.append(
@@ -283,6 +289,8 @@ def run_email_notification(
     # First, check workflow job status (for GitHub Actions)
     # This catches failures that don't produce log files (e.g., health-check failure)
     has_job_failure, failed_jobs = check_workflow_job_status()
+    # Optional continue-on-error steps (qB file filter, dedup executor).
+    degraded_steps = check_optional_step_failures()
 
     # Analyze logs for critical errors
     # Each analyze function returns: (is_critical_error, error_message, log_exists)
@@ -331,6 +339,9 @@ def run_email_notification(
 
     # Determine if we have critical errors (from logs OR from workflow job status)
     has_critical_errors = len(pipeline_errors) > 0 or has_job_failure
+    if has_critical_errors:
+        # Already FAILED; still list the optional-step failures.
+        pipeline_errors.extend(degraded_steps)
 
     # Stats come from whichever backend actually received THIS run's writes —
     # see _load_run_stats for the sqlite/dual vs d1 rule.
@@ -377,6 +388,8 @@ def run_email_notification(
         logger.info("Spider stats loaded from %s", _stats_backend_label)
     else:
         spider_stats = extract_spider_statistics(SPIDER_LOG_FILE) if spider_log_exists else None
+    if spider_stats is not None and spider_log_exists:
+        spider_stats['index_warnings'] = extract_index_warnings(SPIDER_LOG_FILE)
 
     if _db_uploader_stats:
         uploader_stats = {
@@ -593,7 +606,22 @@ def run_email_notification(
             pending_alerts=pending_alerts,
             health_snapshot_path=health_snapshot_path,
         )
-        subject = f'{pending_prefix}✓ SUCCESS - JavDB {mode_display} Report {today_str}{adhoc_subject_suffix}'
+        verdict = '⚠ DEGRADED' if degraded_steps else '✓ SUCCESS'
+        subject = f'{pending_prefix}{verdict} - JavDB {mode_display} Report {today_str}{adhoc_subject_suffix}'
+        if degraded_steps:
+            degraded_details = "\n".join(f"  • {step}" for step in degraded_steps)
+            body = f"""
+═══════════════════════════════
+⚠️  PIPELINE DEGRADED ({mode_display})  ⚠️
+═══════════════════════════════
+
+Spider, upload and session commit succeeded, but optional steps failed:
+
+{degraded_details}
+
+Check the step logs of this run.
+
+{body}"""
     else:
         error_details = "\n".join([f"  • {error}" for error in pipeline_errors])
         stats_report = format_email_report(
@@ -762,6 +790,7 @@ Check attached logs for details.
     summary = _build_notify_summary(
         has_critical_errors=has_critical_errors,
         pipeline_errors=pipeline_errors,
+        degraded_steps=degraded_steps,
         spider_stats=final_spider_stats,
         uploader_stats=final_uploader_stats,
         pikpak_stats=final_pikpak_stats,

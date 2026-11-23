@@ -65,6 +65,11 @@ _POLL_INTERVAL_SEC = 3.0
 # park-then-dispatch-then-park does not pay the thread spawn cost twice.
 _POLL_IDLE_ITERATIONS_BEFORE_EXIT = 5
 _POLL_MAX_CONSECUTIVE_GET_STATE_FAILURES = 3
+# Polls with no new DO version after which parked tasks are re-dispatched
+# even while ``has_active_lease`` is still True: one lease TTL.  Covers a
+# holder that crashed (its lease must have expired by then) without relying
+# on the DO to report an expired lease as inactive; ``acquire_lease`` decides.
+_POLL_STALE_LEASE_TICKS = int(_DO_LEASE_TTL_MS / 1000 / _POLL_INTERVAL_SEC)
 
 
 from javdb.spider.fetch.utils import (  # noqa: E402
@@ -196,10 +201,9 @@ class LoginCoordinator:
         # pool is in cooldown after repeated failures crossed the
         # Worker-side ``LOGIN_COOLDOWN_THRESHOLD`` inside
         # ``LOGIN_COOLDOWN_WINDOW_SEC``.  When non-zero and in the future,
-        # this coordinator parks all ``LoginRequired`` tasks instead of
-        # attempting another login — the poller resumes dispatching once
-        # the cooldown expires (or another runner publishes a fresh
-        # cookie, whichever happens first).  ``0`` means "no cooldown".
+        # this coordinator attempts no login: a ``LoginRequired`` task is
+        # parked only while a peer holds the lease, otherwise it is failed
+        # as login-exhausted (BFR-052).  ``0`` means "no cooldown".
         # Always read/written under ``self._lock``.
         self._cooldown_until_ms: int = 0
 
@@ -233,7 +237,7 @@ class LoginCoordinator:
 
     # -- DO lease / park / poll helpers ------------------------------------
 
-    def _try_acquire_login_lease(self, hint_proxy_name: str) -> bool:
+    def _try_acquire_login_lease(self, hint_proxy_name: str) -> Optional[bool]:
         """Try to take the cross-runtime re-login mutex.
 
         Returns:
@@ -242,14 +246,21 @@ class LoginCoordinator:
             already owns it via an idempotent renewal).
             ``False`` when another runner currently owns the lease;
             caller should park the task instead.
+            ``None`` when the P2-C cooldown is active, no other runner
+            holds the lease and the DO confirms no unadopted cookie: nobody
+            will publish a cookie before the cooldown lifts, so the
+            caller gives the task up (BFR-052).
 
         P2-C: even when ``acquired=True``, the response may carry
         ``cooldown_until_ms > server_time_ms`` after the cross-runner
         failure budget was exhausted within the rolling window.  In that
-        case we record the cooldown deadline, immediately release the
-        lease so other runners aren't blocked, and return ``False`` so
-        the caller parks its task — the poller will replay parked tasks
-        once the cooldown expires.
+        case we record the cooldown deadline and immediately release the
+        lease so other runners aren't blocked.  If the lease was ours
+        (no peer logging in) we return ``None`` unless the DO already
+        holds a fresher cookie or its state cannot be read (then
+        ``False``: park, the poller adopts it or decides); if a peer
+        holds it we return ``False`` and the task waits for that peer's
+        outcome.
         """
         client = self._login_state_client()
         if client is None:
@@ -279,8 +290,7 @@ class LoginCoordinator:
             if previous != self._cooldown_until_ms:
                 logger.warning(
                     "P2-C login cooldown active (until=%d, recent=%d) — "
-                    "parking login task; daemon will not initiate another "
-                    "attempt before cooldown lifts",
+                    "no login attempt before cooldown lifts",
                     self._cooldown_until_ms,
                     result.recent_attempt_count,
                 )
@@ -293,6 +303,9 @@ class LoginCoordinator:
                     client.release_lease(self._holder_id())
                 except LoginStateUnavailable:
                     pass
+                # A peer may already have published a cookie we have not
+                # adopted yet: park so the poller injects it.
+                return False if self._peer_cookie_published(client) else None
             return False
         if result.acquired:
             return True
@@ -304,6 +317,24 @@ class LoginCoordinator:
             max(0, result.lease_expires_at - result.server_time_ms),
         )
         return False
+
+    def _peer_cookie_published(self, client) -> bool:
+        """True when the DO holds a cookie newer than our local version.
+
+        False when the state cannot be read: with the cooldown active and
+        the lease ours, the task fails fast (owner decision) rather than
+        parking on a DO we cannot read.
+        """
+        try:
+            snapshot = client.get_state()
+        except LoginStateUnavailable:
+            return False
+        local_version = self._login_state().current_login_state_version or 0
+        return (
+            type(snapshot.version) is int
+            and snapshot.version > local_version
+            and bool(snapshot.cookie)
+        )
 
     def _record_login_attempt(
         self,
@@ -441,9 +472,10 @@ class LoginCoordinator:
             logger.info("DO invalidated stale cookie (new version=%d)", result.current_version)
         else:
             # Stale view: someone else already published a fresher cookie
-            # while we were running this branch.  Pick it up via the
-            # poller on its next tick.
-            login_ctx.current_login_state_version = result.current_version
+            # while we were running this branch.  Keep our local version
+            # (the version of the cookie we actually hold) so the poller
+            # and ``_peer_cookie_published`` still see the newer one as
+            # unadopted and inject it.
             logger.info(
                 "DO invalidate no-op (current_version=%d > our %d) — "
                 "polling will pick up the fresher cookie",
@@ -461,7 +493,8 @@ class LoginCoordinator:
         Caller MUST hold :attr:`_lock`.  After this, the calling worker
         thread should ``return`` immediately — the parked task will be
         re-dispatched to ``login_queue`` by :meth:`_poll_login_state_loop`
-        as soon as another runner publishes a fresh cookie to the DO.
+        as soon as another runner publishes a fresh cookie to the DO, or
+        once the lease is free (or stale) with nothing new published.
         """
         self._pending_login_tasks.append((worker.proxy_name, task, login_queue))
         if self._poll_thread is None or not self._poll_thread.is_alive():
@@ -479,6 +512,22 @@ class LoginCoordinator:
                 "Started login-state poller (daemon) — %d task(s) parked",
                 len(self._pending_login_tasks),
             )
+
+    def _give_up_login_task(self, task, login_queue, proxy_name: str) -> None:
+        """Fail *task* as login-exhausted instead of parking it.
+
+        Used when the P2-C cooldown is active and no peer holds the lease:
+        waiting would only stall the run until the cooldown lifts and the
+        same failing login runs again.  Caller MUST hold :attr:`_lock`.
+        """
+        logger.warning(
+            "%s P2-C login cooldown active and no runner is logging in — "
+            "treating task as login failure",
+            _task_worker_ctx(task.entry_index, proxy_name),
+        )
+        task.login_exhausted = True
+        task.failed_proxies.add(proxy_name)
+        requeue_front(login_queue, task)
 
     def stop_poller(self, *, timeout: float = 2.0) -> None:
         """Signal the background login-state poller to exit and join it.
@@ -514,12 +563,19 @@ class LoginCoordinator:
         the cooldown to expire and re-dispatches parked tasks through the
         normal ``handle_login_required`` flow.
 
+        When the DO reports no new version and no active lease (the holder's
+        login failed, or it crashed and the lease expired), or no version
+        progress for :data:`_POLL_STALE_LEASE_TICKS` polls, parked tasks are
+        also re-dispatched through ``handle_login_required``: this runner then
+        takes the lease, re-parks behind a live peer, or gives up.
+
         Exits after a few consecutive idle ticks once the parked queue is
         empty so the runtime does not leak threads after a brief contention
         episode.  A future park will respawn the thread.
         """
         idle_iterations = 0
         consecutive_get_state_failures = 0
+        stale_ticks = 0
         while True:
             # Interruptible sleep: returns immediately when a stop is
             # requested so the daemon does not outlive its coordinator.
@@ -532,6 +588,7 @@ class LoginCoordinator:
             with self._lock:
                 if not self._pending_login_tasks:
                     idle_iterations += 1
+                    stale_ticks = 0
                     if idle_iterations >= _POLL_IDLE_ITERATIONS_BEFORE_EXIT:
                         # Drop the reference so the next park will spawn a
                         # fresh thread rather than racing against an exiting one.
@@ -645,7 +702,24 @@ class LoginCoordinator:
                 )
                 continue
             if snapshot.version <= current_version:
+                stale_ticks += 1
+                if snapshot.has_active_lease and stale_ticks < _POLL_STALE_LEASE_TICKS:
+                    continue
+                stale_ticks = 0
+                with self._lock:
+                    drained = list(self._pending_login_tasks)
+                    self._pending_login_tasks.clear()
+                for _proxy_name, task, login_queue in drained:
+                    requeue_front(login_queue, task)
+                if drained:
+                    logger.warning(
+                        "Login lease %s with no new cookie (version=%d) — "
+                        "re-dispatching %d parked task(s) to retry login",
+                        "held without progress" if snapshot.has_active_lease else "free",
+                        snapshot.version, len(drained),
+                    )
                 continue
+            stale_ticks = 0
             if not snapshot.proxy_name or not snapshot.cookie:
                 # Version advanced via an ``invalidate`` (cookie cleared),
                 # not a fresh ``publish`` — keep polling for the next
@@ -873,11 +947,11 @@ class LoginCoordinator:
 
         Returns ``(verified, new_cookie, parked)``:
 
-        - ``parked=True``: the lease is held by another runner OR the
-          P2-C cross-runner cooldown is active; ``task`` has been added
-          to :attr:`_pending_login_tasks` and the poller will
-          re-dispatch it (after the cooldown lifts or after another
-          runner publishes a fresh cookie, whichever happens first).
+        - ``parked=True``: the task has been taken care of.  Either the
+          lease is held by another runner and ``task`` was added to
+          :attr:`_pending_login_tasks` (the poller re-dispatches it), or
+          the P2-C cooldown is active with no peer logging in and ``task``
+          was failed as login-exhausted (:meth:`_give_up_login_task`).
           Caller MUST ``return`` from :meth:`handle_login_required`
           immediately and MUST NOT requeue the task or mark it as
           failed.
@@ -887,7 +961,11 @@ class LoginCoordinator:
           via ``record_attempt`` so the next acquire across all runners
           sees the up-to-date failure ratio.
         """
-        if not self._try_acquire_login_lease(worker.proxy_name):
+        acquired = self._try_acquire_login_lease(worker.proxy_name)
+        if acquired is None:
+            self._give_up_login_task(task, login_queue, worker.proxy_name)
+            return False, None, True
+        if not acquired:
             self._park_login_task(worker, task, login_queue)
             return False, None, True
         try:
@@ -918,7 +996,11 @@ class LoginCoordinator:
         and re-acquired with the correct ``target_proxy_name`` before
         publishing.
         """
-        if not self._try_acquire_login_lease(hint_proxy_name):
+        acquired = self._try_acquire_login_lease(hint_proxy_name)
+        if acquired is None:
+            self._give_up_login_task(task, login_queue, hint_proxy_name)
+            return None, True
+        if not acquired:
             self._park_login_task_for_unknown_target(task, login_queue, hint_proxy_name)
             return None, True
         try:
@@ -1044,6 +1126,16 @@ class LoginCoordinator:
                         self.logged_in_worker_id,
                     )
                     self.logged_in_worker_id = None
+                elif (
+                    getattr(task, "login_exhausted", False)
+                    and self._cooldown_until_ms > int(time.time() * 1000)
+                ):
+                    # P2-C give-up during a cooldown: routing back to the
+                    # logged-in worker would undo its failed_proxies entry and
+                    # bounce the task between queues until the cooldown ends.
+                    task.failed_proxies.add(worker.proxy_name)
+                    requeue_front(task_queue, task)
+                    return
                 else:
                     logged_in_proxy = logged_in_worker.proxy_name
                     task.failed_proxies.discard(logged_in_proxy)
@@ -1071,6 +1163,7 @@ class LoginCoordinator:
                 self.logged_in_worker_id = None
                 login_ctx.refreshed_session_cookie = None
                 login_ctx.logged_in_proxy_name = None
+                task.login_exhausted = True
                 task.failed_proxies.add(worker.proxy_name)
                 requeue_front(task_queue, task)
                 return
@@ -1203,6 +1296,7 @@ class LoginCoordinator:
                         return
 
                 # Exhausted — normal proxy failure path
+                task.login_exhausted = True
                 task.failed_proxies.add(worker.proxy_name)
                 requeue_front(task_queue, task)
                 return
@@ -1210,9 +1304,12 @@ class LoginCoordinator:
             # -- No logged-in worker yet — try to become one ---------------
 
             # Honour LOGIN_PROXY_NAME delegation if that proxy still viable
+            # Skipped during a P2-C cooldown: give-ups never raise the LP's
+            # attempt count, so delegating would bounce the task forever.
             if (
                 self._login_proxy_name
                 and worker.proxy_name != self._login_proxy_name
+                and self._cooldown_until_ms <= int(time.time() * 1000)
             ):
                 lp_attempts = login_ctx.login_attempts_per_proxy.get(
                     self._login_proxy_name, 0,
@@ -1278,5 +1375,6 @@ class LoginCoordinator:
                 _task_worker_ctx(task.entry_index, worker.proxy_name),
                 video_code,
             )
+            task.login_exhausted = True
             task.failed_proxies.add(worker.proxy_name)
             requeue_front(task_queue, task)

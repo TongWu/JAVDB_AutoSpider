@@ -329,6 +329,13 @@ class TestHasCompleteSubtitles:
         result = has_complete_subtitles('/v/ABC-123', None)
         assert result is False
 
+    def test_stale_perfect_match_flag_without_both_rows_is_not_complete(self):
+        """A stored PerfectMatchIndicator without both 中字 rows is not complete."""
+        history_data = {
+            '/v/ABC-123': {'PerfectMatchIndicator': True, 'torrent_types': ['subtitle']}
+        }
+        assert has_complete_subtitles('/v/ABC-123', history_data) is False
+
 
 class TestShouldSkipRecentYesterdayRelease:
     """Test cases for should_skip_recent_yesterday_release function."""
@@ -342,14 +349,18 @@ class TestShouldSkipRecentYesterdayRelease:
         }
         assert should_skip_recent_yesterday_release('/v/ABC-123', history_data, True) is True
 
-    def test_yesterday_release_visited_yesterday_should_skip(self):
-        """Yesterday release + visited yesterday → skip."""
+    def test_yesterday_release_visited_yesterday_evening_should_not_skip(self):
+        """Yesterday release + visited yesterday at the 20:05 daily run → re-fetch.
+
+        A magnet added after that run still carries yesterday's badge today, so a
+        visit during yesterday must not suppress the movie (BFR-052 #3).
+        """
         from datetime import datetime, timedelta
-        yesterday = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S')
+        yesterday = (datetime.now() - timedelta(days=1)).replace(hour=20, minute=5).strftime('%Y-%m-%d %H:%M:%S')
         history_data = {
             '/v/ABC-123': {'last_visited_datetime': yesterday, 'update_datetime': yesterday, 'torrent_types': ['no_subtitle']}
         }
-        assert should_skip_recent_yesterday_release('/v/ABC-123', history_data, True) is True
+        assert should_skip_recent_yesterday_release('/v/ABC-123', history_data, True) is False
 
     def test_yesterday_release_old_visit_should_not_skip(self):
         """Yesterday release + visited 3 days ago → do not skip."""

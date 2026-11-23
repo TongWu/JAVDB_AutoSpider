@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, List
 
 from javdb.spider.contracts import category_to_indicators, is_uncensored_category
@@ -67,13 +67,14 @@ def get_missing_torrent_types(history_torrent_types: List[str], current_torrent_
 
 
 def has_complete_subtitles(href: str, history_data: dict) -> bool:
-    """Check if a movie already has both subtitle and hacked_subtitle in history."""
+    """Check if a movie already has both subtitle and hacked_subtitle in history.
+
+    Derived from the TorrentHistory rows (``torrent_types``) only; the stored
+    ``PerfectMatchIndicator`` flag can go stale after an out-of-band row delete.
+    """
     if not history_data or href not in history_data:
         return False
-    entry = history_data[href]
-    if entry.get('PerfectMatchIndicator'):
-        return True
-    torrent_types = entry.get('torrent_types', [])
+    torrent_types = history_data[href].get('torrent_types', [])
     return 'subtitle' in torrent_types and 'hacked_subtitle' in torrent_types
 
 
@@ -88,7 +89,11 @@ def _get_visited_datetime(entry: dict) -> str:
 
 
 def should_skip_recent_yesterday_release(href: str, history_data: dict, is_yesterday_release: bool) -> bool:
-    """Skip a movie if it was visited recently and is tagged as yesterday's release."""
+    """Skip a movie tagged as yesterday's release only if it was already visited today.
+
+    Only a visit after yesterday ended saw all of yesterday's magnets; a visit
+    during yesterday may predate a magnet added later that day.
+    """
     if not is_yesterday_release:
         return False
     if not history_data or href not in history_data:
@@ -96,7 +101,7 @@ def should_skip_recent_yesterday_release(href: str, history_data: dict, is_yeste
     visited_str = _get_visited_datetime(history_data[href])
     if not visited_str:
         return False
-    cutoff = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+    cutoff = datetime.now().strftime('%Y-%m-%d')
     return visited_str[:10] >= cutoff
 
 

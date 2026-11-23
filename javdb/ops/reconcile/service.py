@@ -61,16 +61,18 @@ def _validate_options(options: ReconcileOptions) -> list[str]:
     return errors
 
 
-def record_queued(torrent: dict, session_id: str | None, *, repo=None) -> None:
-    """Write a queued row for a torrent just added to qB.
+def record_queued(torrent: dict, session_id: str | None, *, repo=None) -> bool:
+    """Write a queued row for a torrent just added to qB; never raises.
 
-    This is best-effort enrichment: persistence failures are logged and never
-    raised, so acquisition outcome tracking cannot break uploaders.
+    The write also resets an earlier completion credential of the same hash,
+    so a failed write is handed to the session commit to retry (BFR-052, see
+    :mod:`javdb.storage.sessions.queued_retry`). Returns False only when the
+    row could neither be written nor handed off, so the caller can fail.
     """
     qb_hash = extract_hash_from_magnet(torrent.get("magnet", ""))
     if not qb_hash:
         logger.debug("record_queued: unparseable magnet, skipping")
-        return
+        return True
 
     now = utc_now_iso()
     record = AcquisitionOutcomeRecord(
@@ -86,9 +88,27 @@ def record_queued(torrent: dict, session_id: str | None, *, repo=None) -> None:
     )
     try:
         with _repo_ctx(repo) as r:
+            conn = getattr(r, "_conn", None)
+            failures_before = getattr(conn, "d1_failure_count", 0)
             r.upsert(record)
+            if getattr(conn, "d1_failure_count", 0) > failures_before:
+                raise RuntimeError("D1 rejected the queued-outcome write")
+        return True
     except Exception:
         logger.warning("record_queued: failed to persist queued outcome", exc_info=True)
+    if not session_id:
+        logger.error("record_queued: no session to hand %s off to", qb_hash)
+        return False
+    try:
+        from dataclasses import asdict
+        from javdb.storage.sessions.queued_retry import record_failed_queued
+        path = record_failed_queued(session_id, asdict(record))
+    except Exception:
+        logger.error("record_queued: could not hand %s off to the session commit",
+                     qb_hash, exc_info=True)
+        return False
+    logger.warning("record_queued: handed %s to the session commit: %s", qb_hash, path)
+    return True
 
 
 def apply_cleanup_completed(stats: dict, *, repo=None) -> ReconcileResult:
@@ -102,13 +122,18 @@ def apply_cleanup_completed(stats: dict, *, repo=None) -> ReconcileResult:
     with _repo_ctx(repo) as r:
         for qb_hash in hashes:
             try:
-                r.mark_state(
+                # Never regress an 'offloaded' row (terminal, no purge credential).
+                # 'in_library' stays writable: a replacement the landing pass
+                # promoted while queued gets its only completed_at from here.
+                if not r.mark_state(
                     qb_hash,
                     "completed",
                     completed_at=now,
                     last_seen_at=now,
                     state_changed_at=now,
-                )
+                    keep_states=("offloaded",),
+                ):
+                    continue
                 result.marked_completed += 1
             except Exception as exc:
                 logger.warning(
@@ -134,6 +159,42 @@ def apply_cleanup_completed(stats: dict, *, repo=None) -> ReconcileResult:
                     payload=_json.dumps({"completed_at": now}),
                 )
     return result
+
+
+def mark_offloaded(qb_hash: str, *, repo=None) -> bool:
+    """Mark a torrent moved to PikPak and deleted from qB as 'offloaded'.
+
+    Not a completion (no completed_at, no TorrentCompleted event): a PikPak-only
+    copy does not license a dedup purge. When the mark fails or does not land
+    (until the D1 'offloaded' migration is applied the CHECK rejects it),
+    revoke the row's completion credential instead. Returns False only when that also failed:
+    a surviving completion would then license a purge.
+    """
+    now = utc_now_iso()
+    try:
+        with _repo_ctx(repo) as r:
+            failures_before = getattr(r._conn, "d1_failure_count", 0)
+            r.mark_state(qb_hash, "offloaded", last_seen_at=now, state_changed_at=now)
+            # Non-strict dual mode only logs D1's CHECK rejection as drift; a failed
+            # D1 read falls back to SQLite, so the counter is checked as well as the row.
+            if getattr(r._conn, "d1_failure_count", 0) > failures_before:
+                raise RuntimeError("'offloaded' mark was rejected by D1")
+            row = r.get(qb_hash)
+            if row is None or row.state != "offloaded":
+                raise RuntimeError(f"'offloaded' did not land (read back {row and row.state!r})")
+        return True
+    except Exception:
+        logger.warning(
+            "mark_offloaded: 'offloaded' mark failed for %s; revoking its completion instead",
+            qb_hash, exc_info=True,
+        )
+    try:
+        with _repo_ctx(repo) as r:
+            r.revoke_completion(qb_hash, now)
+    except Exception:
+        logger.error("mark_offloaded: completion revoke failed for %s", qb_hash, exc_info=True)
+        return False
+    return True
 
 
 def _collect_qb_observations(client, categories, observations) -> None:
@@ -166,6 +227,44 @@ def _merge_observation(observations, observation) -> None:
     previous = observations.get(observation.qb_hash)
     if previous is None or observation.state == "completed":
         observations[observation.qb_hash] = observation
+
+
+# A row's own add lands within seconds of its queued_at (clock skew aside); a
+# re-add after a PikPak offload or a removal comes days later.
+_RE_ADD_MARGIN_HOURS = 12
+
+
+def _requeue_re_added(r, observations, now: str, result: ReconcileResult) -> None:
+    """Re-queue a 'completed' / 'in_library' row whose torrent qB re-added later (BFR-052).
+
+    The uploader's 'queued' write resets such a row on a re-add; if that write
+    and its hand-off were lost (e.g. with a failed run's runner), the older
+    completion would keep licensing a dedup purge. qB's ``added_on`` then
+    postdates the stored ``queued_at``: move ``queued_at`` up to it, so only a
+    completion of the re-added copy counts again.
+    """
+    for rec in r.list_credentialed(observations):
+        obs = observations[rec.qb_hash]
+        if not obs.added_on or not rec.queued_at:
+            continue
+        gap = _age_days(rec.queued_at) - _age_days(obs.added_on)
+        if gap * 24 < _RE_ADD_MARGIN_HOURS:
+            continue
+        previous = (rec.state, rec.completed_at, rec.last_seen_at)
+        rec.queued_at = obs.added_on
+        rec.last_seen_at = now
+        if obs.state == "completed":
+            rec.completed_at = now
+        elif rec.state == "completed":
+            rec.state, rec.state_changed_at = "downloading", now
+        try:
+            if r.upsert(rec, expected_state=previous[0], expected_completed_at=previous[1],
+                        expected_last_seen_at=previous[2]):
+                result.outcomes_updated += 1
+                logger.info("run: re-queued %s (qB re-added it at %s)", rec.qb_hash, obs.added_on)
+        except Exception as exc:
+            logger.warning("run: re-queue failed for %s", rec.qb_hash, exc_info=True)
+            result.errors.append(str(exc))
 
 
 def run(options: ReconcileOptions, *, repo=None, qb_client=None) -> ReconcileResult:
@@ -209,7 +308,8 @@ def run(options: ReconcileOptions, *, repo=None, qb_client=None) -> ReconcileRes
 
         for qb_hash, rec in active.items():
             obs = observations.get(qb_hash)
-            previous_state = rec.state
+            previous_state, previous_completed_at = rec.state, rec.completed_at
+            previous_last_seen_at = rec.last_seen_at
             new_state = None
             extra = {}
             counter_name = None
@@ -250,7 +350,15 @@ def run(options: ReconcileOptions, *, repo=None, qb_client=None) -> ReconcileRes
             for attr, value in extra.items():
                 setattr(rec, attr, value)
             try:
-                r.upsert(rec)
+                # Compare-and-set on the row read above: the PikPak bridge or a
+                # cleanup may have moved it (e.g. to 'offloaded') or revoked its
+                # completion since then (a revoke always stamps last_seen_at).
+                if not r.upsert(
+                    rec, expected_state=previous_state,
+                    expected_completed_at=previous_completed_at,
+                    expected_last_seen_at=previous_last_seen_at,
+                ):
+                    continue  # lost the compare-and-set: nothing written
                 result.outcomes_updated += 1
                 if counter_name is not None:
                     setattr(result, counter_name, getattr(result, counter_name) + 1)
@@ -270,6 +378,9 @@ def run(options: ReconcileOptions, *, repo=None, qb_client=None) -> ReconcileRes
                 logger.warning("run: upsert failed for %s", qb_hash, exc_info=True)
                 result.errors.append(str(exc))
 
+        if observations and not options.dry_run:
+            _requeue_re_added(r, observations, now, result)
+
     # This pass deliberately does NOT delete from qB. `missingFiles` is
     # ambiguous — qB cannot distinguish "files genuinely gone" from "disk
     # temporarily unavailable" — so deleting on the strength of a state
@@ -280,6 +391,45 @@ def run(options: ReconcileOptions, *, repo=None, qb_client=None) -> ReconcileRes
     # verify, and only considers torrents that completed >= min_age_hours ago.
     # It runs daily via PurgeMissingFiles.yml over every missingFiles torrent,
     # a superset of the AcquisitionOutcome-tracked ones seen here.
+    return result
+
+
+def reset_live_failed(*, apply: bool = False, repo=None, qb_client=None) -> dict:
+    """One-off repair: reset 'failed' outcomes whose hash is live in qB to 'stalled'.
+
+    Before reconcile scanned every category, torrents in 顶级 / custom AdHoc
+    categories were inferred absent and walked to terminal 'failed'. A live
+    hash is positive evidence, so a partial qB read still repairs what it saw;
+    the next regular pass moves the row on. Writes nothing unless *apply*.
+    """
+    result = {"failed_live": 0, "reset": 0, "errors": []}
+    observations = {}
+    for instance, client in _qb_clients(qb_client):
+        try:
+            if qb_client is None:
+                client = client()
+            _collect_qb_observations(client, (None,), observations)
+        except Exception as exc:
+            logger.warning("reset_live_failed: %s qB read failed", instance, exc_info=True)
+            result["errors"].append(f"{instance} qB read failed: {exc}")
+
+    now = utc_now_iso()
+    with _repo_ctx(repo) as r:
+        for rec in r.list_failed():
+            if rec.qb_hash not in observations:
+                continue
+            result["failed_live"] += 1
+            if not apply:
+                continue
+            try:
+                if r.mark_state(
+                    rec.qb_hash, "stalled", last_seen_at=now, state_changed_at=now,
+                    expected_state="failed",
+                ):
+                    result["reset"] += 1
+            except Exception as exc:
+                logger.warning("reset_live_failed: reset failed for %s", rec.qb_hash, exc_info=True)
+                result["errors"].append(str(exc))
     return result
 
 
@@ -323,6 +473,7 @@ from javdb.ops.reconcile.collectors import (  # noqa: E402
     QbOwnershipCollector,
 )
 from javdb.ops.reconcile.models import (  # noqa: E402
+    LANDING_STATES,
     OWNERSHIP_SOURCES,
     PERSISTENT_OWNERSHIP_SOURCES,
     OwnershipLedgerRecord,
@@ -492,7 +643,9 @@ def run_ownership(
 def _derive_in_library(ledger_repo, outcome_repo, now: str) -> int:
     """Promote AcquisitionOutcome rows to in_library when their video_code has a
     present gdrive/nas Ledger entry (D-P2-8). 'failed' rows are left untouched
-    (list_pending_landing excludes them).
+    (not in LANDING_STATES); 'offloaded' rows may land, but promotion clears
+    their completed_at, and in_library without one does not license a dedup
+    purge.
 
     Both sides are NFKC+upper normalized before comparison: Ledger gdrive codes
     are stored normalized, but AcquisitionOutcome.video_code is stored verbatim
@@ -508,7 +661,7 @@ def _derive_in_library(ledger_repo, outcome_repo, now: str) -> int:
     with _outcome_ctx(outcome_repo) as o:
         to_promote = [
             rec.qb_hash
-            for rec in o.list_pending_landing()
+            for rec in o.list_pending_landing(LANDING_STATES)
             if rec.video_code and normalise_code(rec.video_code) in owned
         ]
         if to_promote:

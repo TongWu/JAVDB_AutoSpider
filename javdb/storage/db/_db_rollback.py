@@ -65,10 +65,9 @@ ROLLBACK_REPORTS_TABLES = {
 
 # operations DB — CLEARED on rollback ({table: session-id column}). The
 # pre-existing session-owned operations tables (DedupRecords additionally
-# restores pre-images). AcquisitionOutcome is NOT here — see
+# restores pre-images). AcquisitionOutcome and PikpakHistory are NOT here — see
 # ROLLBACK_PRESERVED_TABLES.
 ROLLBACK_OPERATIONS_TABLES = {
-    'PikpakHistory': 'SessionId',
     'DedupRecords': 'SessionId',
     'InventoryAlignNoExactMatch': 'SessionId',
 }
@@ -101,6 +100,8 @@ ROLLBACK_PRESERVED_TABLES = frozenset({
                                  # qb_hash — the torrent really sits in qB and the
                                  # reconcile loop tracks its fate (provenance only)
     'EmailNotificationHistory',  # records emails really sent (external action)
+    'PikpakHistory',             # records qB delete-with-files / PikPak tasks
+                                 # really done (external action)
     'MovieHistory',              # durable dedup memory; only Pending* is undone
     'TorrentHistory',            # durable dedup memory (FK child of MovieHistory)
 })
@@ -507,8 +508,7 @@ def db_rollback_session(
                 f"Refusing to roll back ReportSessions.Id={session_id}: "
                 "pending-mode session is in Status='finalizing' and "
                 "auto_resume_finalizing=False. Pass "
-                "--auto-resume-finalizing to drive it to committed instead, "
-                "or --force-fail-finalizing to give up."
+                "--auto-resume-finalizing to drive it to committed instead."
             )
         if dry_run:
             result['history'] = {

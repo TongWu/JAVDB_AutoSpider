@@ -37,6 +37,15 @@ from javdb.spider.services.dedup_store import (
 from javdb.spider.services.dedup_types import DedupRecord
 
 
+@pytest.fixture
+def configured_gdrive_root(monkeypatch):
+    """RCLONE_FOLDER_PATH = gdrive:/root, matching the tests' --root-path."""
+    import javdb.integrations.rclone.manager.service as rm
+
+    monkeypatch.setattr(rm, "get_configured_drive_name", lambda: "gdrive")
+    monkeypatch.setattr(rm, "get_configured_root_folder", lambda: "root")
+
+
 # ============================================================================
 # Raw-DB boundary regression (Issue #79)
 # ============================================================================
@@ -446,6 +455,40 @@ def test_scan_inventory_counts_process_year_none_as_error(monkeypatch):
     assert callbacks == []
 
 
+@pytest.mark.parametrize("configured, argv_tail, should_run", [
+    # Different remote or folder: scan would list one tree, purge another.
+    (("gdrive", "root"), ["--scan", "--root-path", "backup:/root"], False),
+    (("gdrive", "root"), ["--scan", "--report", "--execute", "--root-path", "gdrive:/other"], False),
+    (("gdrive", "root"), ["--validate", "--root-path", "gdrive:/other"], False),
+    # RCLONE_FOLDER_PATH unset (generator default 'gdrive:') fails loudly.
+    (("gdrive", ""), ["--scan", "--root-path", "gdrive:/root"], False),
+    (("", ""), ["--scan", "--root-path", "gdrive:/root"], False),
+    # Same root after normalisation (slashes, whitespace) still runs.
+    (("gdrive", "root"), ["--scan", "--root-path", "gdrive:/root/"], True),
+    (("gdrive", "root"), ["--scan", "--root-path", " gdrive:root "], True),
+])
+def test_root_path_must_match_rclone_folder_path(monkeypatch, configured, argv_tail, should_run):
+    import javdb.integrations.rclone.manager.service as rm
+
+    remote_checks = []
+    monkeypatch.setattr(rm, "RCLONE_CONFIG_BASE64", "")
+    monkeypatch.setattr(rm, "get_configured_drive_name", lambda: configured[0])
+    monkeypatch.setattr(rm, "get_configured_root_folder", lambda: configured[1])
+    monkeypatch.setattr(rm, "check_rclone_installed", lambda: (True, "ok"))
+    # Stop right after the guard: reaching the remote check means "would run".
+    monkeypatch.setattr(
+        rm, "check_remote_exists",
+        lambda remote: remote_checks.append(remote) or (False, "stop"),
+    )
+    monkeypatch.setattr(rm, "scan_inventory", MagicMock(side_effect=AssertionError("scanned")))
+    monkeypatch.setattr(rm, "_execute_dedup_purge", MagicMock(side_effect=AssertionError("purged")))
+    monkeypatch.setattr(sys, "argv", ["rclone_manager", *argv_tail])
+
+    assert main() == 1
+    assert bool(remote_checks) is should_run
+
+
+@pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_csv_temp_removed_on_scan_failure(monkeypatch, tmp_path):
     import javdb.integrations.rclone.manager.service as rm
     import javdb.infra.config as config_helper
@@ -487,6 +530,7 @@ def test_scan_csv_temp_removed_on_scan_failure(monkeypatch, tmp_path):
     assert list(tmp_path.glob("inventory.csv.*.tmp")) == []
 
 
+@pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_sqlite_uses_staging_when_no_active_session(
     monkeypatch, tmp_path, storage_mode_db
 ):
@@ -612,6 +656,7 @@ def _patch_rclone_repo_mocks(monkeypatch, rm, order, overrides=None):
     monkeypatch.setattr(rm, "OperationsRepo", FakeOperationsRepo)
 
 
+@pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_marks_local_session_committed_after_inventory_swap(
     monkeypatch, tmp_path, storage_mode_db
 ):
@@ -657,6 +702,7 @@ def test_scan_marks_local_session_committed_after_inventory_swap(
     assert not any(item[0] == "merge_inventory" for item in order if isinstance(item, tuple))
 
 
+@pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_year_filter_merges_staging_instead_of_full_swap(
     monkeypatch, tmp_path, storage_mode_db
 ):
@@ -711,6 +757,7 @@ def test_scan_year_filter_merges_staging_instead_of_full_swap(
     assert order.index(("merge_inventory", 123, ["2026"])) < order.index(("mark_committed", 123))
 
 
+@pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_does_not_mark_local_session_committed_when_swap_fails(
     monkeypatch, tmp_path, storage_mode_db, caplog
 ):
@@ -775,6 +822,7 @@ def test_scan_does_not_mark_local_session_committed_when_swap_fails(
     )
 
 
+@pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_failure_does_not_mark_inherited_session_failed(
     monkeypatch, tmp_path, storage_mode_db
 ):
@@ -818,6 +866,7 @@ def test_scan_failure_does_not_mark_inherited_session_failed(
     assert ("drop_staging", "inherited-1") in order
 
 
+@pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_failure_marks_locally_created_session_failed(
     monkeypatch, tmp_path, storage_mode_db
 ):
@@ -865,6 +914,7 @@ def test_scan_failure_marks_locally_created_session_failed(
     assert ("drop_staging", 123) in order
 
 
+@pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_succeeds_when_post_swap_commit_marking_fails(
     monkeypatch, tmp_path, storage_mode_db
 ):
@@ -916,6 +966,7 @@ def test_scan_succeeds_when_post_swap_commit_marking_fails(
     assert ("drop_staging", 123) not in order
 
 
+@pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_aborts_when_sqlite_staging_init_fails(
     monkeypatch, tmp_path, storage_mode_duo, caplog
 ):
@@ -1307,6 +1358,7 @@ class TestIsDeletedUpdate:
 # Test execute mode (dry-run)
 # ============================================================================
 
+@pytest.mark.usefixtures("rclone_root_present")
 class TestExecuteMode:
     @patch('javdb.integrations.rclone.manager.service.get_configured_drive_name', return_value='gdrive')
     @patch('javdb.integrations.rclone.dedup.subprocess.run')

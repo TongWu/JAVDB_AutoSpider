@@ -7,6 +7,7 @@ Observations; the service is the only writer.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Iterable, Protocol
 
 from javdb.ops.reconcile.models import Observation, OwnershipObservation, utc_now_iso
@@ -49,12 +50,20 @@ class QbCollector:
             progress = t.get("progress") or 0.0
             qb_state = t.get("state") or ""
             completed = progress == 1.0 or qb_state in _QB_COMPLETED_STATES
+            try:
+                added = int(float(t.get("added_on") or 0))
+            except (TypeError, ValueError):
+                added = 0
             out.append(
                 Observation(
                     source=self.source,
                     qb_hash=qb_hash,
                     state="completed" if completed else "downloading",
                     observed_at=now,
+                    added_on=(
+                        datetime.fromtimestamp(added, timezone.utc).isoformat().replace("+00:00", "Z")
+                        if added > 0 else None
+                    ),
                 )
             )
         return out

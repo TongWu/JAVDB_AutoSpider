@@ -16,7 +16,18 @@ _ACQUISITION_OUTCOME_MIGRATIONS = (
     _PROJECT_ROOT / "javdb" / "migrations" / "d1" / "2026_05_29_add_acquisition_outcome.sql",
     _PROJECT_ROOT / "javdb" / "migrations" / "d1"
     / "2026_08_09_add_acquisition_state_changed_at.sql",
+    _PROJECT_ROOT / "javdb" / "migrations" / "d1"
+    / "2026_11_22_acquisition_outcome_offloaded_state.sql",
 )
+# PikpakHistory shares the operations DB; has_completed_since reads it (BFR-052).
+_PIKPAK_HISTORY_DDL = """
+CREATE TABLE IF NOT EXISTS PikpakHistory (
+    Id INTEGER PRIMARY KEY AUTOINCREMENT, TorrentHash TEXT, TorrentName TEXT,
+    Category TEXT, MagnetUri TEXT, DateTimeAddedToQb TEXT,
+    DateTimeDeletedFromQb TEXT, DateTimeUploadedToPikpak TEXT,
+    TransferStatus TEXT, ErrorMessage TEXT, SessionId TEXT
+);
+"""
 
 # Mock pikpakapi before any other imports to avoid Python 3.9 compatibility issues
 # The pikpakapi library uses `from types import NoneType` which is only available in Python 3.10+
@@ -48,6 +59,13 @@ import javdb.storage.db._db_stats as _db_stats_mod
 def _no_health_backoff(monkeypatch):
     """Failing /health probes retry; don't really sleep between attempts."""
     monkeypatch.setattr(_do_client_base_mod, "_HEALTH_BACKOFF_SEC", 0.0)
+
+
+@pytest.fixture
+def rclone_root_present(monkeypatch):
+    """Skip the purge executors' configured-root check (it calls rclone)."""
+    import javdb.integrations.rclone.manager.service as rm
+    monkeypatch.setattr(rm, "_configured_root_on_remote", lambda *a, **k: True)
 
 
 @pytest.fixture
@@ -340,6 +358,7 @@ def acquisition_outcome_conn():
     conn.execute("PRAGMA foreign_keys = ON")
     for migration in _ACQUISITION_OUTCOME_MIGRATIONS:
         conn.executescript(migration.read_text(encoding="utf-8"))
+    conn.executescript(_PIKPAK_HISTORY_DDL)
     try:
         yield conn
     finally:

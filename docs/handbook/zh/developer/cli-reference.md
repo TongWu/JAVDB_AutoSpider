@@ -167,6 +167,8 @@ python3 -m apps.cli.spider --href-file hrefs.tsv --output-file Javdb_Backfill.cs
 
 在 GitHub Actions 中，改为手动触发 `DailyIngestion.yml` 并设置 `backfill_after_id`（见 GitHub Actions 配置指南）。
 
+`apps.cli.ops.backfill_torrent_quality` 是另一个一次性工具：它重新抓取详情页，只为填补 BFR-052 之前留空的 TorrentHistory `ResolutionType` / `FileCount`（以及 `HiResIndicator`），不写其他任何数据。参数：`--apply`（默认 dry run）、`--after-id`、`--movie-ids`（精确的 MovieHistory Id，须 > 0，逗号分隔或重复传入；空值会被拒绝；不能与 `--after-id` 同用；会把 `--limit` 提高到能容纳全部 Id）、`--limit`（默认 500）、`--batch-size`（默认 50）、`--since`、`--use-proxy` / `--no-proxy`、`--github-output`、`--recompute-hires`（恢复模式：按已存储的行重新计算 `HiResIndicator`，不抓取）。有写入失败时以退出码 1 结束（`write_failed_ids=`）。操作步骤见[迁移脚本](../ops/migration-scripts.md#backfill_torrent_qualitybfr-052)。
+
 ### 完整示例
 
 ```bash
@@ -285,6 +287,8 @@ Pipeline 按以下顺序执行这些步骤：
 | `--from-pipeline` | 内部参数：从 pipeline 运行 | `False` |
 | `--session-id` | 用于保存上传器统计信息的报告 session ID | `None` |
 
+传入 `--session-id` 时，qBittorrent 拒绝的每个种子的暂存历史行都会被移除，避免 session 提交时将其记为已下载。如果移除失败，上传器会把 `(category, magnet)` 写入 `<REPORTS_DIR>/D1/unstage_retry/<session_id>.json` 并保持成功（同一 session 重跑时，会删除本次已成功加入 qBittorrent 的种子对应的条目）；session 提交（`apps.cli.db.commit_session`，或本地 pipeline 与 Subscription Monitor 使用的库函数提交）会在 drain 之前重试这些移除，若重试仍失败则不提交并以失败退出。同样，已添加种子的 AcquisitionOutcome `queued` 写入失败时（该写入会重置同一 hash 较早的完成凭据），会写入 `<REPORTS_DIR>/D1/queued_retry/<session_id>.json`，session 提交按同样规则在 drain 之前重试。rclone dedup 执行器在提交之前运行，会先重试这些文件；只要还有未写入的文件，就不会凭采集完成记录放行任何清理。没有任何种子添加成功、任一文件无法写入，或 `queued` 写入失败且没有 `--session-id` 可转交时，上传器以 `1` 退出。
+
 ### 示例
 
 ```bash
@@ -325,6 +329,12 @@ python3 -m apps.cli.qb.uploader --mode adhoc --category "Custom Category"
 | `--categories` | JSON 数组格式的分类列表；覆盖 `--category` | 所有分类 |
 | `--delete-local-files` | 删除已下载但低于大小阈值的本地文件 | `False` |
 
+行为说明：
+
+- 若某个种子所有需要下载的文件都低于阈值，则保持原样不处理（记录一条 WARNING），种子照常下载。
+- 指定分类时，本次运行还会移除这些分类中已完成的种子（保留文件），并像 PikPak bridge 一样将其 hash 在 AcquisitionOutcome 中记为 `completed`。
+- 无法连接 qBittorrent、登录失败或无法读取种子列表时以 `1` 退出。种子列表为空（没有最近的种子）时以 `0` 退出。
+
 ### 示例
 
 ```bash
@@ -339,7 +349,7 @@ python3 -m apps.cli.qb.file_filter --min-size 100 --days 3
 python3 -m apps.cli.qb.file_filter --dry-run
 
 # 仅过滤特定分类
-python3 -m apps.cli.qb.file_filter --category JavDB
+python3 -m apps.cli.qb.file_filter --category "Daily Ingestion"
 
 # 过滤多个分类
 python3 -m apps.cli.qb.file_filter --categories '["Ad Hoc", "Daily Ingestion"]'
@@ -459,6 +469,11 @@ python3 -m apps.cli.pikpak.bridge --root-folder "/My Videos"
 python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 ```
 
+### 退出码
+
+- `0`：正常运行，包括没有可处理的种子、dry run、PikPak 任务仍在运行，以及 PikPak 拒绝了单个磁力链接（计为失败；种子留在 qBittorrent 中，下次运行重试）。
+- `1`：系统性故障——PikPak 登录或 token 刷新失败、无法读取 PikPak 离线任务列表、批量上传遇到意外错误，无法写入 `PikpakHistory` 行，或 bridge 崩溃（例如主 qBittorrent 登录失败）。日志末尾会出现 `PikPak bridge failed: N error(s)`（崩溃时为 `PikPak bridge failed: unexpected error: ...`），使流水线邮件标记为 FAILED。在 `DailyIngestion.yml` / `AdHocIngestion.yml` 中该步骤为 `continue-on-error`，因此 session 仍会被提交。本地 `apps.cli.pipeline` 同样会提交 session，并在 bridge 任何失败（非零退出、超时、启动异常）时记录 `PikPak Bridge failed (non-fatal): <reason>`；这一行同样会使邮件标记为 FAILED。
+
 ---
 
 ## Migration CLI
@@ -576,7 +591,7 @@ python3 -m apps.cli.login
 | `--session-id` | 要回滚的 ReportSessions.Id | `None` |
 | `--run-id` | 失败运行的 GITHUB_RUN_ID | `None` |
 | `--attempt` | GITHUB_RUN_ATTEMPT（配合 `--run-id` 使用） | `None` |
-| `--run-started-at` | 失败运行的 ISO 时间戳。窗口回退（未设 `--include-orphaned` 时）：只有在未提供 `--session-id`，并且（未提供 `--run-id`，或 `--run-id` 没有找到任何 session）时才扫描；提供 `--run-id` 时只保留该运行及 `RunId` 为空的 session，未提供 `--run-id` 时不过滤 | `None` |
+| `--run-started-at` | 失败运行的 ISO 时间戳。窗口回退（未设 `--include-orphaned` 时）：只有在未提供 `--session-id`，并且（未提供 `--run-id`，或 `--run-id` 没有找到任何 session）时才扫描；提供 `--run-id` 时只保留该运行的 session（`RunId` 为空的会被跳过），未提供 `--run-id` 时不过滤 | `None` |
 | `--scope` | 限制清理范围到单个逻辑数据库：`reports`、`operations`、`history` 或 `all` | `all` |
 | `--include-orphaned` | 总是扫描 `--run-started-at` 窗口（即使 `--session-id`/`--run-id` 已匹配）并合并结果。该扫描不过滤，可能包含其他运行的 in_progress session，`--apply` 前请先预览 | `False` |
 | `--failure-reason` | 持久化到 ReportSessions.FailureReason 的注释 | 自动推导 |
@@ -685,13 +700,17 @@ python3 -m apps.cli.ops.diagnose_run \
 - **acquisition pass（采集轮次）** — 读取每个已配置的 qBittorrent 实例（主端点，及
   配置 `QB_URL_ADHOC` 时的专用 adhoc 端点），将活跃 `AcquisitionOutcome` 从
   `queued` / `downloading` 推进到 `downloading`、`completed`、`stalled` 或
-  `failed`。
+  `failed`。若 `completed` / `in_library` 行对应的种子在其 `queued_at` 之后至少
+  12 小时又被 qB 重新添加（qB `added_on`），该行会被重新入队：`queued_at` 更新为
+  `added_on`，只有重新添加的那份副本完成后才会放行 dedup 清理（BFR-052）。
 - **ownership pass（所有权轮次）** — 从四个来源收集所有权观测结果
   （`gdrive` 通过 `RcloneInventory` 投影、`qb` 通过 `AcquisitionOutcome`
   bridge、`pikpak` 通过 `PikpakHistory` success 行、`nas` 为前向兼容 stub，当前
   无论是否配置 `RCLONE_NAS_REMOTE` 都始终 no-op），upsert 到 `OwnershipLedger`，执行
   present sweep 将缺失行的 `present` 置 `0`，并将符合条件的
-  `AcquisitionOutcome` 从 `completed` 推进到 `in_library`。
+  `AcquisitionOutcome` 从 `completed` 推进到 `in_library`。PikPak bridge 标为
+  `offloaded`（已转存 PikPak、已从 qB 删除）的行不会被推进到 `stalled` / `failed`；
+  它们仍可推进到 `in_library`，但这不算 dedup 清理所需的完成。
 - **consumption pass（消费轮次）** — 轮询 `MEDIA_SERVERS` 中配置的每个媒体服务器
   实例（详见 [媒体服务器设置](../self-hoster/media-servers.md)），通过高/中/低
   置信度 join-key 阶梯将每个条目的标题解析为 `video_code`，将已解析条目写入
@@ -710,11 +729,13 @@ python3 -m apps.cli.ops.diagnose_run \
 |------|------|--------|
 | `--pass` | 要运行的对账轮次：`acquisition`、`ownership`、`consumption` 或 `all`（全部三个轮次顺序执行）。 | `all` |
 | `--source` | 要对账的来源（acquisition pass），可重复传入。接受 `qb`。 | `qb` |
-| `--category` | 在每个已配置 qB 实例上要扫描的分类（acquisition pass），可重复传入。 | `TORRENT_CATEGORY`、`TORRENT_CATEGORY_ADHOC` |
+| `--category` | 在每个已配置 qB 实例上要扫描的分类（acquisition pass），可重复传入；传入后禁用缺失状态推断。 | 全部分类（启用缺失状态推断） |
 | `--stalled-after-days` | 正整数。活跃 outcome 超过该天数未被观测到会变为 `stalled`；超过 2 倍窗口会变为 `failed`。 | `RECONCILE_STALLED_DAYS` 或 `7` |
 | `--dry-run` | 只计算状态迁移，不写入数据库。 | `False` |
 | `--json` | 输出 JSON result payload。`--pass all` 时格式为 `{"acquisition": {...}, "ownership": {...}, "consumption": {...}}`。 | `False` |
 | `--log-level` | 日志级别。可选：`DEBUG`、`INFO`、`WARNING`、`ERROR`。 | `INFO` |
+| `--repair-failed-live` | 一次性修复：统计 hash 仍在任一 qB 实例（任意分类）中存活的 `failed` outcome。不运行任何对账轮次。 | `False` |
+| `--apply` | 仅配合 `--repair-failed-live`：把这些行重置为 `stalled`，由下一轮对账重新跟踪。不能与 `--dry-run` 同时使用。 | `False`（仅统计） |
 
 退出码 `0` 表示所有请求的轮次均完成且没有来源或写入错误。退出码 `2` 表示对账完成但记录了错误，`1` 表示 CLI 发生意外失败。
 
@@ -722,7 +743,7 @@ python3 -m apps.cli.ops.diagnose_run \
 hash 仍可推进到 `downloading` / `completed`，但不会把该子集里缺失的 outcome
 标记为 `stalled` 或 `failed`。
 
-使用默认分类时，必须成功读取全部已配置的 qB 实例，才能将未观测到的 outcome 标记为
+默认扫描覆盖全部分类（AdHoc 可使用 `顶级` 或自定义分类，而 outcome 以 hash 为键）。必须成功读取全部已配置的 qB 实例，才能将未观测到的 outcome 标记为
 `stalled` 或 `failed`。若实例构造/登录、分类读取，或后续畸形 qB 条目失败，已由成功实例、
 分类或条目返回的观测仍可推进 outcome，但本轮会跳过全部缺失状态推断，并记录带实例标签的
 错误（CLI 退出码为 `2`）。同一 hash 若在多个实例中出现只计一次；`completed` 观测优先于
@@ -754,7 +775,15 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile \
 STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile \
   --pass acquisition \
   --category "Daily Ingestion"
+
+# 一次性修复：统计仍在 qB 中存活的 'failed' 行（不写入），然后重置它们
+STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --repair-failed-live --json
+STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --repair-failed-live --apply --json
 ```
+
+之所以需要该修复，是因为旧版本只扫描 `TORRENT_CATEGORY` / `TORRENT_CATEGORY_ADHOC`，
+会把其他分类中仍存活的种子推进到终态 `failed`。也可以从 `ReconcileLibrary.yml`
+手动触发（`repair_failed_live`：`dry-run` 或 `apply`）。
 
 ---
 
@@ -781,8 +810,8 @@ qBittorrent 前进行判定。
 |------|------|----|
 | `actor` | `exclude` | 必填：演员名或演员 href。 |
 | `tag` | `exclude` | 必填：tag 名。 |
-| `tag` | `include` | 必填：tag 名；存在 include 规则时，至少要命中一个 include tag。 |
-| `gender` | `require_lead` | 必填：`female` 或 `male`。 |
+| `tag` | `include` | 必填：tag 名；存在 include 规则时，至少要命中一个 include tag。页面没有列出任何 tag 的影片会保留。 |
+| `gender` | `require_lead` | 必填：`female` 或 `male`。无法读取主演性别时保留；页面注明无演员时丢弃。 |
 | `gender` | `exclude_all_male` | 不需要值；传入 `--value` 会被拒绝。 |
 | `age` | `min_age` | 必填：非负整数（若有已知演员年龄更小则丢弃该影片）。 |
 | `age` | `max_age` | 必填：非负整数（若有已知演员年龄更大则丢弃该影片）。 |

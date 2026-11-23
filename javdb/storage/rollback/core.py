@@ -135,7 +135,7 @@ def _resolve_target_sessions(
         if args.include_orphaned or not targets:
             # The implicit fallback (no --include-orphaned) must not sweep a
             # concurrent run's live session: with a run identity, keep only
-            # this run's sessions and pre-identity (empty RunId) orphans.
+            # this run's own sessions (same rule as commit_session).
             restrict = not args.include_orphaned and args.run_id is not None
             for sid in find_window_sessions(
                 run_started_at_normalized, raise_on_error=True,
@@ -144,8 +144,9 @@ def _resolve_target_sessions(
                     sid, args.run_id, args.attempt,
                 ):
                     logger.info(
-                        "Skipping window session %s: belongs to another run "
-                        "(pass --include-orphaned to target it)", sid,
+                        "Skipping window session %s: not owned by this run "
+                        "(other or empty RunId; pass --include-orphaned to "
+                        "target it)", sid,
                     )
                     continue
                 targets.add(sid)
@@ -156,15 +157,13 @@ def _resolve_target_sessions(
 def _window_session_owned_by_run(
     session_id: str, run_id: str, attempt: Optional[int],
 ) -> bool:
-    """True if *session_id* has an empty RunId or matches (run_id, attempt)."""
+    """True if *session_id* carries this run's RunId (and attempt, if given)."""
     from javdb.storage.repos.session_lifecycle_repo import SessionLifecycleRepo
     identity = SessionLifecycleRepo().get_session_run_identity(session_id)
     if identity is None:
         return False
     sess_run_id, sess_attempt = identity
-    if sess_run_id is None or not str(sess_run_id).strip():
-        return True
-    if str(sess_run_id) != str(run_id):
+    if sess_run_id is None or str(sess_run_id) != str(run_id):
         return False
     if attempt is None:
         return True
@@ -241,7 +240,6 @@ def _append_rollback_pending_verify_record(
     duration_ms: Optional[int],
     error: Optional[str] = None,
     cleanup_path_mismatch: bool = False,
-    worker_stage_rollback_failed: int = 0,
 ) -> None:
     counts = counts or {}
     mode = counts.get("mode")
@@ -279,7 +277,6 @@ def _append_rollback_pending_verify_record(
         shadow_audit_enabled=False,
         shadow_audit_result=None,
         rollback_extras=rollback_extras,
-        worker_stage_rollback_failed=worker_stage_rollback_failed,
         stats_read_error=stats_read_error,
     )
     attach_run_identity(record, session_id)

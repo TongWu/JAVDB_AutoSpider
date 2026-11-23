@@ -142,7 +142,7 @@ LOGIN_VERIFICATION_URLS = []  # 用于验证会话有效性的 URL
 
 ### GitHub Actions
 
-`DailyIngestion.yml` 和 `AdHocIngestion.yml` 工作流包含登录步骤，会在每次运行前自动刷新会话 cookie。
+`DailyIngestion.yml` 和 `AdHocIngestion.yml` 工作流没有单独的登录步骤。爬虫在页面遇到登录墙时按需登录，并通过 Proxy Coordinator 与其他 runner 共享 cookie（见下文）。
 
 ## 与 CI Runner 共享登录状态
 
@@ -196,3 +196,8 @@ PROXY_COORDINATOR_TOKEN = 'your_shared_secret'
 - 确认 cookie 已在 `config.py` 中更新
 - 登录和爬虫使用相同的 proxy/网络
 - 尝试重新登录
+
+**临时运行（`--url`）以 `ADHOC SPIDER FAILED` 失败：**
+- 爬虫无法为某个索引页刷新登录，因此以退出码 1 停止，而不是写出不完整或空的 CSV。顺序模式和并行（proxy pool）模式都是如此。
+- 仅在并行（代理池）模式下：当跨 runner 登录冷却期生效且没有其他 runner 正在登录时，它也会提前停止。
+- 刷新会话（`python3 -m apps.cli.login`）或修复验证码识别，然后重新运行。

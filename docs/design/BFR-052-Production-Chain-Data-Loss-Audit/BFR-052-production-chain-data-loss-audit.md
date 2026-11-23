@@ -81,7 +81,7 @@ Every run stayed green, because a NULL magnet is never validated anywhere.
   - Submitted torrents are looked up by hash, so a paused torrent outside qB's `downloading` filter is still polled.
   - The `submitted` row is written without a `SessionId`, so a session rollback keeps it. A rollback cannot undo the PikPak task or the pause, and without the row the paused torrent would fall outside every later scan.
   - A history write that fails, CSV included, counts as a failed write: the torrent is resumed instead of the exception aborting the batch.
-- **E — rollback window fallback** (`rollback/core.py`): the implicit `--run-started-at` fallback keeps only sessions of this RunId and attempt, plus RunId-less orphans. `--include-orphaned` keeps its old meaning.
+- **E — rollback window fallback** (`rollback/core.py`): the implicit `--run-started-at` fallback keeps only sessions of this RunId and attempt; RunId-less sessions are skipped (follow-up). `--include-orphaned` keeps its old, unfiltered meaning.
 - **F — commit pre-state read** (`lifecycle_helpers.SessionPreState.read_failed`, `apps/cli/db/commit_session.py`): a failed status read now counts as a commit failure (non-zero exit, no transition). It no longer falls back to the retired `audit` mode, which used to skip the drain.
 - **G — alignment purge** (`align_inventory_with_moviehistory.py`):
   - `--execute-delete` requires `--enqueue-qb`.
@@ -106,21 +106,37 @@ Every run stayed green, because a NULL magnet is never validated anywhere.
 - [x] G: alignment purge scheduled through the dedup gate, only for codes whose replacement qB accepted
 - [x] H: inventory dedup keeper must hold content
 - [x] Follow-up from the B–H review: a PikPak-only copy no longer counts as completed for the dedup gate (the bridge no longer marks the AcquisitionOutcome).
-- [ ] Add an `offloaded` AcquisitionOutcome state for PikPak transfers (D1 table rebuild + API/openapi/TS backend sync).
+- [x] Add an `offloaded` AcquisitionOutcome state for PikPak transfers. It is terminal: never walked to stalled/failed, never satisfies `has_completed_since`, and can still be promoted to `in_library` without licensing a purge. Migration `javdb/migrations/d1/2026_11_22_acquisition_outcome_offloaded_state.sql` is **not applied yet**. Until then `mark_offloaded` fails the CHECK on D1 with a warning (or, in non-strict dual mode, does not land, which the read-back of the mark catches) and falls back to revoking the row's completion credential (`completed_at` cleared; a `completed` row becomes `failed`), so the deleted qB copy's old completion cannot license a purge; other rows keep the old stalled→failed walk. Only a failed revoke is a systemic bridge failure (exit 1).
+- [x] Backstop for a finalize where both the `offloaded` mark and the revoke fail (D1 unreachable after the qB copy is deleted, so no later bridge run can retry): `has_completed_since` also ignores any hash whose latest `PikpakHistory` row is `submitted` or `success` (the 'submitted' row is written before any qB pause/delete). A later `failed` row means the torrent was resumed in qB, so it counts again, unless the hash ever reached `success`: that qB copy was deleted, so a completion still on the row may predate the offload. The lookup is served by the `idx_pikpak_history_hash` index (`PikpakHistory(TorrentHash, Id)`). Known limits: a hash re-queued in qB after an offload stays withheld and waits for the rclone landing check; in non-strict dual mode a failed D1 write of the `submitted` row is only logged as drift and dual reads come from D1, so the backstop does not cover that case: if the `offloaded` mark and the revoke also failed there, the dedup gate could release and purge the old GDrive copy while the replacement exists only in PikPak. This path exists only in dual mode, which is for migration validation; production runs `STORAGE_BACKEND=d1`, and real purges must not run in dual mode. A re-queue resets the credential (`state` back to `queued`, a fresh `queued_at` newer than the old `completed_at`). A failed `record_queued` write is handed off to `<REPORTS_DIR>/D1/queued_retry/<session_id>.json`. The rclone dedup executor, which runs before the commit, retries those files first and releases no purge on an acquisition completion while one is left; the session commit retries them before draining and refuses to commit if the retry fails too. The uploader exits `1` when the row can be neither written nor handed off (or there is no session to hand it to); the inventory-alignment tool, whose session is already committed when it enqueues, retries its hand-off right away and exits `1` if that fails. The hand-off file lives on the runner, so a failed run loses it; reconcile covers that: a `completed` / `in_library` row whose torrent qB re-added at least 12 hours after its `queued_at` gets `queued_at` moved up to qB's `added_on`, so only the re-added copy's own completion counts. Until that reconcile pass runs, a later run's dedup executor can still see the stale completion.
+- [ ] Apply the `offloaded` migration and `2026_11_22_add_pikpak_history_hash_index.sql` to D1, then `sync_d1_to_sqlite --force-overwrite-all`. Land the TS backend change (states list, summary SQL, golden fixture, generated types) in `javdb-autospider-web` as the linked ADR-017 PR.
 - [ ] Follow-up from the B–H review: a PikPak task that expires after 7 days is re-submitted on the next run, so the torrent can alternate between paused and resumed; an alignment upgrade torrent that was already in qB before the run has an older `queued_at`, so its scheduled purge waits for the 中字 copy to land in the inventory instead of the completion signal.
-- [ ] Rollback: the implicit `--run-started-at` fallback with `--run-id` still keeps RunId-less sessions, so a re-run `cleanup-on-failure` can roll back a concurrent local run's session without a preview. Decide whether to drop RunId-less sessions from the automatic fallback (CLI or `DailyIngestion.yml`).
-- [ ] P1 silent-failure findings (green runs that did nothing):
-  - index validator "end of content" heuristic;
-  - no zero-selection guard;
-  - index/detail failures not affecting the exit code;
-  - parallel ad-hoc login;
-  - PikPak exit code always 0;
-  - `continue-on-error` dedup/file-filter steps;
-  - file filter on an unreadable qB list;
-  - content filter hiding a parser regression.
-- [ ] P2 findings:
-  - yesterday-skip cutoff;
-  - file filter deselecting every file;
-  - Reconcile missing the 顶级 category;
-  - Rust categorizer dropping resolution and file count;
-  - the rest of the audit report.
+- [x] Rollback: RunId-less sessions are excluded from the implicit `--run-started-at` fallback when `--run-id` is given. `--include-orphaned`, and a pure `--run-started-at` without `--run-id`, stay unfiltered.
+- [x] P1 silent-failure findings (green runs that did nothing):
+  - [x] Index validator "end of content" heuristic: the >20KB rule is removed in Rust and Python. A new daily index guard runs before the session and the detail stage, and exits 1 in four cases: unread pages, an end-of-content stop, a page 1 with no today/yesterday cards, or at least 3 (and at least a quarter) fresh page-1 cards with no known magnet label. When fewer than half of page-1 cards are fresh, it only warns. Ad-hoc and `--href-file` runs are exempt.
+  - [x] Index/detail failures now affect the exit code. Index pages left unread after the full fallback exit 1. A run fails when at least 10 detail pages were attempted and none produced a magnet.
+  - [x] Parallel ad-hoc login: a task that gives up on login fails the run (`AdhocLoginFailedError`). Parked login tasks are released when the lease frees up or after one lease TTL without progress. During a login cooldown with no peer, the task fails fast unless a peer cookie was already published.
+  - [x] PikPak exit code: exit 1 only on systemic failures (login/token, unreadable task list, unexpected batch error or crash, PikpakHistory write). The step is `continue-on-error`, and the email shows FAILED. `submitted` is recorded before any qB pause or delete. Rollback keeps `PikpakHistory`.
+  - [x] `continue-on-error` dedup/file-filter steps: a failure now sends a `⚠ DEGRADED` email, and the run stays green.
+  - [x] File filter on an unreadable qB list: exit 1.
+  - [x] Content filter hiding a parser regression: missing filter data fails open per movie. A run fails when every one of at least 10 parsed pages lacked filter data.
+- [x] P2 findings:
+  - [x] Yesterday-skip cutoff: a 昨日 movie is skipped only if it was visited today (Python and Rust). Cost: about 140 more detail fetches per day.
+  - [x] `has_complete_subtitles` derives completeness from TorrentHistory types. A read-only D1 count found zero stale PerfectMatch/HiRes drift (45,219 movies), so no data repair is needed.
+  - [x] File filter: a torrent whose wanted files are all small is left untouched, with a WARNING. A completed cleanup is recorded in AcquisitionOutcome.
+  - [x] A failed unstage of a rejected torrent is retried at session commit (`unstage_retry/<session_id>.json`). The commit refuses to proceed if the retry fails.
+  - [x] A failed AcquisitionOutcome `queued` write is retried the same way (`queued_retry/<session_id>.json`), and first by the dedup executor, which trusts no completion while a hand-off is pending. Reconcile re-queues a credentialed row whose torrent qB re-added later, for a hand-off lost with a failed run.
+  - [x] Default qB category follows the action: `Daily Ingestion` for daily runs, `Ad Hoc` for ad-hoc runs.
+  - [x] Reconcile scans every qB category, including 顶级. One-off `--repair-failed-live` resets `failed` rows whose hash is live in qB to `stalled`; it is a dry run unless `--apply`.
+  - [x] Rust categorizer emits resolution and file count. One-off `apps.cli.ops.backfill_torrent_quality` re-fetches detail pages for rows written with NULL/0. It is a dry run by default.
+  - [x] rclone: `--root-path` must match `RCLONE_FOLDER_PATH`. Purge executors first confirm the configured root exists on the remote. `directory not found` then counts as already purged.
+  - [x] DailyIngestion concurrency is split by trigger when `STORAGE_BACKEND=d1` (sqlite / dual keep one group: they commit whole `reports/*.db` snapshots). A manual run writes its own `Javdb_Manual_<time>.csv`.
+  - [x] Removed the dead soft alerts `worker_stage_rollback_failed` and `d1_request_count_audit_baseline_ratio`, and stale audit-mode references.
+- [ ] Operator actions (not run by this fix):
+  - `ReconcileLibrary` dispatch with `repair_failed_live=dry-run`, then apply.
+  - `backfill_torrent_quality` dry run, then `--apply`.
+  - Confirm `vars.RCLONE_FOLDER_PATH` is set to the library folder.
+- [ ] Report-only:
+  - The dead drift/orphan_pruned exit-4 path in rollback.
+  - rclone inventory staging sessions have no RunId, so they have no automatic cleaner.
+  - commit_session treats a missing session row as already committed.
+- Investigated, not a bug: PikpakHistory has had no new rows since 2026-09-10 because no torrent stayed downloading past the 3-day cutoff. About 2,000 torrents added on 2026-11-21 reach the cutoff on 2026-11-24, so expect one long bridge run.

@@ -166,7 +166,6 @@ IMPACT_RULES = (
         "db-d1-rollback",
         (
             "apps/cli/db/cleanup_stale_in_progress.py",
-            "apps/cli/db/cleanup_stale_session_audits.py",
             "apps/cli/db/commit_session.py",
             "apps/cli/db/rollback.py",
             "apps/cli/db/sync_d1_to_sqlite.py",
@@ -180,7 +179,6 @@ IMPACT_RULES = (
         ),
         (
             "tests/unit/test_cleanup_stale_in_progress.py",
-            "tests/unit/test_cleanup_stale_session_audits.py",
             "tests/unit/test_d1_dual.py",
             "tests/unit/test_db.py",
             "tests/unit/test_db_write_kill_switch.py",

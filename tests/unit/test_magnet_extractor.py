@@ -430,6 +430,41 @@ class TestExtractMagnetsAdvanced:
             }
         ]
         result = extract_magnets(magnets, index=0)
-        
+
         # Should work with index=0
         assert result['subtitle'] != ''
+
+
+def test_rust_extract_magnets_emits_file_count_and_resolution():
+    """BFR-052 #9: the Rust categorizer returns the same 16-key shape as the
+    Python fallback, with file_count_*/resolution_* taken from the picked
+    magnet (shape contract, not value parity — ADR-041)."""
+    from javdb.parsing import magnet_categorize as mc
+    if not mc.RUST_MAGNET_AVAILABLE:
+        pytest.skip("javdb.rust_core wheel not installed")
+    from javdb.parsing.magnet_categorize import _QUALITY_CATEGORIES, infer_resolution
+
+    magnets = [
+        {'href': 'sub', 'name': 'ABC-123.torrent', 'tags': ['字幕', '4K'],
+         'size': '4.94GB', 'file_count': 3, 'timestamp': '2024-01-15'},
+        {'href': 'plain', 'name': 'ABC-123-1080p.torrent', 'tags': [],
+         'size': '4GB', 'timestamp': '2024-01-15'},  # file_count absent -> 0
+    ]
+    result = mc._rust_extract_magnets(magnets)
+
+    expected_keys = {
+        f'{prefix}{cat}' for cat in _QUALITY_CATEGORIES
+        for prefix in ('', 'size_', 'file_count_', 'resolution_')
+    }
+    assert set(result) == expected_keys
+    by_href = {m['href']: m for m in magnets}
+    for cat in _QUALITY_CATEGORIES:
+        picked = by_href.get(result[cat])
+        if picked is None:
+            assert result[f'file_count_{cat}'] == 0
+            assert result[f'resolution_{cat}'] is None
+        else:
+            assert result[f'file_count_{cat}'] == picked.get('file_count', 0)
+            assert result[f'resolution_{cat}'] == infer_resolution(picked['name'], picked['tags'])
+    assert result['file_count_subtitle'] == 3
+    assert result['resolution_subtitle'] == 3840

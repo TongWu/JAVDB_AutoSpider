@@ -14,7 +14,7 @@ Typical usage:
     )
 
     qb = QBittorrentClient(qb_base_url_candidates(), user, pw)
-    remove_completed_torrents_keep_files(qb, ["JavDB", "Ad Hoc"])
+    remove_completed_torrents_keep_files(qb, ["Daily Ingestion", "Ad Hoc"])
 """
 
 from __future__ import annotations

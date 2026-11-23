@@ -538,8 +538,12 @@ version, last_verified_at)` 加一个 `lease` 互斥锁。同一个
 `release_lease`。被另一 runner 抢锁的 worker 不会阻塞——LoginCoordinator
 把 `LoginRequired` 的 task 投到本地 `_pending_login_tasks` deque，由
 `_poll_login_state_loop` daemon 每 3s 轮询 DO；一旦观察到 `version`
-增长就把新 cookie 注入对应 worker 并重新分发 parked task。**期间其它
-代理的 worker 完全不受影响**，正常拉非登录页面。
+增长就把新 cookie 注入对应 worker 并重新分发 parked task。如果 lease
+已空闲且没有发布新的 `version`（持锁方登录失败），或在一个 lease TTL
+（60s，例如持锁方崩溃）内都没有新的 `version`，parked task 会重新走正常
+登录流程：本 runner 自己登录、再次排在存活的对端之后等待，或在自身登录
+预算内失败，而不是无限等待。**期间其它代理的 worker 完全不受影响**，正常
+拉非登录页面。
 
 ### 13.2 端点速查
 
@@ -848,9 +852,16 @@ deploy` 时与 P1-B 共用 `[[migrations]] tag = "v3"` 一并创建。
 **P2-C** 在 `GlobalLoginStateData` 加 `recent_attempts[]`（24 h 滚动窗口
 + 缓冲上限），在 `acquire_lease` 超阈值时**仍授予 lease 但同时返回
 `cooldown_until_ms > 0`**。Python 端 `LoginCoordinator` 检测到
-cooldown 即刻 release lease 并把所有 `LoginRequired` task 投入
-`_pending_login_tasks` deque；daemon `_poll_login_state_loop` 每 3 s
-轮询，cooldown 解除后自动重新分发。
+cooldown 即刻 release lease，且不发起登录：
+
+- 若没有其他 runner 持有 lease，且 DO 中没有比本 runner 更新的 cookie（若对端
+  已发布过，task 会被 park，由 poller 采用该 cookie），冷却解除前不会有人发布
+  cookie，因此
+  `LoginRequired` task 立即按登录失败处理（临时运行随后以
+  `ADHOC SPIDER FAILED` 退出码 1 结束），而不是让整个运行卡住 30 分钟冷却期。
+- 若其他 runner 持有 lease，task 投入 `_pending_login_tasks` deque；daemon
+  `_poll_login_state_loop` 每 3 s 轮询，在该 runner 发布、释放 lease 或
+  cooldown 解除时重新分发。
 
 ### 17.2 协议改动（向后兼容）
 
@@ -872,7 +883,7 @@ cooldown 即刻 release lease 并把所有 `LoginRequired` task 投入
 
 | 症状 | 排查 |
 |---|---|
-| 启动后 spider 日志一直 `parking <N> tasks (cooldown active)` | 预期行为；查 `wrangler tail` 确认 cooldown_until_ms 是否合理 |
+| spider 日志出现 `P2-C login cooldown active and no runner is logging in — treating task as login failure` | 预期行为：冷却期内需要登录的页面会快速失败。查 `wrangler tail` 确认 cooldown_until_ms 是否合理，并修复反复登录失败的原因（例如验证码识别） |
 | Cooldown 过频触发 | 调高 `LOGIN_COOLDOWN_THRESHOLD` 或 `LOGIN_COOLDOWN_WINDOW_SEC` |
 | 老 Worker 不返回 `cooldown_until_ms` | Python 客户端默认 0 即「无冷却」，行为与今天一致 |
 

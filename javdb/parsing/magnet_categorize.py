@@ -50,10 +50,12 @@ def categorize(magnets, index=None):
     """Categorise magnet links into download buckets (Rust-first dispatch).
 
     Each magnet in *magnets* is a dict with keys:
-    ``href``, ``name``, ``tags`` (list[str]), ``size``, ``timestamp``.
+    ``href``, ``name``, ``tags`` (list[str]), ``size``, ``timestamp`` and
+    optionally ``file_count``.
 
     Returns a dict with keys: ``subtitle``, ``hacked_subtitle``,
-    ``hacked_no_subtitle``, ``no_subtitle`` (and their ``size_*`` counterparts).
+    ``hacked_no_subtitle``, ``no_subtitle`` (and their ``size_*``,
+    ``file_count_*`` and ``resolution_*`` counterparts) — on both paths.
 
     Prefers the Rust implementation and falls back to the pure-Python
     implementation transparently when Rust is unavailable or errors.

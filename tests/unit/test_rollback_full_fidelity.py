@@ -6,7 +6,7 @@ before a failed run touched it. These tests:
 
 1. Cover reports rollback (ReportSessions, ReportMovies, ReportTorrents,
    SpiderStats, UploaderStats, PikpakStats) and operations rollback
-   (PikpakHistory, DedupRecords, InventoryAlignNoExactMatch).
+   (DedupRecords, InventoryAlignNoExactMatch; PikpakHistory is preserved).
 2. Use a real ``init_db`` SQLite fixture (same DDL as production).
 3. Snapshot ``SELECT *`` *before* mutation and *after* rollback, then
    assert byte-for-byte equality.
@@ -251,7 +251,8 @@ class TestOperationsRollbackPurgesAllTablesForSessionOnly:
             }
 
         result = db_rollback_session(sid_drop, scope="operations")
-        for t in ("PikpakHistory", "DedupRecords",
+        assert "PikpakHistory" not in result["operations"]
+        for t in ("DedupRecords",
                    "InventoryAlignNoExactMatch"):
             assert result["operations"][t] == 1, (
                 f"{t} should have purged 1 row tagged sid_drop"
@@ -264,7 +265,13 @@ class TestOperationsRollbackPurgesAllTablesForSessionOnly:
                 for t in ("PikpakHistory", "DedupRecords",
                            "InventoryAlignNoExactMatch")
             }
-            for t in ("PikpakHistory", "DedupRecords",
+            # PikpakHistory records external actions: the dropped
+            # session's row survives.
+            assert conn.execute(
+                "SELECT COUNT(*) AS n FROM PikpakHistory WHERE SessionId=?",
+                (sid_drop,),
+            ).fetchone()["n"] == 1
+            for t in ("DedupRecords",
                        "InventoryAlignNoExactMatch"):
                 drop_left = conn.execute(
                     f"SELECT COUNT(*) AS n FROM {t} WHERE SessionId=?",

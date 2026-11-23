@@ -531,6 +531,7 @@ def _enqueue_qb_from_csv(
     added = 0
     accepted: Set[str] = set()
     failed: Set[str] = set()
+    queued_lost: Set[str] = set()
     for t in torrents:
         code = t.get('video_code', '')
         if qb_uploader.is_torrent_exists(t['magnet'], existing_hashes):
@@ -550,10 +551,25 @@ def _enqueue_qb_from_csv(
         if ok:
             added += 1
             accepted.add(code)
-            qb_uploader._record_queued_acquisition(t, session_id)
+            if qb_uploader._record_queued_acquisition(t, session_id) is False:
+                queued_lost.add(code)
         else:
             failed.add(code)
     logger.info("qB enqueue complete: %d/%d added", added, len(torrents))
+    if session_id and not dry_run:
+        # The alignment session is already committed, so nothing else would
+        # retry a handed-off 'queued' write (it resets a stale completion).
+        from javdb.storage.sessions.queued_retry import retry_failed_queued
+        try:
+            retry_failed_queued(session_id)
+        except Exception:
+            logger.error("Could not write handed-off acquisition 'queued' rows",
+                         exc_info=True)
+            return False, accepted - failed
+    if queued_lost:
+        logger.error("Acquisition 'queued' rows were not written for %d code(s): %s",
+                     len(queued_lost), ', '.join(sorted(queued_lost)))
+        return False, accepted - failed
     if failed:
         logger.error(
             "qB rejected upgrade torrents for %d code(s): %s",

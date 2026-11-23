@@ -86,6 +86,8 @@ By default, the spider filters entries based on release date tags. JavDB shows t
 
 Simplified Chinese (`今日新种`, `今日首种`, …) and English (`Today`, `Yesterday`, `1st Today`, `1st Yest.`) variants are matched too. `今日新評` (new comment today) is unrelated and ignored.
 
+A badged movie that is already in history, and is not complete, is skipped only if it was last visited **today** (for both `今日` and `昨日` badges). A visit yesterday may predate a magnet added later that day, so it does not suppress a `昨日` movie. Complete movies are skipped whatever their visit date, unless `ENABLE_REDOWNLOAD` is on (then the same today-visit rule applies). Ad hoc runs ignore these date skips. A movie counts as complete (both `subtitle` and `hacked_subtitle`) only from its TorrentHistory rows, never from the stored `PerfectMatchIndicator` flag.
+
 ### Override via Command-Line (Recommended)
 
 ```bash

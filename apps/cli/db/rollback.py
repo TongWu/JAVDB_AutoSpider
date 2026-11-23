@@ -22,7 +22,8 @@ Lookup precedence (most specific wins; results are unioned):
 * ``DateTimeCreated >= --run-started-at`` window scan, when
   ``--include-orphaned`` is set or no other source yielded a session.
   The implicit fallback with ``--run-id`` keeps only this run's sessions
-  and RunId-less ones; ``--include-orphaned`` (unfiltered, unioned) stays
+  (RunId-less ones are skipped, the same own-RunId rule commit_session
+  applies); ``--include-orphaned`` (unfiltered, unioned) stays
   opt-in to avoid the 2026-05-08 incident where a manual ``--session-id``
   cleanup silently expanded to also clean a sibling session.
 
@@ -75,8 +76,9 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="apps.cli.db.rollback",
         description=(
-            "Undo D1 writes from an in-progress workflow run by replaying "
-            "audit logs and deleting session-tagged rows. Supports both "
+            "Undo D1 writes from an in-progress workflow run by deleting "
+            "pending rows / resuming finalizing sessions and deleting "
+            "session-tagged rows. Supports both "
             "auto-cleanup (find by run identity / window) and manual "
             "targeted mode."
         ),
@@ -111,8 +113,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help="GITHUB_RUN_ID of the failed run. Combined with --attempt "
              "this becomes the primary lookup path: every session "
-             "(ReportSessions or audit row) tagged with this run is "
-             "rolled back.",
+             "tagged with this RunId (and attempt) is rolled back.",
     )
     parser.add_argument(
         "--attempt",

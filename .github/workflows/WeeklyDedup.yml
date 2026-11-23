@@ -25,9 +25,9 @@ on:
           - 'ubuntu-latest'
           - 'self-hosted'
       root_path:
-        description: 'Rclone root path (format: remote:/path)'
+        description: 'Rclone root path (remote:/path). Empty uses vars.RCLONE_FOLDER_PATH; any other value must equal it (slashes ignored) or the run exits 1'
         required: false
-        default: 'gdrive:/剧集/不可以色色/JAV-Sync'
+        default: ''
         type: string
       dry_run:
         # P0-9: scheduled runs intentionally execute real dedup (cron at
@@ -82,7 +82,7 @@ jobs:
       D1_STARTUP_REPLAY_ENABLED: ${{ vars.D1_STARTUP_REPLAY_ENABLED || 'false' }}
       GH_TOKEN: ${{ github.token }}
       INPUT_RUNNER: ${{ inputs.runner || 'self-hosted' }}
-      INPUT_ROOT_PATH: ${{ inputs.root_path || 'gdrive:/剧集/不可以色色/JAV-Sync' }}
+      INPUT_ROOT_PATH: ${{ inputs.root_path || vars.RCLONE_FOLDER_PATH || 'gdrive:/剧集/不可以色色/JAV-Sync' }}
       INPUT_YEARS: ${{ inputs.years || '' }}
       INPUT_WORKERS: ${{ inputs.workers || '4' }}
       INPUT_LOG_LEVEL: ${{ inputs.log_level || 'INFO' }}
@@ -209,7 +209,7 @@ jobs:
 
       - name: Run scan + report + execute
         env:
-          INPUT_ROOT_PATH: ${{ inputs.root_path || 'gdrive:/剧集/不可以色色/JAV-Sync' }}
+          INPUT_ROOT_PATH: ${{ inputs.root_path || vars.RCLONE_FOLDER_PATH || 'gdrive:/剧集/不可以色色/JAV-Sync' }}
           INPUT_YEARS: ${{ inputs.years || '' }}
           INPUT_WORKERS: ${{ inputs.workers || '4' }}
           INPUT_LOG_LEVEL: ${{ inputs.log_level || 'INFO' }}

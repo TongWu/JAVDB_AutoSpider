@@ -167,6 +167,8 @@ python3 -m apps.cli.spider --href-file hrefs.tsv --output-file Javdb_Backfill.cs
 
 In GitHub Actions, dispatch `DailyIngestion.yml` with `backfill_after_id` set instead (see the GitHub Actions setup guide).
 
+`apps.cli.ops.backfill_torrent_quality` is a different one-off: it re-fetches detail pages only to fill TorrentHistory `ResolutionType` / `FileCount` (and `HiResIndicator`) left empty before BFR-052, and writes nothing else. Flags: `--apply` (default is a dry run), `--after-id`, `--movie-ids` (exact MovieHistory Ids > 0, comma-separated or repeated; an empty value is rejected; not with `--after-id`; raises `--limit` to fit every id), `--limit` (default 500), `--batch-size` (default 50), `--since`, `--use-proxy` / `--no-proxy`, `--github-output`, `--recompute-hires` (recovery mode: recompute `HiResIndicator` from stored rows, no fetch). Exits 1 when a write fails (`write_failed_ids=`). See [Migration Scripts](../ops/migration-scripts.md#backfill_torrent_quality-bfr-052) for the procedure.
+
 ### Complete Examples
 
 ```bash
@@ -285,6 +287,8 @@ Uploads torrent magnet links from spider CSV output to qBittorrent.
 | `--from-pipeline` | Internal: running from pipeline | `False` |
 | `--session-id` | Report session ID for saving uploader stats | `None` |
 
+With `--session-id`, the staged history row of every torrent qBittorrent rejected is removed so the session commit does not record it as downloaded. If that removal fails, the uploader writes the `(category, magnet)` pair to `<REPORTS_DIR>/D1/unstage_retry/<session_id>.json` and stays green (a same-session re-run drops entries for torrents it got into qBittorrent); the session commit (`apps.cli.db.commit_session`, or the library commit used by the local pipeline and Subscription Monitor) retries those removals before draining and fails without committing if the retry fails too. Likewise, a failed AcquisitionOutcome `queued` write for an added torrent (the write that resets an older completion credential of the same hash) goes to `<REPORTS_DIR>/D1/queued_retry/<session_id>.json`, and the session commit retries it before draining under the same rule. The rclone dedup executor, which runs before the commit, retries these files first and releases no purge on an acquisition completion while one is still pending. The uploader exits `1` when no add succeeded, or when either file cannot be written (or a `queued` write fails with no `--session-id` to hand it to).
+
 ### Examples
 
 ```bash
@@ -325,6 +329,12 @@ Filters out small files from recently added torrents in qBittorrent. Sets unwant
 | `--categories` | JSON array of categories to filter; overrides `--category` | All categories |
 | `--delete-local-files` | Delete local files already downloaded but below the size threshold | `False` |
 
+Behaviour notes:
+
+- A torrent whose wanted files are all below the threshold is left untouched (a WARNING is logged), so it still downloads.
+- With categories set, the run also removes completed torrents of those categories (files kept) and records their hashes as `completed` in AcquisitionOutcome, like the PikPak bridge.
+- Exit code `1` when qBittorrent is unreachable, login fails, or the torrent list cannot be read. An empty list (nothing recent) exits `0`.
+
 ### Examples
 
 ```bash
@@ -339,7 +349,7 @@ python3 -m apps.cli.qb.file_filter --min-size 100 --days 3
 python3 -m apps.cli.qb.file_filter --dry-run
 
 # Filter specific category only
-python3 -m apps.cli.qb.file_filter --category JavDB
+python3 -m apps.cli.qb.file_filter --category "Daily Ingestion"
 
 # Filter multiple categories
 python3 -m apps.cli.qb.file_filter --categories '["Ad Hoc", "Daily Ingestion"]'
@@ -460,6 +470,11 @@ python3 -m apps.cli.pikpak.bridge --root-folder "/My Videos"
 python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 ```
 
+### Exit code
+
+- `0`: normal runs, including a run with nothing to process, a dry run, tasks still running on PikPak, and single magnets that PikPak rejected (counted as failed; the torrent stays in qBittorrent and is retried next run).
+- `1`: a systemic failure — PikPak login or token refresh failed, the PikPak offline-task list could not be read, the batch upload hit an unexpected error, a `PikpakHistory` row could not be written, or the bridge crashed (e.g. the primary qBittorrent login failed). The log ends with `PikPak bridge failed: N error(s)` (or `PikPak bridge failed: unexpected error: ...` for a crash), which marks the pipeline email as FAILED. In `DailyIngestion.yml` / `AdHocIngestion.yml` the step is `continue-on-error`, so the session is still committed. The local `apps.cli.pipeline` also commits the session and logs `PikPak Bridge failed (non-fatal): <reason>` for any bridge failure (non-zero exit, timeout, launch error); that line also marks the email as FAILED.
+
 ---
 
 ## Migration CLI
@@ -577,7 +592,7 @@ Undoes D1/SQLite writes from an in-progress or failed workflow run. Supports bot
 | `--session-id` | ReportSessions.Id to roll back | `None` |
 | `--run-id` | GITHUB_RUN_ID of the failed run | `None` |
 | `--attempt` | GITHUB_RUN_ATTEMPT (used with `--run-id`) | `None` |
-| `--run-started-at` | ISO timestamp of the failed run's start. Window fallback (without `--include-orphaned`): scanned only when no `--session-id` was given AND (`--run-id` was not given OR it found no session); with `--run-id` it keeps that run's sessions and RunId-less ones, without `--run-id` it is unfiltered | `None` |
+| `--run-started-at` | ISO timestamp of the failed run's start. Window fallback (without `--include-orphaned`): scanned only when no `--session-id` was given AND (`--run-id` was not given OR it found no session); with `--run-id` it keeps only that run's sessions (RunId-less ones are skipped), without `--run-id` it is unfiltered | `None` |
 | `--scope` | Limit cleanup to one logical DB: `reports`, `operations`, `history`, or `all` | `all` |
 | `--include-orphaned` | Always scan the `--run-started-at` window, even when `--session-id`/`--run-id` matched, and union the results. This scan is unfiltered: it can include other runs' in_progress sessions, so preview before `--apply` | `False` |
 | `--failure-reason` | Annotation persisted to ReportSessions.FailureReason | Auto-derived |
@@ -693,14 +708,20 @@ runs all three passes in sequence (`--pass all`):
 - **acquisition pass** — reads every configured qBittorrent instance (the primary
   endpoint and, when `QB_URL_ADHOC` is set, the dedicated adhoc endpoint) and
   updates `AcquisitionOutcome` rows from `queued` / `downloading` to
-  `downloading`, `completed`, `stalled`, or `failed`.
+  `downloading`, `completed`, `stalled`, or `failed`. A `completed` /
+  `in_library` row whose torrent qB re-added at least 12 hours after its
+  `queued_at` (qB `added_on`) is re-queued: `queued_at` moves up to `added_on`,
+  so only a completion of the re-added copy releases a dedup purge (BFR-052).
 - **ownership pass** — collects ownership observations from four sources
   (`gdrive` via `RcloneInventory`, `qb` via `AcquisitionOutcome` bridge, `pikpak`
   via `PikpakHistory` success rows, `nas` a forward-compat stub that is currently
   always a no-op regardless of `RCLONE_NAS_REMOTE`), upserts them into
   `OwnershipLedger`, runs a present sweep to flip
   absent rows to `present=0`, and advances matching `AcquisitionOutcome` rows
-  from `completed` to `in_library`.
+  from `completed` to `in_library`. Rows the PikPak bridge marked `offloaded`
+  (moved to PikPak, deleted from qB) are never walked to `stalled` / `failed`;
+  they can still advance to `in_library`, which does not count as a completion
+  for the dedup purge.
 - **consumption pass** — polls each media server configured in `MEDIA_SERVERS`
   (see [Media Servers Setup](../self-hoster/media-servers.md)), resolves each
   item's title to a `video_code` via the high/medium/low confidence join-key
@@ -722,11 +743,13 @@ D1-canonical in the operations database.
 |----------|-------------|---------|
 | `--pass` | Which reconcile pass to run: `acquisition`, `ownership`, `consumption`, or `all` (all three in sequence). | `all` |
 | `--source` | Source to reconcile (acquisition pass). Repeatable. Accepts `qb`. | `qb` |
-| `--category` | qB category to scan on each configured qB instance (acquisition pass). Repeatable. | `TORRENT_CATEGORY`, `TORRENT_CATEGORY_ADHOC` |
+| `--category` | qB category to scan on each configured qB instance (acquisition pass). Repeatable; disables absent-state inference. | All categories (absent-state inference enabled) |
 | `--stalled-after-days` | Positive integer. Active outcomes unseen for this many days become `stalled`; after 2x this window they become `failed`. | `RECONCILE_STALLED_DAYS` or `7` |
 | `--dry-run` | Compute transitions but write nothing. | `False` |
 | `--json` | Print a JSON result payload. Under `--pass all` the payload is `{"acquisition": {...}, "ownership": {...}, "consumption": {...}}`. | `False` |
 | `--log-level` | Logging level. Choices: `DEBUG`, `INFO`, `WARNING`, `ERROR`. | `INFO` |
+| `--repair-failed-live` | One-off repair: count `failed` outcomes whose hash is live on any qB instance (any category). Runs no reconcile pass. | `False` |
+| `--apply` | With `--repair-failed-live` only: reset those rows to `stalled` so the next pass re-tracks them. Cannot be combined with `--dry-run`. | `False` (count only) |
 
 Exit code `0` means all requested passes completed without source or write errors.
 Exit code `2` means a pass completed with recorded errors, and `1` means an
@@ -736,7 +759,8 @@ When `--category` is supplied (acquisition pass), the run is treated as a partia
 scan: observed hashes can still advance to `downloading` / `completed`, but
 outcomes absent from that subset are not marked `stalled` or `failed`.
 
-With the default categories, all configured qB instances must be read
+The default scan covers every category (AdHoc can use `顶级` or a custom
+category, and outcomes are keyed by hash). All configured qB instances must be read
 successfully before an unseen outcome can be marked `stalled` or `failed`.
 If instance construction/login, a category read, or a later malformed qB item
 fails, observations already returned by successful instances, categories, or
@@ -771,7 +795,16 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile \
 STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile \
   --pass acquisition \
   --category "Daily Ingestion"
+
+# One-off repair: count 'failed' rows still live in qB (no writes), then reset them
+STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --repair-failed-live --json
+STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --repair-failed-live --apply --json
 ```
+
+The repair exists because older runs scanned only `TORRENT_CATEGORY` /
+`TORRENT_CATEGORY_ADHOC` and walked live torrents in other categories to the
+terminal `failed` state. It can also be dispatched from `ReconcileLibrary.yml`
+(`repair_failed_live`: `dry-run` or `apply`).
 
 ---
 
@@ -798,8 +831,8 @@ them after detail parsing, before CSV/report persistence and qBittorrent upload.
 |-----------|------|-------|
 | `actor` | `exclude` | Required: actor name or actor href. |
 | `tag` | `exclude` | Required: tag name. |
-| `tag` | `include` | Required: tag name. At least one include tag must match when include rules exist. |
-| `gender` | `require_lead` | Required: `female` or `male`. |
+| `tag` | `include` | Required: tag name. At least one include tag must match when include rules exist. A movie whose page lists no tags is kept. |
+| `gender` | `require_lead` | Required: `female` or `male`. Kept when the lead's gender cannot be read; dropped when the page says it lists no actors. |
 | `gender` | `exclude_all_male` | No value; `--value` is rejected. |
 | `age` | `min_age` | Required: non-negative integer (drop if any known actor is younger). |
 | `age` | `max_age` | Required: non-negative integer (drop if any known actor is older). |
