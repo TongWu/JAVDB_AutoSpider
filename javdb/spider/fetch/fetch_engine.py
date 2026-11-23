@@ -281,6 +281,10 @@ class EngineResult:
             self._ack_callback(outcome_status, runtime_state_changed)
 
 
+class AllProxiesBannedError(RuntimeError):
+    """Every proxy in ``PROXY_POOL`` is already banned, so no worker can start."""
+
+
 class LoginRequired(Exception):
     """Raised by :meth:`WorkerContext.fetch` when a login page is detected.
 
@@ -1552,7 +1556,7 @@ class ParallelFetchBackend(FetchBackend):
                 active_configs.append(cfg)
 
         if not active_configs:
-            raise RuntimeError(
+            raise AllProxiesBannedError(
                 "FetchEngine: all proxies are banned, cannot start"
             )
 

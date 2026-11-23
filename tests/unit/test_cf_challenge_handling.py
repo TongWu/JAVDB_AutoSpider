@@ -256,6 +256,24 @@ class TestZeroEntriesUnderChallengeFailsTheRun:
 
         assert exc.value.code == 2
 
+    def test_exit_on_failure_false_leaves_the_exit_to_the_caller(self):
+        """Proxy exhaustion is failed by run_service with its own reason."""
+        _pytest, report_mod, kwargs = self._report(rows=[], site_challenge_seen=True)
+
+        report_mod.generate_summary_report(**kwargs, exit_on_failure=False)  # must not raise
+
+        kwargs['any_proxy_banned'] = True
+        report_mod.generate_summary_report(**kwargs, exit_on_failure=False)  # must not raise
+
+    def test_banned_with_no_rows_still_exits_2_by_default(self):
+        pytest, report_mod, kwargs = self._report(rows=[], site_challenge_seen=False)
+        kwargs['any_proxy_banned'] = True
+
+        with pytest.raises(SystemExit) as exc:
+            report_mod.generate_summary_report(**kwargs)
+
+        assert exc.value.code == 2
+
     def test_zero_entries_without_challenge_is_not_an_error(self):
         """An genuinely empty day must stay a success."""
         _pytest, report_mod, kwargs = self._report(rows=[], site_challenge_seen=False)

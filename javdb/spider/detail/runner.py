@@ -39,7 +39,7 @@ from javdb.spider.services.dedup_query import should_skip_from_rclone
 from javdb.spider.services.dedup_store import append_dedup_record
 from javdb.spider.services.dedup_types import DedupRecord
 from javdb.spider.fetch.backend import FetchBackend
-from javdb.spider.fetch.fetch_engine import EngineTask
+from javdb.spider.fetch.fetch_engine import AllProxiesBannedError, EngineTask
 from javdb.spider.runtime.config import BASE_URL, BLACKLIST_ACTOR_NAMES
 from javdb.pipeline.events import emit as _emit_event  # ADR-036 Phase 2
 from javdb.quality.probe_queue import maybe_capture_runner_ups
@@ -749,14 +749,6 @@ def process_detail_entries(
             'use_cf_bypass': runtime_state.use_cf_bypass,
         }
 
-    backend.start()
-    backend.mark_done()
-
-    logger.info(
-        f"Phase {phase}: Started {backend.worker_count} workers for "
-        f"{len(prepared_entries)} detail tasks ({skipped_history} skipped by history)"
-    )
-
     phase_rows: list = []
     visited_hrefs: dict = {}  # href -> video_code, so visit-only stages carry it
     actor_updates: List[tuple] = []
@@ -791,6 +783,39 @@ def process_detail_entries(
             _probe_stack.close()
 
     try:
+        try:
+            backend.start()
+        except AllProxiesBannedError as exc:
+            # Return a clean failed phase instead of a traceback so the caller still
+            # writes the CSV, saves stats and fails the run with a named reason.
+            logger.error("Phase %d: %s; none of its %d detail tasks ran", phase, exc, len(prepared_entries))
+            return {
+                'rows': [],
+                'skipped_history': skipped_history,
+                'failed': len(prepared_entries),
+                'failed_movies': [
+                    {
+                        'video_code': c.entry.get('video_code', '?'),
+                        'url': urljoin(BASE_URL, c.href),
+                        'phase': phase,
+                    }
+                    for c in prepared_entries
+                ],
+                'no_new_torrents': 0,
+                'details_parsed': 0,
+                'details_with_magnets': 0,
+                'details_filter_data_missing': 0,
+                'use_proxy': runtime_state.use_proxy,
+                'use_cf_bypass': runtime_state.use_cf_bypass,
+                'all_proxies_banned': True,
+            }
+        backend.mark_done()
+
+        logger.info(
+            f"Phase {phase}: Started {backend.worker_count} workers for "
+            f"{len(prepared_entries)} detail tasks ({skipped_history} skipped by history)"
+        )
+
         for result in backend.results():
             if cancel_event is not None and cancel_event.is_set():
                 logger.info("Phase %d detail result collection cancelled", phase)

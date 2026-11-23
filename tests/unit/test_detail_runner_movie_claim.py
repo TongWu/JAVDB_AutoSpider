@@ -275,6 +275,30 @@ def test_legacy_no_client_does_not_call_claim(monkeypatch):
     assert out["failed"] == 0
 
 
+def test_all_proxies_banned_returns_failed_phase_not_traceback(monkeypatch):
+    from javdb.spider.fetch.fetch_engine import AllProxiesBannedError
+
+    _patch_runner_filters(monkeypatch)
+    _patch_persist(monkeypatch)
+    entries = [_entry("ABC-1", "/v/abc1"), _entry("ABC-2", "/v/abc2")]
+    backend = _StubBackend()
+
+    def _boom():
+        raise AllProxiesBannedError("FetchEngine: all proxies are banned, cannot start")
+
+    backend.start = _boom
+
+    out = process_detail_entries(
+        backend=backend, entries=entries, phase=2, **_common_kwargs(),
+    )
+
+    assert out["all_proxies_banned"] is True
+    assert out["failed"] == 2 and out["rows"] == []
+    assert [m["video_code"] for m in out["failed_movies"]] == ["ABC-1", "ABC-2"]
+    assert not backend.done
+    assert backend.shutdown_called
+
+
 # ── 2a. acquired=True path ──────────────────────────────────────────────────
 
 

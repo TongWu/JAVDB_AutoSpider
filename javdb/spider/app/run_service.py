@@ -975,6 +975,12 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         ensure_csv_exists(csv_path, fieldnames)
         logger.info(f"CSV file written incrementally to: {csv_path}")
 
+    # The proxy-exhaustion failure is raised below with its own reason and exit
+    # code, after stats are saved; the report must not exit(2) first.
+    all_proxies_banned = any(
+        r.get('all_proxies_banned')
+        for r in (locals().get('p1_result'), locals().get('p2_result')) if r
+    )
     generate_summary_report(
         runtime=state.get_active_runtime(),
         phase_mode=phase_mode, parse_all=parse_all,
@@ -993,6 +999,7 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         use_proxy=use_proxy,
         any_proxy_banned=any_proxy_banned,
         any_proxy_banned_phase2=any_proxy_banned_phase2,
+        exit_on_failure=not all_proxies_banned,
         dedup_csv_path=dedup_csv_path if enable_dedup else None,
     )
 
@@ -1002,7 +1009,15 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
         with_magnets=details_with_magnets_count,
         filter_data_missing=details_filter_data_missing_count,
     )
-    if detail_failure == 'content_filter_data_missing':
+    if all_proxies_banned:
+        detail_failure = 'all_proxies_banned'
+        logger.error(
+            "Every proxy was already banned when a detail phase started, so its "
+            "%d tasks did not run. Unban with apps.cli.ops.proxy_unban once the "
+            "proxies are verified healthy. Failing the run so it alerts.",
+            failed_count,
+        )
+    elif detail_failure == 'content_filter_data_missing':
         logger.error(
             "All %d parsed detail pages lacked the tags / lead gender a content-filter "
             "rule needs: the detail parser has likely regressed (BFR-052). "
