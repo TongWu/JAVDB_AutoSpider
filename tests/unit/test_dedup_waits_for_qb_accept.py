@@ -272,7 +272,7 @@ def test_pending_queued_handoff_holds_completion_releases(monkeypatch, repo, tmp
     if not retry_lands:
         def _boom(sid):
             raise RuntimeError("D1 down")
-        monkeypatch.setattr(queued_retry, "retry_failed_queued", _boom)
+        monkeypatch.setattr(queued_retry, "_retry_locked", _boom)
 
     released = service._filter_accepted_replacements([_row("中字")])
 

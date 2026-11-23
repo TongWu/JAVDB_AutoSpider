@@ -287,7 +287,7 @@ Uploads torrent magnet links from spider CSV output to qBittorrent.
 | `--from-pipeline` | Internal: running from pipeline | `False` |
 | `--session-id` | Report session ID for saving uploader stats | `None` |
 
-With `--session-id`, the staged history row of every torrent qBittorrent rejected is removed so the session commit does not record it as downloaded. If that removal fails, the uploader writes the `(category, magnet)` pair to `<REPORTS_DIR>/D1/unstage_retry/<session_id>.json` and stays green (a same-session re-run drops entries for torrents it got into qBittorrent); the session commit (`apps.cli.db.commit_session`, or the library commit used by the local pipeline and Subscription Monitor) retries those removals before draining and fails without committing if the retry fails too. Likewise, a failed AcquisitionOutcome `queued` write for an added torrent (the write that resets an older completion credential of the same hash) goes to `<REPORTS_DIR>/D1/queued_retry/<session_id>.json`, and the session commit retries it before draining under the same rule. The rclone dedup executor, which runs before the commit, retries these files first and releases no purge on an acquisition completion while one is still pending. The uploader exits `1` when no add succeeded, or when either file cannot be written (or a `queued` write fails with no `--session-id` to hand it to).
+With `--session-id`, the staged history row of every torrent qBittorrent rejected is removed so the session commit does not record it as downloaded. If that removal fails, the uploader writes the `(category, magnet)` pair to `<REPORTS_DIR>/D1/unstage_retry/<session_id>.json` and stays green (a same-session re-run drops entries for torrents it got into qBittorrent); the session commit (`apps.cli.db.commit_session`, or the library commit used by the local pipeline and Subscription Monitor) retries those removals before draining and fails without committing if the retry fails too. Likewise, a failed AcquisitionOutcome `queued` write for an added torrent (the write that resets an older completion credential of the same hash) goes to `<REPORTS_DIR>/D1/queued_retry/<session_id>.json`, and the session commit retries it before draining under the same rule. The rclone dedup executor, which runs before the commit, retries the `queued_retry` files in its own workspace first and releases no purge on an acquisition completion while one is still pending (a dry run only checks for them). The uploader exits `1` when no add succeeded, or when either file cannot be written (or a `queued` write fails with no `--session-id` to hand it to).
 
 ### Examples
 
@@ -711,7 +711,10 @@ runs all three passes in sequence (`--pass all`):
   `downloading`, `completed`, `stalled`, or `failed`. A `completed` /
   `in_library` row whose torrent qB re-added at least 12 hours after its
   `queued_at` (qB `added_on`) is re-queued: `queued_at` moves up to `added_on`,
-  so only a completion of the re-added copy releases a dedup purge (BFR-052).
+  so its old completion no longer releases a dedup purge (BFR-052). A
+  `completed` row goes back to `downloading` (or records a new completion when
+  qB already reports the copy complete); an `in_library` row keeps its state, so
+  its purge then waits for the rclone landing check.
 - **ownership pass** — collects ownership observations from four sources
   (`gdrive` via `RcloneInventory`, `qb` via `AcquisitionOutcome` bridge, `pikpak`
   via `PikpakHistory` success rows, `nas` a forward-compat stub that is currently

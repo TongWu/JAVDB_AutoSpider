@@ -287,7 +287,7 @@ Pipeline 按以下顺序执行这些步骤：
 | `--from-pipeline` | 内部参数：从 pipeline 运行 | `False` |
 | `--session-id` | 用于保存上传器统计信息的报告 session ID | `None` |
 
-传入 `--session-id` 时，qBittorrent 拒绝的每个种子的暂存历史行都会被移除，避免 session 提交时将其记为已下载。如果移除失败，上传器会把 `(category, magnet)` 写入 `<REPORTS_DIR>/D1/unstage_retry/<session_id>.json` 并保持成功（同一 session 重跑时，会删除本次已成功加入 qBittorrent 的种子对应的条目）；session 提交（`apps.cli.db.commit_session`，或本地 pipeline 与 Subscription Monitor 使用的库函数提交）会在 drain 之前重试这些移除，若重试仍失败则不提交并以失败退出。同样，已添加种子的 AcquisitionOutcome `queued` 写入失败时（该写入会重置同一 hash 较早的完成凭据），会写入 `<REPORTS_DIR>/D1/queued_retry/<session_id>.json`，session 提交按同样规则在 drain 之前重试。rclone dedup 执行器在提交之前运行，会先重试这些文件；只要还有未写入的文件，就不会凭采集完成记录放行任何清理。没有任何种子添加成功、任一文件无法写入，或 `queued` 写入失败且没有 `--session-id` 可转交时，上传器以 `1` 退出。
+传入 `--session-id` 时，qBittorrent 拒绝的每个种子的暂存历史行都会被移除，避免 session 提交时将其记为已下载。如果移除失败，上传器会把 `(category, magnet)` 写入 `<REPORTS_DIR>/D1/unstage_retry/<session_id>.json` 并保持成功（同一 session 重跑时，会删除本次已成功加入 qBittorrent 的种子对应的条目）；session 提交（`apps.cli.db.commit_session`，或本地 pipeline 与 Subscription Monitor 使用的库函数提交）会在 drain 之前重试这些移除，若重试仍失败则不提交并以失败退出。同样，已添加种子的 AcquisitionOutcome `queued` 写入失败时（该写入会重置同一 hash 较早的完成凭据），会写入 `<REPORTS_DIR>/D1/queued_retry/<session_id>.json`，session 提交按同样规则在 drain 之前重试。rclone dedup 执行器在提交之前运行，会先重试本工作区中的 `queued_retry` 文件；只要还有未写入的文件，就不会凭采集完成记录放行任何清理（dry run 只检查、不重试）。没有任何种子添加成功、任一文件无法写入，或 `queued` 写入失败且没有 `--session-id` 可转交时，上传器以 `1` 退出。
 
 ### 示例
 
@@ -702,7 +702,9 @@ python3 -m apps.cli.ops.diagnose_run \
   `queued` / `downloading` 推进到 `downloading`、`completed`、`stalled` 或
   `failed`。若 `completed` / `in_library` 行对应的种子在其 `queued_at` 之后至少
   12 小时又被 qB 重新添加（qB `added_on`），该行会被重新入队：`queued_at` 更新为
-  `added_on`，只有重新添加的那份副本完成后才会放行 dedup 清理（BFR-052）。
+  `added_on`，旧的完成记录不再放行 dedup 清理（BFR-052）。`completed` 行回到
+  `downloading`（若 qB 已报告该副本完成，则记录新的完成）；`in_library` 行保持状态不变，
+  其清理改为等待 rclone 落库检查。
 - **ownership pass（所有权轮次）** — 从四个来源收集所有权观测结果
   （`gdrive` 通过 `RcloneInventory` 投影、`qb` 通过 `AcquisitionOutcome`
   bridge、`pikpak` 通过 `PikpakHistory` success 行、`nas` 为前向兼容 stub，当前

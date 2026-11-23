@@ -243,7 +243,13 @@ def _requeue_re_added(r, observations, now: str, result: ReconcileResult) -> Non
     postdates the stored ``queued_at``: move ``queued_at`` up to it, so only a
     completion of the re-added copy counts again.
     """
-    for rec in r.list_credentialed(observations):
+    try:
+        credentialed = r.list_credentialed(observations)
+    except Exception as exc:
+        logger.warning("run: re-queue lookup failed", exc_info=True)
+        result.errors.append(str(exc))
+        return
+    for rec in credentialed:
         obs = observations[rec.qb_hash]
         if not obs.added_on or not rec.queued_at:
             continue

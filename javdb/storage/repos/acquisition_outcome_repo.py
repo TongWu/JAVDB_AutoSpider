@@ -81,8 +81,11 @@ class AcquisitionOutcomeRepo:
         expected_state: Optional[str] = None,
         expected_completed_at: Optional[str] = None,
         expected_last_seen_at: Optional[str] = None,
+        insert_only: bool = False,
     ) -> bool:
         """Insert or overwrite a row; return whether a row was written.
+
+        With *insert_only*, an existing row is never touched (returns False).
 
         With *expected_state*, an existing row is only updated while it still
         has that state, *expected_completed_at* and *expected_last_seen_at*
@@ -92,11 +95,13 @@ class AcquisitionOutcomeRepo:
         ``completed_at`` but always stamps ``last_seen_at``. A lost
         compare-and-set is a silent no-op in SQL, so it returns False.
         """
+        if insert_only and expected_state is not None:
+            raise ValueError("insert_only and expected_state are mutually exclusive")
         values = [getattr(record, column) for column in _COLUMNS]
         placeholders = ", ".join(["?"] * len(_COLUMNS))
         columns = ", ".join(_COLUMNS)
         updates = ", ".join(_upsert_assignment(column) for column in _COLUMNS if column != "qb_hash")
-        guard = ""
+        guard = " WHERE 0" if insert_only else ""
         if expected_state is not None:
             guard = (
                 " WHERE AcquisitionOutcome.state = ?"
@@ -211,22 +216,31 @@ class AcquisitionOutcomeRepo:
             )
         return False
 
-    def get(self, qb_hash: str) -> AcquisitionOutcomeRecord | None:
-        row = self._conn.execute(
+    def get(self, qb_hash: str, *, authoritative: bool = False) -> AcquisitionOutcomeRecord | None:
+        """With *authoritative*, a failed D1 read raises instead of being
+        answered from a DualConnection's lagging SQLite mirror."""
+        execute = getattr(self._conn, "execute_authoritative", None) if authoritative else None
+        row = (execute if callable(execute) else self._conn.execute)(
             f"SELECT {', '.join(_COLUMNS)} FROM AcquisitionOutcome WHERE qb_hash = ?",
             [qb_hash],
         ).fetchone()
         return None if row is None else _row_to_record(row)
 
     def list_credentialed(self, qb_hashes) -> list[AcquisitionOutcomeRecord]:
-        """'completed' / 'in_library' rows among *qb_hashes* (chunked: D1 caps bound params)."""
+        """'completed' / 'in_library' rows among *qb_hashes* (chunked: D1 caps bound params).
+
+        ``+state`` keeps the planner off ``idx_acq_outcome_state``: without
+        statistics it prefers that index for a long IN-list and reads every
+        credentialed row per chunk (D1 bills rows read) instead of seeking
+        each hash by primary key.
+        """
         hashes = list(qb_hashes)
         out: list[AcquisitionOutcomeRecord] = []
         for i in range(0, len(hashes), 90):
             chunk = hashes[i:i + 90]
             rows = self._conn.execute(
                 f"SELECT {', '.join(_COLUMNS)} FROM AcquisitionOutcome "
-                f"WHERE state IN ('completed', 'in_library') "
+                f"WHERE +state IN ('completed', 'in_library') "
                 f"AND qb_hash IN ({', '.join(['?'] * len(chunk))})",
                 chunk,
             ).fetchall()

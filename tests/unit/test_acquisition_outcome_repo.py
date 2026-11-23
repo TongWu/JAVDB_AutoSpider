@@ -209,3 +209,15 @@ def test_sqlite_mirror_rebuild_failure_rolls_back_and_can_retry():
     _ensure_acquisition_outcome_offloaded_state(old)
     AcquisitionOutcomeRepo(old).mark_state("h1", "offloaded")
     assert AcquisitionOutcomeRepo(old).get("h1").state == "offloaded"
+
+
+def test_insert_only_leaves_an_existing_row_and_rejects_a_cas(conn):
+    repo = AcquisitionOutcomeRepo(conn)
+    assert repo.upsert(AcquisitionOutcomeRecord(qb_hash="h1", state="completed"), insert_only=True)
+    assert not repo.upsert(AcquisitionOutcomeRecord(qb_hash="h1", state="queued"), insert_only=True)
+    assert repo.get("h1").state == "completed"
+    # A matching compare-and-set would update the row, so the combination is refused.
+    with pytest.raises(ValueError):
+        repo.upsert(AcquisitionOutcomeRecord(qb_hash="h1", state="queued"),
+                    insert_only=True, expected_state="completed")
+    assert repo.get("h1").state == "completed"

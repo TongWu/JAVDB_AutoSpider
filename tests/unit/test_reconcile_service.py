@@ -1291,3 +1291,67 @@ def test_dry_run_does_not_requeue(repo):
     service.run(ReconcileOptions(dry_run=True), repo=repo, qb_client=qb)
 
     assert repo.get("r1").state == "completed"
+
+
+def test_list_credentialed_seeks_by_hash_not_by_state(repo):
+    """D1 bills rows read: a 90-hash chunk must seek the primary key, not walk
+    every credentialed row through idx_acq_outcome_state."""
+    conn = repo._conn
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_acq_outcome_state ON AcquisitionOutcome(state)")
+    seen = []
+    spy = type("Spy", (), {"execute": lambda self, sql, params: seen.append((sql, params)) or conn.execute(sql, params)})()
+    from javdb.storage.repos.acquisition_outcome_repo import AcquisitionOutcomeRepo
+    AcquisitionOutcomeRepo(spy).list_credentialed([f"h{i}" for i in range(90)])
+    plan = " ".join(str(r[-1]) for r in conn.execute("EXPLAIN QUERY PLAN " + seen[0][0], seen[0][1]))
+    assert "idx_acq_outcome_state" not in plan and "SCAN" not in plan, plan
+
+
+def test_list_credentialed_chunks_under_d1_param_cap(repo):
+    for i in range(250):
+        repo.upsert(AcquisitionOutcomeRecord(qb_hash=f"c{i}", state="completed",
+                                             queued_at="2026-11-01T00:00:00Z"))
+    conn = repo._conn
+
+    class _Capped:
+        def execute(self, sql, params=()):
+            assert len(params) <= 100, len(params)
+            return conn.execute(sql, params)
+
+    from javdb.storage.repos.acquisition_outcome_repo import AcquisitionOutcomeRepo
+    got = AcquisitionOutcomeRepo(_Capped()).list_credentialed([f"c{i}" for i in range(250)] + ["x"])
+    assert len(got) == 250
+
+
+def test_requeue_does_not_overwrite_a_row_moved_after_the_lookup(repo):
+    """The bridge may mark the row offloaded between the lookup and the write."""
+    _credentialed(repo)
+
+    class _Racy:
+        def __getattr__(self, name):
+            return getattr(repo, name)
+
+        def list_credentialed(self, hashes):
+            got = repo.list_credentialed(hashes)
+            repo._conn.execute("UPDATE AcquisitionOutcome SET state = 'offloaded'")
+            return got
+
+    qb = _FakeQb([{"hash": "r1", "progress": 0.3, "state": "downloading", "added_on": _RE_ADDED}])
+    service.run(ReconcileOptions(), repo=_Racy(), qb_client=qb)
+
+    got = repo.get("r1")
+    assert got.state == "offloaded" and got.queued_at == "2026-11-01T00:00:00Z"
+
+
+def test_requeue_lookup_failure_is_recorded_not_raised(repo):
+    _credentialed(repo)
+
+    class _Broken:
+        def __getattr__(self, name):
+            return getattr(repo, name)
+
+        def list_credentialed(self, hashes):
+            raise RuntimeError("D1 down")
+
+    qb = _FakeQb([{"hash": "r1", "progress": 0.3, "state": "downloading", "added_on": _RE_ADDED}])
+    res = service.run(ReconcileOptions(), repo=_Broken(), qb_client=qb)
+    assert res.errors == ["D1 down"]
