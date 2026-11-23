@@ -1113,6 +1113,27 @@ def test_mark_offloaded_fails_when_d1_rejects_but_sqlite_read_back_looks_clean(r
     assert service.mark_offloaded("h", repo=repo) is False
 
 
+def test_mark_offloaded_read_back_does_not_trust_the_mirror(repo):
+    """Dual mode with D1 reads down: SQLite applied the mark, so a mirror read-back proves nothing."""
+    from javdb.storage.repos.acquisition_outcome_repo import AcquisitionOutcomeRepo
+
+    repo.upsert(AcquisitionOutcomeRecord(
+        qb_hash="h", video_code="ABC-123", category="subtitle", state="completed",
+        queued_at="2026-11-20T12:05:00Z", completed_at="2026-11-21T00:00:00Z"))
+    mirror = repo._conn
+
+    class _D1ReadsDown:
+        d1_failure_count = 0
+
+        def execute(self, sql, params=()):
+            return mirror.execute(sql, params)
+
+        def execute_authoritative(self, sql, params=()):
+            raise RuntimeError("D1 unreachable")
+
+    assert service.mark_offloaded("h", repo=AcquisitionOutcomeRepo(_D1ReadsDown())) is False
+
+
 def test_concurrent_revokes_that_read_the_same_stamp_still_move_it(pre_migration_repo, monkeypatch):
     """Revoke B lands first (t0 -> t1) and run() reads t1; revoke A, which read t0
     before B wrote, must not write t1 again or run()'s compare-and-set would match."""
@@ -1126,7 +1147,7 @@ def test_concurrent_revokes_that_read_the_same_stamp_still_move_it(pre_migration
     seen_by_run = repo.get("h").last_seen_at
 
     real_get, reads = repo.get, iter([stale])
-    monkeypatch.setattr(repo, "get", lambda h: next(reads, None) or real_get(h))
+    monkeypatch.setattr(repo, "get", lambda h, **kw: next(reads, None) or real_get(h, **kw))
     repo.revoke_completion("h", t0)
 
     assert repo.get("h").last_seen_at > seen_by_run
@@ -1141,7 +1162,7 @@ def test_revoke_raises_when_every_compare_and_set_misses(pre_migration_repo, mon
         qb_hash="h", video_code="ABC-123", category="subtitle", state="downloading",
         queued_at="2026-11-20T12:05:00Z", last_seen_at="2026-11-22T00:00:00Z"))
     real_get = repo.get
-    monkeypatch.setattr(repo, "get", lambda h: replace(real_get(h), last_seen_at="stale"))
+    monkeypatch.setattr(repo, "get", lambda h, **kw: replace(real_get(h, **kw), last_seen_at="stale"))
 
     with pytest.raises(RuntimeError):
         repo.revoke_completion("h", "2026-11-22T00:00:00Z")

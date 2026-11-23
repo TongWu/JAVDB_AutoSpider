@@ -63,7 +63,7 @@ This document is the operator's reference for rolling back partial Cloudflare D1
 - **Lost the session_id?** Pass `run_id` + `attempt` (the failed run's GitHub identity) — the rollback CLI's primary lookup path finds every session of that run whose `ReportSessions` row still carries its `RunId`/`RunAttempt`. The RollbackD1 workflow also needs `run_started_at` when `session_id` is blank. `run_started_at` is still accepted as a fallback time-window scan: without `--include-orphaned` it is used only when `session_id` / `run_id` found nothing, and then keeps only that run's sessions (RunId-less sessions are skipped; target them with `session_id`). `--include-orphaned` makes the scan unconditional and unfiltered (the legacy sweep is opt-in to avoid clobbering sibling sessions).
 - **Cross-day reject:** the CLI refuses any candidate session whose `DateTimeCreated` predates `--run-started-at` by more than one hour. This prevents the 2026-05-08 incident class where a stale `--session-id` accidentally pointed at a session from a prior day. Pass `--force` to override.
 - **Successful runs are protected.** Any session marked `Status='committed'` is refused for rollback unless `force=true` is set. If pending-table residue remains after a crash, `db_resume_finalizing_session` / `db_commit_session_history` cleans it without re-running live-table upserts.
-- **Stale-session cron:** [`StaleSessionCleanup.yml`](../../../../.github/workflows/StaleSessionCleanup.yml) runs daily at 02:00 UTC and unwinds any session stuck `in_progress` for more than 48h, tagging them `FailureReason='stale_timeout'`. The same job now also calls `apps.cli.db.sweep_claim_stages` to clean up Phase-1 orphaned `staged_complete{}` entries on the MovieClaim Durable Object (cutoff 6h by default, server-floored to ≥ 1h). Its 90-day configuration-snapshot retention deletion targets Operations D1 only: it applies on the schedule and on manual `all` or `operations` apply runs; manual `history` and `reports` scopes only preview snapshot expiry and do not mutate Operations D1.
+- **Stale-session cron:** [`StaleSessionCleanup.yml`](../../../../.github/workflows/StaleSessionCleanup.yml) runs daily at 02:00 UTC and unwinds any session that carries a `RunId` and has been stuck `in_progress` for more than 48h, tagging them `FailureReason='stale_timeout'`. RunId-less sessions (local or API runs) are skipped; roll them back with `python3 -m apps.cli.db.rollback --session-id <id> --scope all --apply`. rclone inventory scans run from GitHub Actions carry their `RunId`, so a stuck scan is rolled back and its `RcloneInventoryStaging_<sid>` table dropped; the live `RcloneInventory` is untouched. The same job now also calls `apps.cli.db.sweep_claim_stages` to clean up Phase-1 orphaned `staged_complete{}` entries on the MovieClaim Durable Object (cutoff 6h by default, server-floored to ≥ 1h). Its 90-day configuration-snapshot retention deletion targets Operations D1 only: it applies on the schedule and on manual `all` or `operations` apply runs; manual `history` and `reports` scopes only preview snapshot expiry and do not mutate Operations D1.
 - **MovieClaim cross-session rollback safety (Phase 1):** detail-page completions are now staged per-session on the MovieClaim DO before they enter the permanent `completed_committed[]` list. `apps.cli.db.commit_session` promotes the stage on success; `apps.cli.db.rollback` calls `rollback_staged_movies` (up to 3 attempts in total, `--claim-rollback-attempts`) after the DB rollback, for the sessions whose rollback did not fail (with `--apply` and without `--no-claim-rollback`). A failed peer session no longer blocks an ad-hoc retry on the same href in another session — only `completed_committed[]` does. See [`docs/handbook/zh/self-hoster/proxy-coordinator.md` §15.2](../../zh/self-hoster/proxy-coordinator.md) for the protocol and `JAVDB_AutoSpider.wiki/Cross-Runner-State.md` §2.3 for the runtime semantics.
 
 For a structured advisory before deciding whether rollback is safe, run the ADR-026 diagnosis assistant:
@@ -362,8 +362,6 @@ For incident response, ad-hoc cleanup, or rolling back a specific session you kn
 3. Leave dry_run=true on the first run. Inspect the JSON summary in the
    "Run rollback" step + the rollback-log artifact.
 4. If the diff matches expectations, dispatch again with dry_run=false.
-5. Confirm via Actions logs that drift_total=0 (no concurrent-run drift).
-   If drift_total>0, see "Drift handling" below.
 ```
 
 The workflow's **concurrency group** is `rollback-d1`, so two operators can't accidentally run rollbacks in parallel.
@@ -423,7 +421,7 @@ python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 -
 - `0` — success / dry-run completed cleanly
 - `2` — refused: session has `Status='committed'` and `--force` was not passed, OR a pending `finalizing` session under `--no-auto-resume-finalizing` (only refused when `--scope` is `reports`, `history` or `all`), OR a candidate session predates `--run-started-at` by more than 1 hour (cross-day reject — pass `--force` to override), OR `--run-started-at` could not be parsed
 - `3` — could not connect to D1 / SQLite
-- `4` — partial failure or rollback drift, or refusals of different kinds in one run (a committed / `finalizing` refusal plus a cross-day reject); inspect the JSON summary and logs
+- `4` — partial failure (a session's rollback errored), or refusals of different kinds in one run (a committed / `finalizing` refusal plus a cross-day reject); inspect the JSON summary and logs
 
 The CLI prints a JSON summary at the end with per-table counts; pipe it to `jq` for inspection. Drift / orphan_pruned counters are also appended to `reports/D1/d1_drift.jsonl` and (under GitHub Actions) `$GITHUB_OUTPUT` so downstream steps and email notifications can react.
 
@@ -491,13 +489,7 @@ A "drift" event was logged by the retired audit replay whenever rollback couldn'
 - A manual SQL fix changed the row's `SessionId` after the audit row was written.
 - The audit row references a row that was already deleted by a different rollback.
 
-When `drift_total > 0`:
-
-1. Read the warning lines from the rollback log — they include the table name and the conflicting row's `Id`.
-2. Decide whether the concurrent run's data is more recent (usually yes — leave the drift in place).
-3. Do not expect a re-run of `apps.cli.db.rollback --scope history --session-id <id> --apply` to undo the concurrent run: it only deletes this session's `Pending*` rows or resumes a `finalizing` session, and no longer replays audit rows.
-
-The CLI exits with code `4` to surface partial failures so an operator notices.
+The `drift_total` and `orphan_pruned_total` counters are kept as always-`0` legacy fields in the JSON summary and `$GITHUB_OUTPUT`; they no longer affect the exit code.
 
 ### ADR-009 drift diagnosis and guarded apply
 

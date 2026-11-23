@@ -1454,6 +1454,7 @@ def db_commit_session_history(
     Returns aggregate per-table counts.  Callers should treat the
     function as the canonical "drain pending" entry point; recovery
     from a crash midway through is via :func:`db_resume_finalizing_session`.
+    Raises :class:`LookupError` when the ReportSessions row is missing.
     """
     _ensure_imports()
     from javdb.storage.db._db_reports import (
@@ -1478,7 +1479,10 @@ def db_commit_session_history(
         session_id, db_path=reports_db_path,
     )
     if state is None:
-        return counts
+        raise LookupError(
+            f"db_commit_session_history: session {session_id} not found in "
+            f"ReportSessions; refusing to report an empty drain as committed"
+        )
     write_mode, status = state
     if write_mode != "pending":
         raise ValueError(
@@ -1673,14 +1677,10 @@ def db_resume_finalizing_session(
         session_id, db_path=reports_db_path,
     )
     if state is None:
-        return {
-            "movies_upserted": 0,
-            "torrents_upserted": 0,
-            "torrents_deleted": 0,
-            "pending_marked_applied": 0,
-            "pending_deleted": 0,
-            "hrefs_processed": 0,
-        }
+        raise LookupError(
+            f"db_resume_finalizing_session: session {session_id} not found in "
+            f"ReportSessions; refusing to report an empty drain as committed"
+        )
     write_mode, status = state
     if write_mode != "pending":
         raise ValueError(

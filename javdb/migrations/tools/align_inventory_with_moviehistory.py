@@ -811,11 +811,12 @@ def _open_alignment_session() -> str:
 def _verify_adoptable_session(session_id: str) -> None:
     """Fail fast if an explicit ``--session-id`` cannot receive staged history.
 
-    Staging never validates ``ReportSessions``, and the commit is a no-op for a
-    session that does not exist (empty drain) or is already ``committed`` (the
-    residual-cleanup branch just deletes the freshly-staged pending rows). Either
-    way the run would exit 0 having written nothing. Require the row to exist,
-    be pending mode, and still be ``in_progress`` so commit can actually drain.
+    Staging never validates ``ReportSessions``. The commit raises for a session
+    that does not exist (the outer guard then rolls back the staged pending
+    rows) and is a no-op for one already ``committed`` (the residual-cleanup
+    branch just deletes the freshly-staged pending rows). Either way the run
+    writes nothing, so fail before scraping: require the row to exist, be
+    pending mode, and still be ``in_progress`` so commit can actually drain.
     """
     from javdb.storage.db._db_reports import db_get_session_status
 

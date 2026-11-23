@@ -63,7 +63,7 @@
 - **找不到 session_id？** 传入 `run_id` + `attempt`（失败运行的 GitHub 标识）— rollback CLI 的首选查找路径会找到该运行中 `ReportSessions` 行仍带有其 `RunId`/`RunAttempt` 的每个 session。`session_id` 为空时，RollbackD1 工作流还需要提供 `run_started_at`。`run_started_at` 仍可作为回退时间窗口扫描：未设置 `--include-orphaned` 时，仅在 `session_id` / `run_id` 都没有找到 session 时使用，并只保留该运行的 session（`RunId` 为空的 session 会被跳过；请用 `session_id` 指定它们）。`--include-orphaned` 让扫描无条件执行且不过滤（遗留的扫描改为可选，以避免误伤兄弟 session）。
 - **跨日拒绝：** CLI 会拒绝任何 `DateTimeCreated` 早于 `--run-started-at` 超过一小时的候选 session。这防止了 2026-05-08 事件类型——一个过期的 `--session-id` 意外指向了前一天的 session。传入 `--force` 可覆盖。
 - **成功运行受保护。** 任何标记为 `Status='committed'` 的 session 在未设置 `force=true` 时拒绝回滚。如果 crash 在 status flip 后留下 pending-table 残留，`db_resume_finalizing_session` / `db_commit_session_history` 只清理残留，不会重跑正式表 upsert。
-- **过期 session 定时任务：** [`StaleSessionCleanup.yml`](../../../../.github/workflows/StaleSessionCleanup.yml) 每天 UTC 02:00 运行，清理任何停留在 `in_progress` 超过 48 小时的 session，标记为 `FailureReason='stale_timeout'`。同一任务现在还调用 `apps.cli.db.sweep_claim_stages` 清理 Phase-1 中在 MovieClaim Durable Object 上孤立的 `staged_complete{}` 条目（默认截止 6h，服务器端下限 ≥ 1h）。其 90 天配置快照保留删除仅针对 Operations D1：定时运行，以及手动 `all` 或 `operations` apply 运行会执行删除；手动 `history` 和 `reports` 范围仅预览快照过期情况，不会变更 Operations D1。
+- **过期 session 定时任务：** [`StaleSessionCleanup.yml`](../../../../.github/workflows/StaleSessionCleanup.yml) 每天 UTC 02:00 运行，清理带有 `RunId` 且停留在 `in_progress` 超过 48 小时的 session，标记为 `FailureReason='stale_timeout'`。没有 `RunId` 的 session（本地或 API 运行）会被跳过，需用 `python3 -m apps.cli.db.rollback --session-id <id> --scope all --apply` 手动回滚。从 GitHub Actions 运行的 rclone 库存扫描会带上 `RunId`，因此卡住的扫描会被回滚并删除其 `RcloneInventoryStaging_<sid>` 表；正式的 `RcloneInventory` 不受影响。同一任务现在还调用 `apps.cli.db.sweep_claim_stages` 清理 Phase-1 中在 MovieClaim Durable Object 上孤立的 `staged_complete{}` 条目（默认截止 6h，服务器端下限 ≥ 1h）。其 90 天配置快照保留删除仅针对 Operations D1：定时运行，以及手动 `all` 或 `operations` apply 运行会执行删除；手动 `history` 和 `reports` 范围仅预览快照过期情况，不会变更 Operations D1。
 - **MovieClaim 跨 session rollback 安全性（Phase 1）：** 详情页完成状态现在在 MovieClaim DO 上按 session 暂存，然后再进入永久的 `completed_committed[]` 列表。`apps.cli.db.commit_session` 在成功时提升暂存状态；`apps.cli.db.rollback` 在 DB 回滚完成后，对回滚未失败的 session 调用 `rollback_staged_movies`（总共最多尝试 3 次，`--claim-rollback-attempts`；仅在 `--apply` 且未设 `--no-claim-rollback` 时）。一个失败的对等 session 不再阻止另一个 session 对同一 href 的临时重试——只有 `completed_committed[]` 才有阻止效果。参见 [`docs/handbook/zh/self-hoster/proxy-coordinator.md` §15.2](../../zh/self-hoster/proxy-coordinator.md) 了解协议及 `JAVDB_AutoSpider.wiki/Cross-Runner-State.md` §2.3 了解运行时语义。
 
 在判断 rollback 是否安全之前，如需结构化建议，可运行 ADR-026 诊断助手：
@@ -360,8 +360,6 @@ cleanup-on-failure:
 3. 首次运行保持 dry_run=true。检查"Run rollback"步骤中的
    JSON 摘要及 rollback-log 制品。
 4. 如果差异符合预期，以 dry_run=false 再次分发。
-5. 通过 Actions 日志确认 drift_total=0（无并发运行漂移）。
-   如果 drift_total>0，参见下方"漂移处理"。
 ```
 
 该工作流的**并发组**为 `rollback-d1`，因此两个操作员不会意外并行运行 rollback。
@@ -421,7 +419,7 @@ python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 -
 - `0` — 成功 / 干运行顺利完成
 - `2` — 拒绝：session 为 `Status='committed'` 且未传入 `--force`，或在 `--no-auto-resume-finalizing` 下遇到 pending `finalizing` session（仅当 `--scope` 为 `reports`、`history` 或 `all` 时拒绝），或候选 session 早于 `--run-started-at` 超过 1 小时（跨日拒绝——传入 `--force` 覆盖），或 `--run-started-at` 无法解析
 - `3` — 无法连接到 D1 / SQLite
-- `4` — 部分失败或 rollback 漂移，或同一次运行中出现不同类型的拒绝（committed / `finalizing` 拒绝加上跨日拒绝）；检查 JSON 摘要和日志
+- `4` — 部分失败（某个 session 回滚出错），或同一次运行中出现不同类型的拒绝（committed / `finalizing` 拒绝加上跨日拒绝）；检查 JSON 摘要和日志
 
 CLI 在结束时打印 JSON 摘要，包含每个表的计数；可通过管道传给 `jq` 检查。漂移 / orphan_pruned 计数器也会追加到 `reports/D1/d1_drift.jsonl`，在 GitHub Actions 下还会写入 `$GITHUB_OUTPUT`，以便下游步骤和邮件通知做出响应。
 
@@ -489,13 +487,7 @@ ORDER BY movie_changes DESC;
 - 手动 SQL 修复在 audit 行写入后更改了行的 `SessionId`。
 - Audit 行引用的行已被另一次 rollback 删除。
 
-当 `drift_total > 0` 时：
-
-1. 阅读 rollback 日志中的警告行——它们包含表名和冲突行的 `Id`。
-2. 判断并发运行的数据是否更新（通常是——保留漂移不变）。
-3. 不要指望重新运行 `apps.cli.db.rollback --scope history --session-id <id> --apply` 能撤销并发运行：它只删除本 session 的 `Pending*` 行或恢复 `finalizing` session，不再重放 audit 行。
-
-CLI 以退出码 `4` 退出以暴露部分失败，让操作员注意到。
+`drift_total` 和 `orphan_pruned_total` 计数器作为恒为 `0` 的遗留字段保留在 JSON 摘要和 `$GITHUB_OUTPUT` 中；它们不再影响退出码。
 
 ### ADR-009 漂移诊断与受保护 apply
 

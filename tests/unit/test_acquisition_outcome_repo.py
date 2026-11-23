@@ -221,3 +221,49 @@ def test_insert_only_leaves_an_existing_row_and_rejects_a_cas(conn):
         repo.upsert(AcquisitionOutcomeRecord(qb_hash="h1", state="queued"),
                     insert_only=True, expected_state="completed")
     assert repo.get("h1").state == "completed"
+
+
+class _D1ReadsDown:
+    """A DualConnection whose D1 reads fail: plain reads fall back to the SQLite mirror."""
+    d1_failure_count = 0
+
+    def __init__(self, mirror):
+        self._mirror = mirror
+
+    def execute(self, sql, params=()):
+        return self._mirror.execute(sql, params)
+
+    def execute_authoritative(self, sql, params=()):
+        raise RuntimeError("D1 unreachable")
+
+
+def test_has_completed_since_never_answers_from_the_mirror(conn):
+    """Dual mode: a stale mirror completion must not release a dedup purge (BFR-052)."""
+    AcquisitionOutcomeRepo(conn).upsert(AcquisitionOutcomeRecord(
+        qb_hash="h1", video_code="ABC-123", category="subtitle", state="completed",
+        queued_at="2026-11-20T12:05:00Z", completed_at="2026-11-21T00:00:00Z"))
+    repo = AcquisitionOutcomeRepo(_D1ReadsDown(conn))
+    with pytest.raises(RuntimeError, match="D1 unreachable"):
+        repo.has_completed_since("ABC-123", "subtitle", "2026-11-20T00:00:00")
+
+
+def test_revoke_completion_raises_when_d1_cannot_be_read(conn):
+    """The row lives only on D1: a mirror miss must not count as a landed revoke."""
+    repo = AcquisitionOutcomeRepo(_D1ReadsDown(conn))
+    with pytest.raises(RuntimeError, match="D1 unreachable"):
+        repo.revoke_completion("h1", "2026-11-22T00:00:00Z")
+
+
+@pytest.mark.parametrize("state, read", [
+    ("downloading", lambda r: r.list_active()),
+    ("failed", lambda r: r.list_failed()),
+    ("queued", lambda r: r.list_pending_landing()),
+    ("completed", lambda r: r.list_credentialed(["h1"])),
+], ids=["list_active", "list_failed", "list_pending_landing", "list_credentialed"])
+def test_decision_list_reads_never_fall_back_to_the_mirror(conn, state, read):
+    """Reconcile writes D1 from these lists, so mirror rows must never feed them."""
+    AcquisitionOutcomeRepo(conn).upsert(AcquisitionOutcomeRecord(
+        qb_hash="h1", video_code="ABC-123", state=state))
+    repo = AcquisitionOutcomeRepo(_D1ReadsDown(conn))
+    with pytest.raises(RuntimeError, match="D1 unreachable"):
+        read(repo)

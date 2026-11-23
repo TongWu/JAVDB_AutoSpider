@@ -612,7 +612,7 @@ python3 -m apps.cli.login
 | `0` | 成功（或试运行完成且无错误） |
 | `2` | Session 已提交（未使用 `--force` 时拒绝）、在 `--no-auto-resume-finalizing` 下被拒绝的 pending `finalizing` session、跨日拒绝，或 `--run-started-at` 无法解析 |
 | `3` | 无法连接到 D1/SQLite |
-| `4` | 部分失败（某个 session 回滚出错）、同一次运行中出现不同类型的拒绝（committed / `finalizing` 加上跨日拒绝），或 `--apply` 后 `drift_total > 0` |
+| `4` | 部分失败（某个 session 回滚出错）、同一次运行中出现不同类型的拒绝（committed / `finalizing` 加上跨日拒绝） |
 
 ### 示例
 

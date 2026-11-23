@@ -211,7 +211,7 @@ class TestReplacementAccepted:
         # in the gdrive ledger and promotes the queued replacement to in_library.
         from javdb.ops.reconcile.service import _derive_in_library
         _queue(repo, "ABC-123", "subtitle", "2026-11-20T12:05:00Z", state="queued")
-        ledger = SimpleNamespace(list_present_video_codes=lambda _sources: ["ABC-123"])
+        ledger = SimpleNamespace(list_present_video_codes=lambda _sources, **_kw: ["ABC-123"])
         assert _derive_in_library(ledger, repo, "2026-11-20T13:00:00Z") == 1
         assert repo.get("h1").state == "in_library"
         assert not service._replacement_accepted(_row("中字"), lambda: repo)

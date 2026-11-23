@@ -424,7 +424,7 @@ PikPak 云下载桥接的配置。桥接从 qBittorrent 读取磁力链接并将
 
 只有在 PikPak 报告离线任务完成后，才会从 qBittorrent 删除该种子（及其文件）。每个被接受的任务都会先在
 `PikpakHistory` 中记录为 `submitted`（含任务 id），然后才会在 qBittorrent 中暂停或删除任何内容。任务完成前种子保持暂停；之后每次桥接运行都会重新检查——完成 → 从 qBittorrent 删除并标记
-`success`，失败 → 恢复种子并标记 `failed`。提交后 7 天仍未完成的任务按失败处理（恢复种子）。
+`success`，失败 → 恢复种子并标记 `failed`。提交后 7 天仍未完成的任务按失败处理（恢复种子），且该种子不会再次提交到 PikPak，而是留在 qBittorrent 中。例外：若超期是在 PikPak 任务列表无法读取时记录的，或记录的任务 phase 为空，下次运行仍会再提交（并暂停）一次。重新添加同一种子不会改变这一点。要重试，请为该 hash 追加一条更新的 `PikpakHistory` 行（例如 `TransferStatus` 为 `failed`、`ErrorMessage` 为 `manual retry`）；若改为删除超期行，较早的 `submitted` 行会重新生效，只会再次超期。
 任何提交失败也会恢复种子，因此不会有种子在没有待处理 PikPak 任务的情况下一直暂停。
 
 qBittorrent 副本删除后，该种子的 `AcquisitionOutcome` 行变为 `offloaded`（不是 `completed`）。

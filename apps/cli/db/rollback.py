@@ -44,9 +44,9 @@ Exit codes
   much older than ``--run-started-at`` (cross-day reject); refused
   without ``--force``
 * 3 — could not connect to D1 / SQLite
-* 4 — partial failure (one or more sessions left ``Status='failed'``
-  with non-zero ``drift_skipped``); operator should investigate the
-  drift log and re-run with ``--scope`` if needed
+* 4 — partial failure: one or more sessions' rollback raised, or
+  refusals of different kinds in one run (committed/finalizing plus
+  cross-day reject); inspect the JSON summary and logs
 
 Implementation note
 -------------------

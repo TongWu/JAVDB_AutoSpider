@@ -102,3 +102,39 @@ def test_upsert_batch_updates_existing_rows(repo):
 
 def test_upsert_batch_empty_is_noop(repo):
     assert repo.upsert_batch([]) == 0
+
+
+class _D1ReadsDown:
+    """A DualConnection whose D1 reads fail: plain reads fall back to the SQLite mirror."""
+    row_factory = None
+
+    def __init__(self, mirror):
+        self._mirror = mirror
+
+    def execute(self, sql, params=()):
+        return self._mirror.execute(sql, params)
+
+    def executemany(self, sql, seq):
+        return self._mirror.executemany(sql, seq)
+
+    def execute_authoritative(self, sql, params=()):
+        raise RuntimeError("D1 unreachable")
+
+
+@pytest.mark.parametrize("call", [
+    lambda r: r.list_by_source("gdrive", authoritative=True),
+    lambda r: r.list_present_video_codes(("gdrive",), authoritative=True),
+    lambda r: r.mark_absent("gdrive", present_keys=set()),
+])
+def test_write_deciding_reads_never_fall_back_to_the_mirror(repo, call):
+    """Reconcile derives D1 writes from these reads, so the lagging mirror must not answer."""
+    repo.upsert(OwnershipLedgerRecord("A", "gdrive", "c1", observed_at="t"))
+    with pytest.raises(RuntimeError, match="D1 unreachable"):
+        call(OwnershipLedgerRepo(_D1ReadsDown(repo._conn)))
+
+
+def test_display_reads_stay_plain(repo):
+    repo.upsert(OwnershipLedgerRecord("A", "gdrive", "c1", observed_at="t"))
+    down = OwnershipLedgerRepo(_D1ReadsDown(repo._conn))
+    assert [r.video_code for r in down.list_by_source("gdrive")] == ["A"]
+    assert down.list_present_video_codes(("gdrive",)) == {"A"}

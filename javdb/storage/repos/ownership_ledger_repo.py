@@ -23,6 +23,12 @@ class OwnershipLedgerRepo:
 
     _UPSERT_SQL: str = ""
 
+    def _read(self, sql: str, params, authoritative: bool = True):
+        """With *authoritative*, a failed D1 read raises instead of being
+        answered from a DualConnection's lagging SQLite mirror (BFR-052)."""
+        execute = getattr(self._conn, "execute_authoritative", None) if authoritative else None
+        return (execute if callable(execute) else self._conn.execute)(sql, params)
+
     @classmethod
     def _upsert_sql(cls) -> str:
         if not cls._UPSERT_SQL:
@@ -74,10 +80,10 @@ class OwnershipLedgerRepo:
         ).fetchone()
         return None if row is None else _row_to_record(row)
 
-    def list_by_source(self, source: str) -> list[OwnershipLedgerRecord]:
-        rows = self._conn.execute(
+    def list_by_source(self, source: str, *, authoritative: bool = False) -> list[OwnershipLedgerRecord]:
+        rows = self._read(
             f"SELECT {', '.join(_COLUMNS)} FROM OwnershipLedger WHERE source = ?",
-            [source],
+            [source], authoritative,
         ).fetchall()
         return [_row_to_record(r) for r in rows]
 
@@ -86,7 +92,7 @@ class OwnershipLedgerRepo:
         *present_keys* to present=0 (audit-preserving; never deletes). Returns the
         number of rows swept."""
         present = {(vc, cat) for vc, cat in present_keys}
-        rows = self._conn.execute(
+        rows = self._read(
             "SELECT video_code, category FROM OwnershipLedger "
             "WHERE source = ? AND present = 1",
             [source],
@@ -105,15 +111,15 @@ class OwnershipLedgerRepo:
         )
         return len(to_sweep)
 
-    def list_present_video_codes(self, sources: Iterable[str]) -> set[str]:
+    def list_present_video_codes(self, sources: Iterable[str], *, authoritative: bool = False) -> set[str]:
         """Distinct video_codes with present=1 in any of *sources*."""
         sources = tuple(sources)
         if not sources:
             return set()
         placeholders = ", ".join(["?"] * len(sources))
-        rows = self._conn.execute(
+        rows = self._read(
             f"SELECT DISTINCT video_code FROM OwnershipLedger "
             f"WHERE present = 1 AND source IN ({placeholders})",
-            list(sources),
+            list(sources), authoritative,
         ).fetchall()
         return {r["video_code"] for r in rows}

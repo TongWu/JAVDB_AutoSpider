@@ -613,7 +613,7 @@ Undoes D1/SQLite writes from an in-progress or failed workflow run. Supports bot
 | `0` | Success (or dry-run finished with no errors) |
 | `2` | Session is committed (refused without `--force`), a pending `finalizing` session refused under `--no-auto-resume-finalizing`, cross-day reject, or an unparseable `--run-started-at` |
 | `3` | Cannot connect to D1/SQLite |
-| `4` | Partial failure (a session's rollback errored), refusals of different kinds in one run (committed / `finalizing` plus cross-day), or `drift_total > 0` after `--apply` |
+| `4` | Partial failure (a session's rollback errored), refusals of different kinds in one run (committed / `finalizing` plus cross-day) |
 
 ### Examples
 

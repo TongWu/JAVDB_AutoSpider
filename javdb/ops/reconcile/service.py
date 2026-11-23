@@ -175,11 +175,11 @@ def mark_offloaded(qb_hash: str, *, repo=None) -> bool:
         with _repo_ctx(repo) as r:
             failures_before = getattr(r._conn, "d1_failure_count", 0)
             r.mark_state(qb_hash, "offloaded", last_seen_at=now, state_changed_at=now)
-            # Non-strict dual mode only logs D1's CHECK rejection as drift; a failed
-            # D1 read falls back to SQLite, so the counter is checked as well as the row.
+            # Non-strict dual mode only logs D1's CHECK rejection as drift while SQLite
+            # applies the write, so the counter is checked as well as D1's own row.
             if getattr(r._conn, "d1_failure_count", 0) > failures_before:
                 raise RuntimeError("'offloaded' mark was rejected by D1")
-            row = r.get(qb_hash)
+            row = r.get(qb_hash, authoritative=True)
             if row is None or row.state != "offloaded":
                 raise RuntimeError(f"'offloaded' did not land (read back {row and row.state!r})")
         return True
@@ -600,7 +600,7 @@ def run_ownership(
             # Delta: load existing rows for this source and only write changes.
             existing = {
                 (rec.video_code, rec.category): rec
-                for rec in r.list_by_source(source)
+                for rec in r.list_by_source(source, authoritative=True)
             }
             changed: list[OwnershipLedgerRecord] = []
             unchanged_keys: list[tuple[str, str, str]] = []
@@ -660,7 +660,7 @@ def _derive_in_library(ledger_repo, outcome_repo, now: str) -> int:
     from javdb.parsing.common import normalise_code
     owned = {
         normalise_code(c)
-        for c in ledger_repo.list_present_video_codes(PERSISTENT_OWNERSHIP_SOURCES)
+        for c in ledger_repo.list_present_video_codes(PERSISTENT_OWNERSHIP_SOURCES, authoritative=True)
     }
     if not owned:
         return 0

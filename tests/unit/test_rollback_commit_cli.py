@@ -44,7 +44,7 @@ def test_rollback_normalize_returns_none_for_invalid_timestamp():
     assert rollback_core.normalize_run_started_at("not-a-time") is None
 
 
-def test_rollback_returns_partial_failure_on_real_drift(monkeypatch, capsys):
+def _stub_single_session_rollback(monkeypatch, fake_rollback):
     monkeypatch.setattr(rollback, "init_db", lambda: None)
     monkeypatch.setattr(rollback, "close_db", lambda: None)
     monkeypatch.setattr(
@@ -55,17 +55,38 @@ def test_rollback_returns_partial_failure_on_real_drift(monkeypatch, capsys):
     monkeypatch.setattr(
         rollback_core, "_detect_cross_day", lambda *args, **kwargs: False,
     )
-    monkeypatch.setattr(
-        rollback_core,
-        "db_rollback_session",
-        lambda *_args, **_kwargs: {"history": {"drift_skipped": 1}},
-    )
+    monkeypatch.setattr(rollback_core, "db_rollback_session", fake_rollback)
     monkeypatch.setattr(rollback_core, "_emit_metrics", lambda summary: None)
+
+
+def test_rollback_drift_counter_does_not_change_exit_code(monkeypatch, capsys):
+    """BFR-052: ``drift_skipped`` is a retired audit-replay counter.
+
+    Pending rollback never produces it, so a non-zero value must not turn
+    a successful rollback into exit 4. The field is still emitted.
+    """
+    _stub_single_session_rollback(
+        monkeypatch,
+        lambda *_args, **_kwargs: {
+            "history": {"drift_skipped": 1, "mode": "rollback_pending"},
+        },
+    )
 
     rc = rollback.main(["--session-id", "7", "--apply"])
 
-    assert rc == 4
+    assert rc == 0
     assert '"drift_total": 1' in capsys.readouterr().out
+
+
+def test_rollback_returns_4_when_a_session_rollback_raises(monkeypatch):
+    """The live exit-4 path: a session's rollback raised (not a refusal)."""
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    _stub_single_session_rollback(monkeypatch, _boom)
+
+    assert rollback.main(["--session-id", "7", "--apply"]) == 4
 
 
 def test_commit_session_explicit_id_survives_window_lookup_failure(monkeypatch):

@@ -702,6 +702,136 @@ def test_scan_marks_local_session_committed_after_inventory_swap(
     assert not any(item[0] == "merge_inventory" for item in order if isinstance(item, tuple))
 
 
+def _scan_argv(output):
+    return [
+        "rclone_manager",
+        "--scan",
+        "--root-path",
+        "gdrive:/root",
+        "--output",
+        str(output),
+    ]
+
+
+def _incoming_inventory_row():
+    incoming = {field: "" for field in INVENTORY_FIELDNAMES}
+    incoming.update({
+        "video_code": "NEW-001",
+        "folder_path": "2026/new/NEW-001",
+        "folder_size": 1,
+        "file_count": 1,
+        "scan_datetime": "2026-05-05 00:00:00",
+    })
+    return incoming
+
+
+@pytest.mark.usefixtures("configured_gdrive_root")
+def test_scan_session_stamps_github_run_identity(
+    monkeypatch, tmp_path, storage_mode_db
+):
+    """BFR-052: scan sessions carry (RunId, RunAttempt) so the stale cron sees them."""
+    import javdb.integrations.rclone.manager.service as rm
+    from javdb.storage.db import get_db
+
+    incoming = _incoming_inventory_row()
+
+    def fake_scan(*_args, row_callback=None, **_kwargs):
+        row_callback([incoming])
+        return 1, 0
+
+    monkeypatch.setenv("GITHUB_RUN_ID", "424242")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setattr(rm, "RCLONE_CONFIG_BASE64", "")
+    monkeypatch.setattr(rm, "check_rclone_installed", lambda: (True, "ok"))
+    monkeypatch.setattr(rm, "check_remote_exists", lambda _remote: (True, "ok"))
+    monkeypatch.setattr(rm, "scan_inventory", fake_scan)
+    monkeypatch.setattr(rm, "export_db_to_csv", lambda _path: None)
+    monkeypatch.setattr(sys, "argv", _scan_argv(tmp_path / "inventory.csv"))
+
+    assert main() == 0
+    with get_db() as conn:
+        sessions = conn.execute(
+            "SELECT RunId, RunAttempt, Status FROM ReportSessions "
+            "WHERE ReportType='rclone_inventory'"
+        ).fetchall()
+    assert [(r["RunId"], r["RunAttempt"], r["Status"]) for r in sessions] == [
+        ("424242", 2, "committed"),
+    ]
+
+
+@pytest.mark.usefixtures("configured_gdrive_root")
+def test_interrupted_scan_session_is_found_by_default_stale_finder(
+    monkeypatch, tmp_path, storage_mode_db
+):
+    """BFR-052: a cancelled scan leaves an in_progress session the default
+    (RunId-required) stale finder now picks up, so the cron rolls it back."""
+    import javdb.integrations.rclone.manager.service as rm
+    from javdb.storage.db import get_db
+    from javdb.storage.repos.session_lifecycle_repo import SessionLifecycleRepo
+
+    incoming = _incoming_inventory_row()
+
+    def fake_scan(*_args, row_callback=None, **_kwargs):
+        row_callback([incoming])
+        raise KeyboardInterrupt  # runner cancel / timeout (SIGINT)
+
+    monkeypatch.setenv("GITHUB_RUN_ID", "424242")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setattr(rm, "RCLONE_CONFIG_BASE64", "")
+    monkeypatch.setattr(rm, "check_rclone_installed", lambda: (True, "ok"))
+    monkeypatch.setattr(rm, "check_remote_exists", lambda _remote: (True, "ok"))
+    monkeypatch.setattr(rm, "scan_inventory", fake_scan)
+    monkeypatch.setattr(sys, "argv", _scan_argv(tmp_path / "inventory.csv"))
+
+    with pytest.raises(KeyboardInterrupt):
+        main()
+
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT Id, Status FROM ReportSessions "
+            "WHERE ReportType='rclone_inventory'"
+        ).fetchall()
+        assert [r["Status"] for r in rows] == ["in_progress"]
+        sid = rows[0]["Id"]
+        conn.execute(
+            "UPDATE ReportSessions SET DateTimeCreated = "
+            "datetime('now', '-72 hours') WHERE Id = ?",
+            (sid,),
+        )
+
+    stale = SessionLifecycleRepo().find_stale_pending_sessions(max_age_hours=48)
+    assert [row[0] for row in stale] == [sid]
+
+
+def test_api_scan_passes_github_run_identity_to_session(
+    monkeypatch, tmp_path
+):
+    """BFR-052: the API path (run_rclone_manager) stamps the run identity too."""
+    import javdb.integrations.rclone.manager.service as rm
+
+    order = []
+    created = []
+    monkeypatch.setenv("GITHUB_RUN_ID", "777")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "not-a-number")
+    monkeypatch.setattr(rm, "RCLONE_CONFIG_BASE64", "")
+    monkeypatch.setattr(rm, "check_rclone_installed", lambda: (True, "ok"))
+    monkeypatch.setattr(rm, "check_remote_exists", lambda _remote: (True, "ok"))
+    monkeypatch.setattr(rm, "scan_inventory", lambda *_a, **_k: (0, 0))
+    _patch_rclone_repo_mocks(
+        monkeypatch, rm, order,
+        {"create_report_session": lambda **kw: created.append(kw) or 123},
+    )
+    monkeypatch.setattr(rm, "REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr(rm, "resolve_rclone_root", lambda _p: ("gdrive", "root"))
+
+    rm.run_rclone_manager(scan=True, report=False, execute=False)
+
+    assert len(created) == 1
+    assert created[0]["run_id"] == "777"
+    # A malformed GITHUB_RUN_ATTEMPT degrades to None rather than crashing.
+    assert created[0]["run_attempt"] is None
+
+
 @pytest.mark.usefixtures("configured_gdrive_root")
 def test_scan_year_filter_merges_staging_instead_of_full_swap(
     monkeypatch, tmp_path, storage_mode_db

@@ -510,15 +510,6 @@ def _drive_rollback(args: argparse.Namespace) -> tuple[dict, int]:
         return (summary, 4)
     if refused_sessions:
         return (summary, 2)
-    if drift_total > 0 and not args.dry_run:
-        logger.warning(
-            "Rollback completed but %d audit row(s) skipped due to "
-            "concurrent-run drift; check the logs above and consider "
-            "re-running with --scope history once the conflicting run "
-            "settles.",
-            drift_total,
-        )
-        return (summary, 4)
     return (summary, 0)
 
 

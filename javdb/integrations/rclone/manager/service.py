@@ -127,6 +127,25 @@ def run_manager(
 # Inventory helpers
 # ============================================================================
 
+def _gha_run_identity() -> Tuple[Optional[str], Optional[int]]:
+    """(RunId, RunAttempt) from the GitHub Actions env, or (None, None) locally.
+
+    Stamped on scan staging sessions so StaleSessionCleanup (which skips
+    RunId-less rows) rolls back a stuck one and drops its staging table.
+    """
+    # shortcut: same parsing as align_inventory_with_moviehistory.py and
+    # run_service.py; move to a shared helper if another caller needs it.
+    run_id = os.environ.get('GITHUB_RUN_ID') or None
+    run_attempt: Optional[int] = None
+    raw_attempt = os.environ.get('GITHUB_RUN_ATTEMPT')
+    if raw_attempt:
+        try:
+            run_attempt = int(raw_attempt)
+        except ValueError:
+            run_attempt = None
+    return run_id, run_attempt
+
+
 def parse_root_path(root_path: str):
     """Split ``remote:/path`` into ``(remote_name, folder_path)``."""
     if ':' not in root_path:
@@ -1915,10 +1934,13 @@ def run_rclone_manager(
         # inherited session is owned by the caller.
         created_local_session = staging_sid is None
         if created_local_session:
+            run_id, run_attempt = _gha_run_identity()
             staging_sid = session_repo.create_report_session(
                 report_type="rclone_inventory",
                 report_date=datetime.now().strftime("%Y%m%d"),
                 csv_filename=RCLONE_INVENTORY_CSV,
+                run_id=run_id,
+                run_attempt=run_attempt,
             )
         try:
             # open_rclone_staging is inside the try so a failure here also
@@ -2141,10 +2163,13 @@ def run_manager_from_options(
                 # ADR-046 D2: inherit the explicit session_id (never the global).
                 _staging_session_id = session_id
                 if _staging_session_id is None:
+                    run_id, run_attempt = _gha_run_identity()
                     _staging_session_id = session_repo.create_report_session(
                         report_type="rclone_inventory",
                         report_date=datetime.now().strftime("%Y%m%d"),
                         csv_filename=os.path.basename(output_path),
+                        run_id=run_id,
+                        run_attempt=run_attempt,
                     )
                     _created_local_staging_session = True
                     logger.info(

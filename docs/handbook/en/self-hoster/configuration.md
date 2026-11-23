@@ -475,7 +475,9 @@ as `submitted` (with the task id), before anything is paused or deleted in
 qBittorrent. Until the task completes the torrent stays paused; each later bridge run re-checks it — complete →
 delete from qBittorrent and mark `success`, failed → resume the torrent and mark
 `failed`. A task still not complete 7 days after submission is treated as failed
-(torrent resumed). Any failed submission also resumes the torrent, so nothing is
+(torrent resumed), and that torrent is not submitted to PikPak again; it stays in
+qBittorrent. The exception is an expiry recorded while the PikPak task list could
+not be read, or with an empty task phase: that torrent is submitted (and paused) once more on the next run. Re-adding the same torrent does not change this. To retry, append a newer `PikpakHistory` row for the hash (for example `TransferStatus` `failed`, `ErrorMessage` `manual retry`); deleting the expiry row instead would revive the older `submitted` row, which only expires again. Any failed submission also resumes the torrent, so nothing is
 left paused without a pending PikPak task.
 
 Once the qBittorrent copy is deleted, the torrent's `AcquisitionOutcome` row

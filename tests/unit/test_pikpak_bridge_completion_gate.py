@@ -102,6 +102,7 @@ def bridge(monkeypatch):
     monkeypatch.setattr(svc, "_mark_offloaded", lambda h: offloaded.append(h) or True)
     monkeypatch.setattr(svc, "has_git_credentials", lambda *a, **k: False)
     monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {})
+    monkeypatch.setattr(svc, "load_expired_pikpak_hashes", lambda: set())
     monkeypatch.setattr(
         svc, "save_to_pikpak_history",
         lambda t, status, msg=None, session_id=None: history.append((t["hash"], status, msg)) or True,
@@ -267,6 +268,98 @@ def test_load_submitted_reads_csv_history_in_csv_mode(monkeypatch, tmp_path):
     monkeypatch.setattr(svc, "PIKPAK_HISTORY_FILE", str(hist))
 
     assert svc.load_submitted_pikpak_tasks() == {"h1": ("t1", datetime(2026, 11, 1, 8, 30))}
+
+
+_EXPIRED_MSG = "PikPak offline task t1 not complete after 7 days (phase=PHASE_TYPE_RUNNING)"
+
+
+def test_load_expired_uses_latest_row_per_hash(monkeypatch):
+    rows = [
+        {"Id": 1, "TorrentHash": "h1", "TransferStatus": "submitted",
+         "ErrorMessage": "t1 submitted_at=2026-11-01 08:30:00"},
+        {"Id": 2, "TorrentHash": "h1", "TransferStatus": "failed", "ErrorMessage": _EXPIRED_MSG},
+        {"Id": 3, "TorrentHash": "h2", "TransferStatus": "failed",
+         "ErrorMessage": "PikPak offline task t2 failed"},
+        {"Id": 5, "TorrentHash": "h3", "TransferStatus": "submitted", "ErrorMessage": "t3"},
+        {"Id": 4, "TorrentHash": "h3", "TransferStatus": "failed", "ErrorMessage": _EXPIRED_MSG},
+        # Task list unreadable at the deadline: not a confirmed expiry.
+        {"Id": 6, "TorrentHash": "h4", "TransferStatus": "failed",
+         "ErrorMessage": "PikPak offline task t4 not complete after 7 days (phase=unknown)"},
+        # Task listed without a phase: not confirmed unfinished either.
+        {"Id": 7, "TorrentHash": "h5", "TransferStatus": "failed",
+         "ErrorMessage": "PikPak offline task t5 not complete after 7 days (phase=)"},
+    ]
+
+    class FakeRepo:
+        def load_pikpak_history(self):
+            return rows
+
+    import javdb.infra.config as config
+    import javdb.storage.repos.operations_repo as ops_repo
+    monkeypatch.setattr(config, "use_sqlite", lambda: True)
+    monkeypatch.setattr(ops_repo, "OperationsRepo", FakeRepo)
+
+    assert svc.load_expired_pikpak_hashes() == {"h1"}
+
+
+def test_load_expired_reads_csv_history_in_csv_mode(monkeypatch, tmp_path):
+    hist = tmp_path / "pikpak_history.csv"
+    import csv as _csv
+    with open(hist, "w", newline="", encoding="utf-8-sig") as f:
+        w = _csv.DictWriter(f, fieldnames=["torrent_hash", "transfer_status", "error_message"])
+        w.writeheader()
+        w.writerow({"torrent_hash": "h1", "transfer_status": "failed", "error_message": _EXPIRED_MSG})
+        w.writerow({"torrent_hash": "h2", "transfer_status": "failed", "error_message": _EXPIRED_MSG})
+        w.writerow({"torrent_hash": "h2", "transfer_status": "submitted", "error_message": "t2"})
+
+    import javdb.infra.config as config
+    monkeypatch.setattr(config, "use_sqlite", lambda: False)
+    monkeypatch.setattr(svc, "PIKPAK_HISTORY_FILE", str(hist))
+
+    assert svc.load_expired_pikpak_hashes() == {"h1"}
+
+
+def test_load_expired_fails_open_on_read_error(monkeypatch):
+    class BrokenRepo:
+        def load_pikpak_history(self):
+            raise RuntimeError("d1 down")
+
+    import javdb.infra.config as config
+    import javdb.storage.repos.operations_repo as ops_repo
+    monkeypatch.setattr(config, "use_sqlite", lambda: True)
+    monkeypatch.setattr(ops_repo, "OperationsRepo", BrokenRepo)
+
+    assert svc.load_expired_pikpak_hashes() == set()
+    assert svc.load_submitted_pikpak_tasks() == {}
+
+
+# A hash whose PikPak task expired is handed back to qB for good: re-submitting
+# it would pause the torrent again and oscillate every ~8 days.
+@pytest.mark.parametrize("batch_mode", [True, False])
+def test_expired_hash_is_not_resubmitted(bridge, monkeypatch, batch_mode):
+    monkeypatch.setattr(svc, "load_expired_pikpak_hashes", lambda: {HASH})
+
+    result = bridge(batch_mode)
+
+    assert FakePikPak.instances_downloads == []
+    assert FakeQB.last.stopped == []
+    assert bridge.history == []
+    assert result["filtered_old"] == 0
+
+
+def test_expired_filter_is_per_hash(bridge, monkeypatch):
+    other = dict(TORRENT, hash="b" * 40, name="Other", magnet_uri="magnet:?xt=urn:btih:" + "b" * 40)
+    monkeypatch.setattr(
+        FakeQB, "get_torrents_multiple_categories",
+        lambda self, categories, torrent_filter="downloading": [dict(TORRENT), dict(other)],
+    )
+    monkeypatch.setattr(svc, "load_expired_pikpak_hashes", lambda: {HASH})
+
+    bridge()
+
+    assert FakePikPak.instances_downloads == [other["magnet_uri"]]
+    assert FakeQB.last.stopped == [[other["hash"]]]
+    assert [h for h, _, _ in bridge.history] == [other["hash"]]
 
 
 # A PikPak-only copy is not in the library: the bridge must not mark the

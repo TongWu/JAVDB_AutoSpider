@@ -45,6 +45,7 @@ PIKPAK_ROOT_FOLDER = cfg('PIKPAK_ROOT_FOLDER', PIKPAK_ROOT_FOLDER_DEFAULT)
 # PikPak offline task phases (``task['phase']`` in pikpakapi responses).
 PIKPAK_PHASE_COMPLETE = 'PHASE_TYPE_COMPLETE'
 PIKPAK_PHASE_ERROR = 'PHASE_TYPE_ERROR'
+_PIKPAK_UNFINISHED_PHASES = ('PHASE_TYPE_PENDING', 'PHASE_TYPE_RUNNING')
 _PIKPAK_ALL_PHASES = [
     'PHASE_TYPE_PENDING', 'PHASE_TYPE_RUNNING', PIKPAK_PHASE_ERROR, PIKPAK_PHASE_COMPLETE,
 ]
@@ -59,6 +60,9 @@ _SUBMITTED_AT_SEP = ' submitted_at='
 # A submitted task not COMPLETE after this long is given up: the qB torrent is
 # resumed and the row marked ``failed`` so nothing stays paused forever.
 PIKPAK_SUBMITTED_DEADLINE = timedelta(days=7)
+# Part of the ``failed`` ErrorMessage written at that deadline. A hash whose
+# latest row carries it (with a confirmed phase) is never offloaded again.
+_EXPIRED_MARKER = ' not complete after '
 
 PROXY_HTTP = cfg('PROXY_HTTP', None)
 PROXY_HTTPS = cfg('PROXY_HTTPS', None)
@@ -525,14 +529,9 @@ def save_to_pikpak_history(torrent_info, transfer_status, error_msg=None,
     return ok
 
 
-def load_submitted_pikpak_tasks():
-    """Return ``{torrent_hash: (task_id, submitted_at)}`` for torrents whose
-    latest PikpakHistory row is still ``submitted`` (PikPak task not yet
-    finalized). ``submitted_at`` is a naive local ``datetime`` or ``None``.
-
-    Best effort: on any read failure returns ``{}``, so the paused torrent is
-    simply re-submitted — never deleted without a confirmed completion.
-    """
+def _latest_pikpak_history_rows():
+    """Return ``{torrent_hash: latest PikpakHistory row}``, or ``None`` when
+    the history cannot be read."""
     from javdb.infra.config import use_sqlite
 
     try:
@@ -551,13 +550,27 @@ def load_submitted_pikpak_tasks():
         else:
             rows = []
     except Exception as e:
-        logger.warning(f"Failed to load PikPak history for submitted tasks: {e}")
-        return {}
+        logger.warning(f"Failed to load PikPak history: {e}")
+        return None
 
     latest = {}
     for row in rows:
         if row.get('TorrentHash'):
             latest[row['TorrentHash']] = row
+    return latest
+
+
+def load_submitted_pikpak_tasks():
+    """Return ``{torrent_hash: (task_id, submitted_at)}`` for torrents whose
+    latest PikpakHistory row is still ``submitted`` (PikPak task not yet
+    finalized). ``submitted_at`` is a naive local ``datetime`` or ``None``.
+
+    Best effort: on any read failure returns ``{}``, so the paused torrent is
+    simply re-submitted — never deleted without a confirmed completion.
+    """
+    latest = _latest_pikpak_history_rows()
+    if latest is None:
+        return {}
     tasks = {}
     for h, row in latest.items():
         if row.get('TransferStatus') != PIKPAK_STATUS_SUBMITTED or not row.get('ErrorMessage'):
@@ -569,6 +582,24 @@ def load_submitted_pikpak_tasks():
             submitted_at = None
         tasks[h] = (task_id, submitted_at)
     return tasks
+
+
+def load_expired_pikpak_hashes():
+    """Return hashes whose latest PikpakHistory row is a ``failed`` deadline
+    expiry with a confirmed unfinished (pending/running) phase. Such a torrent
+    stays in qB and is not submitted again, or it would be paused again every
+    ~8 days.
+
+    Any other phase is not counted: ``unknown`` (task list unreadable) or an
+    empty phase means the task may be complete. Best effort: on a read failure
+    returns an empty set (the torrent is just re-submitted once).
+    """
+    return {
+        h for h, row in (_latest_pikpak_history_rows() or {}).items()
+        if row.get('TransferStatus') == 'failed'
+        and _EXPIRED_MARKER in (row.get('ErrorMessage') or '')
+        and any(f"(phase={p})" in row['ErrorMessage'] for p in _PIKPAK_UNFINISHED_PHASES)
+    }
 
 
 # --------------------------
@@ -698,6 +729,11 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     # stopped torrent may fall outside the 'downloading' filter on some qB
     # builds, and must still reach the completion / failure / deadline checks.
     submitted_tasks = load_submitted_pikpak_tasks()
+    # Hashes PikPak already had 7 days for stay in qB (disjoint from
+    # submitted_tasks: a hash has one latest row).
+    expired_hashes = load_expired_pikpak_hashes()
+    if expired_hashes:
+        logger.info(f"{len(expired_hashes)} hashes had a PikPak task expire; they stay in qBittorrent")
     # Every instance is asked for every submitted hash: a copy paused on one
     # instance must be resumed too. If any lookup fails, no submitted task may
     # be finalized as 'failed' this run (a paused copy could be left behind).
@@ -718,7 +754,8 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     old_torrents = [
         t for t in torrents
         if t['hash'] in submitted_tasks
-        or datetime.fromtimestamp(t['added_on']).date() <= cutoff_date
+        or (datetime.fromtimestamp(t['added_on']).date() <= cutoff_date
+            and t['hash'] not in expired_hashes)
     ]
     logger.info(f"Filtered {len(old_torrents)} torrents older than {days} days")
 
@@ -935,7 +972,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                 # Task failed, vanished or timed out: hand the torrent back to qB.
                 if expired and phase not in (None, PIKPAK_PHASE_ERROR):
                     error_msg = (
-                        f"PikPak offline task {task_id} not complete after "
+                        f"PikPak offline task {task_id}{_EXPIRED_MARKER}"
                         f"{PIKPAK_SUBMITTED_DEADLINE.days} days (phase={phase})"
                     )
                     logger.warning(f"{error_msg}: {torrent['name']}; resuming in qBittorrent")

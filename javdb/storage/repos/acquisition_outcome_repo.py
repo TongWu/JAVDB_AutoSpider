@@ -208,13 +208,20 @@ class AcquisitionOutcomeRepo:
         # completed_at (when given) is also checked: a revoke clears it without
         # changing state, so a state match alone cannot tell a miss from a write.
         if getattr(cur, "response_retried", False):
-            row = self.get(qb_hash)
+            row = self.get(qb_hash, authoritative=True)
             return (
                 row is not None
                 and row.state == state
                 and (completed_at is ... or row.completed_at == completed_at)
             )
         return False
+
+    def _read(self, sql: str, params=()):
+        """Read D1 itself under a DualConnection: these reads decide a write or
+        a purge, so a failed D1 read raises instead of being answered from the
+        lagging SQLite mirror (BFR-052)."""
+        execute = getattr(self._conn, "execute_authoritative", None)
+        return (execute if callable(execute) else self._conn.execute)(sql, params)
 
     def get(self, qb_hash: str, *, authoritative: bool = False) -> AcquisitionOutcomeRecord | None:
         """With *authoritative*, a failed D1 read raises instead of being
@@ -238,7 +245,7 @@ class AcquisitionOutcomeRepo:
         out: list[AcquisitionOutcomeRecord] = []
         for i in range(0, len(hashes), 90):
             chunk = hashes[i:i + 90]
-            rows = self._conn.execute(
+            rows = self._read(
                 f"SELECT {', '.join(_COLUMNS)} FROM AcquisitionOutcome "
                 f"WHERE +state IN ('completed', 'in_library') "
                 f"AND qb_hash IN ({', '.join(['?'] * len(chunk))})",
@@ -249,7 +256,7 @@ class AcquisitionOutcomeRepo:
 
     def list_active(self) -> list[AcquisitionOutcomeRecord]:
         placeholders = ", ".join(["?"] * len(_ACTIVE_STATES))
-        rows = self._conn.execute(
+        rows = self._read(
             f"""
             SELECT {', '.join(_COLUMNS)}
             FROM AcquisitionOutcome
@@ -260,7 +267,7 @@ class AcquisitionOutcomeRepo:
         return [_row_to_record(row) for row in rows]
 
     def list_failed(self) -> list[AcquisitionOutcomeRecord]:
-        rows = self._conn.execute(
+        rows = self._read(
             f"SELECT {', '.join(_COLUMNS)} FROM AcquisitionOutcome WHERE state = 'failed'"
         ).fetchall()
         return [_row_to_record(row) for row in rows]
@@ -273,7 +280,7 @@ class AcquisitionOutcomeRepo:
         Excludes 'failed' (left untouched, D-P2-8) and 'in_library' (already
         landed). Uses the indexed video_code column downstream."""
         placeholders = ", ".join(["?"] * len(states))
-        rows = self._conn.execute(
+        rows = self._read(
             f"SELECT {', '.join(_COLUMNS)} FROM AcquisitionOutcome "
             f"WHERE state IN ({placeholders})",
             list(states),
@@ -327,7 +334,7 @@ class AcquisitionOutcomeRepo:
 
         Raises when the revoke did not land (including a stamp that kept
         moving under it): a non-strict DualConnection only
-        counts D1's rejection as drift, and D1 (which dual reads serve) is canonical.
+        counts D1's rejection as drift, and D1 (which these reads serve) is canonical.
         """
         failures_before = getattr(self._conn, "d1_failure_count", 0)
         # Conditional on the stamp just read, retried on a miss: two concurrent
@@ -335,7 +342,7 @@ class AcquisitionOutcomeRepo:
         # bumped value, letting a run() that read the first one still match.
         landed = False
         for _ in range(5):
-            current = self.get(qb_hash)
+            current = self.get(qb_hash, authoritative=True)
             if current is None:
                 landed = True
                 break
@@ -355,7 +362,7 @@ class AcquisitionOutcomeRepo:
             if cur.rowcount != 0:
                 landed = True
                 break
-        row = self.get(qb_hash)
+        row = self.get(qb_hash, authoritative=True)
         if not landed or getattr(self._conn, "d1_failure_count", 0) > failures_before or (
             row is not None and row.state not in ("failed", "offloaded")
             and (row.state == "completed" or row.completed_at is not None)
@@ -389,7 +396,7 @@ class AcquisitionOutcomeRepo:
         """
         # shortcut: a hash re-queued in qB after a PikPak offload stays withheld
         # (purge only waits for the rclone landing check); add a time bound if that matters.
-        row = self._conn.execute(
+        row = self._read(
             "SELECT 1 FROM AcquisitionOutcome "
             "WHERE UPPER(video_code) = UPPER(?) AND category = ? "
             "AND state NOT IN ('failed', 'offloaded') "
