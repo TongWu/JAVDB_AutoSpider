@@ -441,6 +441,11 @@ def solve_captcha_with_ai(image_data, proxies=None):
             ],
             "max_tokens": CAPTCHA_MAX_TOKENS
         }
+        # Qwen3.x hybrid-thinking models think by default (~600 output tokens for
+        # a 4-char answer). Other models (qwen-vl-ocr, OpenAI-style endpoints) can
+        # reject the unknown param with a 400, so only send it to qwen3*.
+        if CAPTCHA_MODEL.lower().startswith("qwen3"):
+            payload["enable_thinking"] = False
 
         headers = {
             'Authorization': f'Bearer {GPT_API_KEY}',

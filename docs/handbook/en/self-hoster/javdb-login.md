@@ -94,6 +94,12 @@ to roughly 90%. If logins often fail, raise `LOGIN_MAX_RETRIES`.
 `CAPTCHA_MODEL` accepts any vision-capable model your endpoint exposes.
 Benchmarked options (accuracy statistically tied within the top tier):
 
+> Models whose name starts with `qwen3` are sent `enable_thinking: false` (as a top-level
+> field, which the Aliyun-compatible gateways accept), because Qwen3.x models otherwise
+> spend ~600 hidden output tokens on a 4-character answer. The parameter goes to whatever
+> endpoint is configured, so an endpoint that rejects it needs a non-`qwen3` model name.
+> Other models, including the default `qwen-vl-ocr`, do not receive it.
+
 | Model | Single-shot acc | Notes |
 |---|---|---|
 | `qwen-vl-ocr` (default) | ~25% | Fastest + cheapest, clean output |

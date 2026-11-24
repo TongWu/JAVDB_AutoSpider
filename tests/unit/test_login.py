@@ -67,6 +67,31 @@ class TestCaptchaConfigDefaults:
         assert login_mod.LOGIN_MAX_RETRIES >= 8
 
 
+class TestCaptchaThinkingParam:
+    """Qwen3.x think by default; only qwen3* models get the opt-out param."""
+
+    def _payload(self, monkeypatch, model):
+        monkeypatch.setattr(login_mod, "GPT_API_AVAILABLE", True)
+        monkeypatch.setattr(login_mod, "CAPTCHA_MODEL", model)
+        sent = {}
+
+        def fake_post(url, headers, data, timeout, proxies):
+            import json as _json
+            sent.update(_json.loads(data))
+            return MagicMock(status_code=500, text="")
+
+        monkeypatch.setattr(login_mod.requests, "post", fake_post)
+        login_mod.solve_captcha_with_ai(b"\x89PNG....")
+        return sent
+
+    def test_qwen_model_disables_thinking(self, monkeypatch):
+        assert self._payload(monkeypatch, "qwen3.5-flash")["enable_thinking"] is False
+
+    @pytest.mark.parametrize("model", ["gpt-4o", "qwen-vl-ocr"])
+    def test_other_models_do_not_get_the_param(self, monkeypatch, model):
+        assert "enable_thinking" not in self._payload(monkeypatch, model)
+
+
 class TestLoginWithRetryDefault:
     """login_with_retry(max_retries=None) falls back to LOGIN_MAX_RETRIES."""
 
