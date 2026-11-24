@@ -86,9 +86,12 @@
 ## 后续工作
 
 - [ ] 设置 GitHub 变量 `LOGIN_PROXY_NAME=Milan-ARM1`。它是 2026-11-24 唯一登录 POST 仍能通过的代理。
-- [ ] 在全部 13 台代理主机上把 CloudflareBypassForScraping 钉到同一个已知可用的版本。2026-11-24 有五台主机的 `/html` 返回 500 "Failed to bypass Cloudflare protection"：USEast-VA-Node2、Node3、Node5、France 和 Poland。上游于 2026-10-25 发布了 v3.0。
-- [ ] 让 curl_cffi 的伪装目标（`chrome131`，`request.py:158`）与 bypass 服务报告的浏览器一致。`/cookies` 的 clearance 重试会换上那个浏览器的 User-Agent，但 TLS 指纹和 `Sec-Ch-Ua` 头仍是 chrome131。
+- [x] 在全部 13 台代理主机上把 CloudflareBypassForScraping 钉到同一个已知可用的版本。2026-11-24 有五台主机的 `/html` 返回 500 "Failed to bypass Cloudflare protection"：USEast-VA-Node2、Node3、Node5、France 和 Poland。
+  - **原因：** 不是版本问题。原地重启过的容器残留了旧的 X 显示器锁文件，导致 Xvfb 起不来，浏览器报 `Missing X server or $DISPLAY`。
+  - **修复：** 12 台 x86 主机已钉到 digest `sha256:0e679c1c…`（早于 v3.0，就是健康主机原本跑的镜像），并在启动前清掉锁文件。Milan-ARM1 保留它自己健康的 arm64 构建，浏览器同样是 Chrome 146。
+- [x] 让 curl_cffi 的伪装目标（`chrome131`，`request.py:158`）与 bypass 服务报告的浏览器一致。`/cookies` 的 clearance 重试会换上那个浏览器的 User-Agent，但 TLS 指纹和 `Sec-Ch-Ua` 头仍是 chrome131。已在 [PR #354](https://github.com/TongWu/JAVDB_AutoSpider_CICD/pull/354) 中改为 Windows 上的 Chrome 146。
 - [ ] 对被挑战的 12 个代理逐个复测，每天最多一次。不要做全量 ProxyLoginProbe 扫描：每次登录成功都会顶掉共享会话。
 - [ ] 回填每个批次都新建运行时，所以每个运行时的登录预算每批都会重置。如果修复后仍反复登录，考虑每个进程共享一份预算。
+- [ ] 运行中途由登录状态轮询器继承的 cookie，仍可能被一个在途的直连请求作废：该请求发出时没带 cookie，返回了登录墙。修法是给每个请求记下发出时的会话版本，版本不一致时跳过 DO 作废。这个窄窗口由 CodeRabbit 在 PR #353 合并后指出；启动时的继承不受影响。
 - [ ] DO 登录租约 TTL 为 60 秒且不续期，而一次带重试的登录可能更久，其他 runner 可能因此同时登录。
 - [ ] CI 运行中 `secrets.JAVDB_SESSION_COOKIE` 为空，所以每次运行都依赖 DO 里的 cookie。需要决定是否在那里保留一个种子 cookie。
