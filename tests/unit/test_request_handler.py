@@ -3,6 +3,7 @@ Unit tests for utils/infra/request_handler.py
 """
 import os
 import sys
+import time
 import pytest
 from unittest.mock import patch, MagicMock, Mock
 import requests
@@ -1604,3 +1605,100 @@ class TestRequestCompleteCallback:
         # Direct call to the helper bypasses the timing measurement.
         handler._record_request_complete('proxy-X', 'success', -50)
         assert events == [('proxy-X', 'success', 0)]
+
+
+class TestLoginWallIsAnAnswer:
+    """A small login wall is JavDB's answer, not a failed fetch.
+
+    Returning None for it let FetchEngine count it toward the soft-ban, so a
+    backfill over login-only titles banned every cookie-less proxy for days.
+    """
+
+    WALL = (
+        '<html><body>Due to copyright restrictions, this content is not '
+        'available in your country.</body></html>'
+    )
+    URL = 'https://javdb.com/v/BbED1'
+
+    @patch.object(RequestHandler, '_fetch_direct')
+    def test_direct_small_login_wall_is_returned(self, mock_direct):
+        mock_direct.return_value = (self.WALL, True, False)
+        handler = RequestHandler()
+
+        result = handler.get_page(
+            self.URL, use_proxy=False, use_cf_bypass=False, module_name='spider'
+        )
+
+        assert result == self.WALL
+        assert mock_direct.call_count == 1
+
+    @patch.object(RequestHandler, '_fetch_direct')
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_cookieless_bypass_login_wall_is_returned(self, mock_bypass, mock_direct):
+        mock_bypass.return_value = (self.WALL, True, False)
+        handler = RequestHandler(config=RequestConfig(cf_bypass_enabled=True))
+
+        result = handler.get_page(
+            self.URL, use_cookie=False, use_proxy=False,
+            use_cf_bypass=True, module_name='spider',
+        )
+
+        assert result == self.WALL
+        mock_direct.assert_not_called()
+
+    @patch.object(RequestHandler, '_fetch_direct')
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_cookie_request_ignores_bypass_login_wall(self, mock_bypass, mock_direct):
+        # The bypass service drops our cookie, so its wall says nothing about
+        # the session (BFR-053): keep treating it as a failed fetch.
+        mock_bypass.return_value = (self.WALL, True, False)
+        mock_direct.return_value = (self.WALL, True, False)
+        handler = RequestHandler(config=RequestConfig(
+            cf_bypass_enabled=True, fallback_cooldown=0,
+        ))
+
+        result = handler.get_page(
+            self.URL, use_cookie=True, use_proxy=False,
+            use_cf_bypass=True, module_name='spider',
+        )
+
+        assert result is None
+
+    @pytest.mark.parametrize('use_cookie, expected_wall', [(False, True), (True, False)])
+    @patch.object(RequestHandler, '_fetch_direct')
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_deadline_exit_keeps_cookieless_login_wall(
+        self, mock_bypass, mock_direct, use_cookie, expected_wall
+    ):
+        mock_bypass.return_value = (self.WALL, False, False)
+        handler = RequestHandler(config=RequestConfig(cf_bypass_enabled=True))
+        handler.config.task_deadline = time.monotonic() - 1
+
+        result = handler.get_page(
+            self.URL, use_cookie=use_cookie, use_proxy=False,
+            use_cf_bypass=True, module_name='spider',
+        )
+
+        assert result == (self.WALL if expected_wall else None)
+        mock_direct.assert_not_called()
+
+    @pytest.mark.parametrize('use_cookie, expected_wall', [(False, True), (True, False)])
+    @patch.object(RequestHandler, '_is_deadline_exceeded', side_effect=[False, True])
+    @patch.object(RequestHandler, '_fetch_direct')
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_deadline_exit_after_step_a_keeps_cookieless_login_wall(
+        self, mock_bypass, mock_direct, _deadline, use_cookie, expected_wall
+    ):
+        mock_bypass.side_effect = [(None, False, False), (self.WALL, False, False)]
+        handler = RequestHandler(config=RequestConfig(
+            cf_bypass_enabled=True, fallback_cooldown=0,
+        ))
+
+        result = handler.get_page(
+            self.URL, use_cookie=use_cookie, use_proxy=False,
+            use_cf_bypass=True, module_name='spider',
+        )
+
+        assert result == (self.WALL if expected_wall else None)
+        assert mock_bypass.call_count == 2
+        mock_direct.assert_not_called()

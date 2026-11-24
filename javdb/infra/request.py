@@ -1486,6 +1486,10 @@ class RequestHandler:
                 self.cf_bypass_failure_count = 0
                 return result
             elif result:
+                # A cookie-less request has its answer; the caller routes a
+                # login wall to the logged-in worker rather than banning us.
+                if not use_cookie and _is_login_page(result):
+                    return result
                 logger.warning(f"{log_ctx} Initial CF bypass returned small response ({len(result)} bytes), continuing to fallback")
         
         turnstile_detected = is_turnstile
@@ -1499,6 +1503,8 @@ class RequestHandler:
         
         if self._is_deadline_exceeded():
             logger.debug(f"[{module_name}] Task deadline exceeded before fallback step (a)")
+            if not use_cookie and _last_fallback_html and _is_login_page(_last_fallback_html):
+                return _last_fallback_html
             return None
 
         # Cooldown before entering fallback
@@ -1544,6 +1550,8 @@ class RequestHandler:
         # Skip when max_retries <= 1 (caller handles direct fallback externally)
         if self._is_deadline_exceeded():
             logger.debug(f"[{module_name}] Task deadline exceeded before fallback step (b)")
+            if not use_cookie and _last_fallback_html and _is_login_page(_last_fallback_html):
+                return _last_fallback_html
             return None
         if max_retries > 1 and use_proxy and proxies:
             if self.config.fallback_cooldown > 0:
@@ -1677,6 +1685,8 @@ class RequestHandler:
                 )
                 return None
             if _is_login_page(_last_fallback_html):
+                if not use_cookie:
+                    return _last_fallback_html
                 logger.warning(
                     f"{log_ctx} Last response appears to be a login page — "
                     "skipping CF event recording (session issue, not proxy-specific)"
@@ -1750,7 +1760,11 @@ class RequestHandler:
                     return result
                 elif result:
                     if '/v/' in url:
-                        logger.warning(f"{log_ctx} Small response for detail page ({len(result)} bytes), retrying...")
+                        # A login wall is an answer, not a failure: returning
+                        # None here counted it toward the caller's soft-ban.
+                        if _is_login_page(result):
+                            return result
+                        logger.warning(f"{log_ctx} Small response for detail page ({len(result)} bytes): {result[:120]!r}, retrying...")
                     else:
                         return result
             
