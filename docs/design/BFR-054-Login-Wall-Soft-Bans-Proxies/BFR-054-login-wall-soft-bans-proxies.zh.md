@@ -1,10 +1,10 @@
 # BFR-054: 登录墙把所有无 cookie 代理软封
 
-**Status**: Mitigated
+**Status**: Fixed
 **Date**: 2026-11-24
 **Severity**: High
 **Affected**: `javdb/infra/request.py`, `javdb/spider/fetch/fetch_engine.py`
-**Related**: [BFR-053](../BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.zh.md)
+**Related**: [BFR-053](../BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.zh.md), [PR #355](https://github.com/TongWu/JAVDB_AutoSpider_CICD/pull/355)
 
 ---
 
@@ -44,5 +44,5 @@
 
 ## 后续工作
 
-- [ ] 从新的告警文本确认 75 字节直连响应是什么。如果 `is_login_page` 识别不了，扩展检测器。
+- [x] 确认 75 字节直连响应是什么。验证运行 45420291666（#355 合并后，100 部需要登录的影片）没有一条小响应告警，也没有走绕过服务。98 次无 cookie 请求全部直接转交给已登录的 worker，软封 0 次，登录 0 次。可见 `is_login_page` 已能识别这个 75 字节页面，检测器不需要修改。
 - [ ] 决定维护页是否也应豁免软封。它同样返回 `None`，引擎会计数。

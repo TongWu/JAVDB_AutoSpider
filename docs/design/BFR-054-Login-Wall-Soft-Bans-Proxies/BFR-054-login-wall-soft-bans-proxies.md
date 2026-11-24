@@ -1,10 +1,10 @@
 # BFR-054: Login walls soft-ban every cookie-less proxy
 
-**Status**: Mitigated
+**Status**: Fixed
 **Date**: 2026-11-24
 **Severity**: High
 **Affected**: `javdb/infra/request.py`, `javdb/spider/fetch/fetch_engine.py`
-**Related**: [BFR-053](../BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.md)
+**Related**: [BFR-053](../BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.md), [PR #355](https://github.com/TongWu/JAVDB_AutoSpider_CICD/pull/355)
 
 ---
 
@@ -44,5 +44,5 @@ A login wall is JavDB's answer, so `get_page` now returns it instead of `None`:
 
 ## Follow-Up
 
-- [ ] Confirm from the new warning text what the 75-byte direct response is. If `is_login_page` does not match it, extend the detector.
+- [x] Confirm what the 75-byte direct response is. Verification run 45420291666 (100 login-only titles after #355) logged no small-response warning and no bypass attempt. All 98 cookie-less fetches went straight to the logged-in worker, with 0 soft-bans and 0 logins. So `is_login_page` already matches the 75-byte page, and no detector change is needed.
 - [ ] Decide whether a maintenance page should be exempt from the soft-ban as well. It also returns `None`, which the engine counts.
