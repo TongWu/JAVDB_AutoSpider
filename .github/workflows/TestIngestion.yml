@@ -140,6 +140,7 @@ jobs:
           # ============ GPT API FOR LOGIN (required for auto-login) ============
           VAR_GPT_API_URL: ${{ secrets.GPT_API_URL }}
           VAR_GPT_API_KEY: ${{ secrets.GPT_API_KEY }}
+          VAR_CAPTCHA_MODEL: ${{ vars.CAPTCHA_MODEL || 'qwen-vl-ocr' }}
           # ============ DEFAULT VALUES FOR OTHER CONFIGS ============
           VAR_BASE_URL: 'https://javdb.com'
           VAR_PAGE_START: '1'
