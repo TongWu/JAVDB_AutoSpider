@@ -671,6 +671,48 @@ class TestProcessPikpakBatchRouting:
         assert parent_ids == [None, 'id-javdb']
 
 
+class TestProcessPikpakBatchStorageFull:
+    """A full PikPak drive stops the batch instead of failing every magnet."""
+
+    @staticmethod
+    def _run(outcomes):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from javdb.integrations.pikpak.bridge import process_pikpak_batch
+
+        magnets = [f'magnet:?xt=urn:btih:{i}' for i in range(len(outcomes))]
+        fake_client = AsyncMock()
+        fake_client.path_to_id = AsyncMock(return_value=[])
+        fake_client.offline_download = AsyncMock(side_effect=[
+            Exception('Storage space is not enough') if o == 'full' else {'task': {'id': f't{i}'}}
+            for i, o in enumerate(outcomes)
+        ])
+        fake_client.get_quota_info = AsyncMock(return_value={'quota': {
+            'limit': str(10 * 1024**4), 'usage': str(10 * 1024**4), 'usage_in_trash': str(1024**4)}})
+        with patch('javdb.integrations.pikpak.bridge.service.PikPakApi', return_value=fake_client):
+            success, failed = asyncio.run(process_pikpak_batch(
+                magnets, 'user@example.com', 'pw', delay_between_requests=0,
+                root_folder='/Javdb_AutoSpider'))
+        return fake_client, success, failed
+
+    def test_stops_after_three_consecutive_storage_full_errors(self, caplog):
+        client, success, failed = self._run(['ok', 'full', 'full', 'full', 'ok', 'ok'])
+
+        # The last two magnets are never attempted: they stay in qB untouched.
+        assert client.offline_download.await_count == 4
+        assert [m for m, *_ in success] == ['magnet:?xt=urn:btih:0']
+        assert len(failed) == 3
+        client.get_quota_info.assert_awaited_once()
+        assert 'skipping 2 remaining' in caplog.text
+
+    def test_non_consecutive_storage_full_errors_do_not_stop(self):
+        client, success, failed = self._run(['full', 'full', 'ok', 'full', 'full', 'ok'])
+
+        assert client.offline_download.await_count == 6
+        assert len(success) == 2 and len(failed) == 4
+        client.get_quota_info.assert_not_awaited()
+
+
 class TestRemoveCompletedTorrentsKeepFiles:
     """remove_completed_torrents_keep_files (per-qB cleanup before PikPak)."""
 

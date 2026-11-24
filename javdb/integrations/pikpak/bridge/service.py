@@ -35,6 +35,11 @@ GIT_REPO_URL = cfg('GIT_REPO_URL', '')
 GIT_BRANCH = cfg('GIT_BRANCH', 'main')
 
 PIKPAK_REQUEST_DELAY = cfg('PIKPAK_REQUEST_DELAY', 3)
+# PikPak rejects a magnet that does not fit with this error_description. A
+# single rejection can be one oversized torrent; this many in a row means the
+# drive is full, so the rest of the batch is left in qB for the next run.
+PIKPAK_STORAGE_FULL_ERROR = 'storage space is not enough'
+PIKPAK_STORAGE_FULL_STOP_AFTER = 3
 
 # PikPak root folder. All torrents are uploaded under this folder, with one
 # sub-folder per qBittorrent category (e.g. ``/Javdb_AutoSpider/Ad Hoc``).
@@ -329,6 +334,18 @@ async def _resolve_pikpak_parent_id(client, target_path, cache):
         return None
 
 
+async def _log_pikpak_quota(client):
+    try:
+        quota = (await client.get_quota_info()).get('quota') or {}
+        gib = lambda key: int(quota.get(key) or 0) / 1024**3
+        logger.warning(
+            "PikPak quota: %.1f / %.1f GiB used (%.1f GiB in trash)",
+            gib('usage'), gib('limit'), gib('usage_in_trash'),
+        )
+    except Exception as e:
+        logger.warning(f"Could not read PikPak quota: {e}")
+
+
 async def process_pikpak_batch(
     magnets,
     email,
@@ -371,6 +388,7 @@ async def process_pikpak_batch(
 
     success_magnets = []
     failed_magnets = []
+    storage_full_streak = 0
 
     logger.info(
         f"Starting batch upload of {len(magnets)} torrents to PikPak "
@@ -406,6 +424,7 @@ async def process_pikpak_batch(
                 target_path, magnet_id, task_id, phase or 'unknown',
             )
             success_magnets.append((magnet, task_id, phase))
+            storage_full_streak = 0
 
             if i < len(magnets) - 1:
                 logger.debug(f"Waiting {delay_between_requests} seconds before next request...")
@@ -415,6 +434,20 @@ async def process_pikpak_batch(
             magnet_id = _magnet_log_identifier(magnet, magnet_to_category.get(magnet))
             logger.error("Failed to add magnet (%s), Error: %s", magnet_id, e)
             failed_magnets.append((magnet, str(e)))
+            if PIKPAK_STORAGE_FULL_ERROR in str(e).lower():
+                storage_full_streak += 1
+            else:
+                storage_full_streak = 0
+            if storage_full_streak >= PIKPAK_STORAGE_FULL_STOP_AFTER:
+                # Unattempted magnets get no history row and stay in qB, so
+                # the next run retries them.
+                logger.warning(
+                    "PikPak storage is full (%d consecutive rejections); skipping %d "
+                    "remaining torrents, they stay in qBittorrent for the next run",
+                    storage_full_streak, len(magnets) - i - 1,
+                )
+                await _log_pikpak_quota(client)
+                break
 
             # Still add delay even after failed requests to be respectful
             if i < len(magnets) - 1:

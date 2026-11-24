@@ -471,7 +471,7 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 
 ### 退出码
 
-- `0`：正常运行，包括没有可处理的种子、dry run、PikPak 任务仍在运行，以及 PikPak 拒绝了单个磁力链接（计为失败；种子留在 qBittorrent 中，下次运行重试）。
+- `0`：正常运行，包括没有可处理的种子、dry run、PikPak 任务仍在运行，以及 PikPak 拒绝了单个磁力链接（计为失败；种子留在 qBittorrent 中，下次运行重试）。连续 3 次被拒为 `Storage space is not enough` 时停止本批次：其余种子不再尝试（不写历史记录，留在 qBittorrent 中等下次运行），日志会输出一条警告及 PikPak 配额。
 - `1`：系统性故障——PikPak 登录或 token 刷新失败、无法读取 PikPak 离线任务列表、批量上传遇到意外错误，无法写入 `PikpakHistory` 行，或 bridge 崩溃（例如主 qBittorrent 登录失败）。日志末尾会出现 `PikPak bridge failed: N error(s)`（崩溃时为 `PikPak bridge failed: unexpected error: ...`），使流水线邮件标记为 FAILED。在 `DailyIngestion.yml` / `AdHocIngestion.yml` 中该步骤为 `continue-on-error`，因此 session 仍会被提交。本地 `apps.cli.pipeline` 同样会提交 session，并在 bridge 任何失败（非零退出、超时、启动异常）时记录 `PikPak Bridge failed (non-fatal): <reason>`；这一行同样会使邮件标记为 FAILED。
 
 ---

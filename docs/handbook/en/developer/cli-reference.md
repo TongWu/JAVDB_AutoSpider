@@ -472,7 +472,7 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 
 ### Exit code
 
-- `0`: normal runs, including a run with nothing to process, a dry run, tasks still running on PikPak, and single magnets that PikPak rejected (counted as failed; the torrent stays in qBittorrent and is retried next run).
+- `0`: normal runs, including a run with nothing to process, a dry run, tasks still running on PikPak, and single magnets that PikPak rejected (counted as failed; the torrent stays in qBittorrent and is retried next run). After 3 consecutive `Storage space is not enough` rejections the batch stops: the rest of the torrents are not attempted (no history row, left in qBittorrent for the next run), and the log shows a warning with the PikPak quota.
 - `1`: a systemic failure — PikPak login or token refresh failed, the PikPak offline-task list could not be read, the batch upload hit an unexpected error, a `PikpakHistory` row could not be written, or the bridge crashed (e.g. the primary qBittorrent login failed). The log ends with `PikPak bridge failed: N error(s)` (or `PikPak bridge failed: unexpected error: ...` for a crash), which marks the pipeline email as FAILED. In `DailyIngestion.yml` / `AdHocIngestion.yml` the step is `continue-on-error`, so the session is still committed. The local `apps.cli.pipeline` also commits the session and logs `PikPak Bridge failed (non-fatal): <reason>` for any bridge failure (non-zero exit, timeout, launch error); that line also marks the email as FAILED.
 
 ---
