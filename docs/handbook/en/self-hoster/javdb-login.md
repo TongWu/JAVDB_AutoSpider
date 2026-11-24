@@ -185,6 +185,13 @@ pooled proxy does this. When the coordinator is unset or unreachable, the
 publish step is silently skipped; the local cookie and `config.py` update still
 succeed.
 
+During a parallel spider or backfill run, `LOGIN_PROXY_NAME` is a hard pin: only
+that proxy may log in. When it is banned, out of the pool or out of login
+attempts, login-required pages fail for the run instead of other proxies trying
+to log in, because Cloudflare penalises every IP that repeats the signin POST
+([BFR-053](../../../design/BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.md)).
+Leave it empty to let any proxy log in.
+
 ## Manual Cookie Extraction
 
 If auto login fails, extract the cookie manually:

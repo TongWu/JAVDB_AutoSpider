@@ -180,7 +180,7 @@ Python API or call external indexer aggregation.
 | `CF_BYPASS_ENABLED` | `True` | Enable/disable CF bypass fallback |
 | `CF_BYPASS_VIA_PROXY` | `False` | Reach each bypass service by tunnelling through its proxy to `127.0.0.1:{port}` |
 | `CF_BYPASS_PORT_MAP_JSON` | `{}` | JSON per-proxy port overrides, e.g. `{"10.0.0.5": 9001}`. Not set by any workflow today |
-| `LOGIN_PROXY_NAME` | (empty) | Pin login to a specific proxy name |
+| `LOGIN_PROXY_NAME` | (empty) | Only this proxy may log in (hard pin; other proxies never attempt a login) |
 
 ### Proxy Coordinator Variables
 

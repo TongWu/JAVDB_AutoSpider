@@ -437,7 +437,9 @@ class WorkerContext:
 
         if worker._should_prefer_bypass():
             html = worker._fetch_html(url, True)
-            if html:
+            # The bypass service cannot carry our cookie, so its login wall says
+            # nothing about the logged-in worker's session: retry direct (BFR-053).
+            if html and not (is_login_page(html) and worker._holds_login_session()):
                 if is_login_page(html):
                     raise LoginRequired()
                 self._last_used_cf = True
@@ -493,6 +495,8 @@ class WorkerContext:
         html = worker._fetch_html(url, True)
         if html:
             if is_login_page(html):
+                if worker._holds_login_session():
+                    return None  # bypass carries no cookie; not a stale session
                 raise LoginRequired()
             worker._mark_cf_bypass()
             self._last_used_cf = True
@@ -771,12 +775,17 @@ class _EngineWorker(threading.Thread):
     def _fetch_html(self, url: str, use_cf: bool) -> Optional[str]:
         return self._handler.get_page(
             url,
-            use_cookie=self.use_cookie,
+            use_cookie=self.use_cookie or self._holds_login_session(),
             use_proxy=True,
             module_name='spider',
             max_retries=1,
             use_cf_bypass=use_cf,
         )
+
+    def _holds_login_session(self) -> bool:
+        # The logged-in worker must send its cookie explicitly: one adopted from
+        # the DO never passed through this worker's cookie jar (BFR-053).
+        return self._coordinator.logged_in_worker_id == self.worker_id
 
     def _should_shortcircuit_cf(self) -> bool:
         if self._runtime is not None:

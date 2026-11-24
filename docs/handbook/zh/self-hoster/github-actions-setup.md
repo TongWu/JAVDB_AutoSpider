@@ -178,7 +178,7 @@ GitHub Actions 部署提供：
 | `CF_BYPASS_ENABLED` | `True` | 启用/禁用 CF 绕过回退 |
 | `CF_BYPASS_VIA_PROXY` | `False` | 经由各自的 proxy 隧道转发到 `127.0.0.1:{port}` 来访问绕过服务 |
 | `CF_BYPASS_PORT_MAP_JSON` | `{}` | 按 proxy 覆盖端口的 JSON，例如 `{"10.0.0.5": 9001}`。目前没有任何工作流设置它 |
-| `LOGIN_PROXY_NAME` | （空） | 将登录绑定到特定 proxy 名称 |
+| `LOGIN_PROXY_NAME` | （空） | 只允许该代理登录（硬绑定，其他代理不会尝试登录） |
 
 ### Proxy Coordinator Variables
 

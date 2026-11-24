@@ -308,7 +308,7 @@ def attempt_login_refresh(explicit_proxies=None, explicit_proxy_name=None,
         from javdb.spider.auth.login import login_with_retry
 
         success, session_cookie, message = login_with_retry(
-            JAVDB_USERNAME, JAVDB_PASSWORD, max_retries=10, proxies=login_proxies,
+            JAVDB_USERNAME, JAVDB_PASSWORD, proxies=login_proxies,
         )
 
         login_ctx.login_total_attempts += 1

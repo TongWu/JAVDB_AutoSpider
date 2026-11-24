@@ -1575,3 +1575,60 @@ class TestFindAndLoginNextWorkerWithLeaseReacquire:
         assert next_wid is None
         assert client.acquire_lease.call_count == 1
         mock_pub.assert_not_called()
+
+
+# ── BFR-053: LOGIN_PROXY_NAME is a hard pin ─────────────────────────────────
+
+
+class TestLoginProxyPin:
+    def _coord(self, pin):
+        workers = [_make_worker(0, "USEast"), _make_worker(1, "France"), _make_worker(2, "Milan")]
+        return LoginCoordinator(all_workers=workers, login_proxy_name=pin), workers
+
+    def test_sweep_only_tries_the_pinned_proxy(self):
+        coord, _ = self._coord("Milan")
+        with patch.object(coord, "_login_and_verify", return_value=(False, None)) as login:
+            assert coord._find_and_login_next_worker(exclude={"USEast"}) == (None, None)
+        assert [c.args[0].proxy_name for c in login.call_args_list] == ["Milan"]
+
+    def test_sweep_without_pin_still_walks_the_pool(self):
+        coord, _ = self._coord(None)
+        with patch.object(coord, "_login_and_verify", return_value=(False, None)) as login:
+            coord._find_and_login_next_worker(exclude={"USEast"})
+        assert [c.args[0].proxy_name for c in login.call_args_list] == ["France", "Milan"]
+
+    def test_unpinned_worker_never_logs_in_when_pin_is_exhausted(self):
+        coord, workers = self._coord("Milan")
+        coord._login_state().login_attempts_per_proxy["Milan"] = lc_mod.LOGIN_ATTEMPTS_PER_PROXY_LIMIT
+        task = _make_task()
+        task_queue: queue.Queue = queue.Queue()
+        with patch.object(coord, "_login_and_verify") as login:
+            coord.handle_login_required(
+                workers[1], task, "ABC-001", queue.Queue(), task_queue,
+            )
+        login.assert_not_called()
+        assert task.login_exhausted is True
+        assert task_queue.get_nowait() is task
+
+    def test_exited_pinned_worker_is_never_chosen_or_treated_as_owner(self):
+        coord, workers = self._coord("Milan")
+        workers[2]._started = threading.Event()
+        workers[2]._started.set()
+        workers[2].is_alive = lambda: False  # Milan hit its task cap and exited
+        with patch.object(coord, "_login_and_verify") as login:
+            assert coord._find_and_login_next_worker(exclude={"USEast"}) == (None, None)
+        login.assert_not_called()
+        assert coord.has_login_owner() is False
+
+    def test_sweep_with_no_candidate_takes_no_lease_and_records_no_failure(self):
+        coord, _ = self._coord("Milan")
+        coord._login_state().login_attempts_per_proxy["Milan"] = lc_mod.LOGIN_ATTEMPTS_PER_PROXY_LIMIT
+        client = MagicMock()
+        state_mod.global_login_state_client = client
+        result = coord._find_and_login_next_worker_with_lease(
+            exclude={"France"}, task=_make_task(), login_queue=queue.Queue(),
+            hint_proxy_name="France",
+        )
+        assert result == (None, False)
+        client.acquire_lease.assert_not_called()
+        client.record_attempt.assert_not_called()

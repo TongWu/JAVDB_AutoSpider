@@ -173,6 +173,12 @@ PROXY_COORDINATOR_TOKEN = 'your_shared_secret'
 调器未配置或不可达时，发布步骤会被静默跳过；本地 cookie 与 `config.py` 更新
 仍照常成功。
 
+在并行爬虫或回填运行中，`LOGIN_PROXY_NAME` 是硬绑定：只有该代理可以登录。
+它被封、不在池中或登录次数用尽时，本次运行中需要登录的页面直接失败，不会换其他代理去登录，
+因为 Cloudflare 会惩罚每一个反复提交登录 POST 的 IP
+（[BFR-053](../../../design/BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.zh.md)）。
+留空则任何代理都可以登录。
+
 ## 手动提取 Cookie
 
 如果自动登录失败，可以手动提取 cookie：

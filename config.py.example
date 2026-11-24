@@ -227,6 +227,7 @@ PROXY_COORDINATOR_TOKEN = ''
 # Name of the proxy to use for the login CLI (must match a PROXY_POOL entry so
 # the published cookie binds to a specific worker on CI runners).  Leave empty
 # to use the first pool proxy or the configured single PROXY_HTTP/HTTPS proxy.
+# In parallel runs this is a hard pin: no other proxy attempts a login (BFR-053).
 LOGIN_PROXY_NAME = ''
 
 # MovieClaim per-day mutex activation (P1-B / P2-E auto-toggle).

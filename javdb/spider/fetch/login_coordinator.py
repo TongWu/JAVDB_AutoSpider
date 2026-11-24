@@ -910,14 +910,9 @@ class LoginCoordinator:
         """
         exclude = exclude or set()
 
-        for w in self._all_workers:
-            if w.proxy_name in exclude:
-                continue
+        for w in self._login_candidates(exclude):
             login_ctx = self._login_state()
             proxy_attempts = login_ctx.login_attempts_per_proxy.get(w.proxy_name, 0)
-            if proxy_attempts >= LOGIN_ATTEMPTS_PER_PROXY_LIMIT:
-                continue
-
             login_ctx.login_failures_per_proxy[w.proxy_name] = 0
             logger.info(
                 "Switching login proxy to [%s] (logins: %d/%d)",
@@ -996,6 +991,11 @@ class LoginCoordinator:
         and re-acquired with the correct ``target_proxy_name`` before
         publishing.
         """
+        # No eligible proxy (e.g. the pinned one is exhausted or gone): nothing
+        # would be attempted, so take no lease and record no failure that could
+        # push every runner into the P2-C cooldown.
+        if not self._login_candidates(exclude or set()):
+            return None, False
         acquired = self._try_acquire_login_lease(hint_proxy_name)
         if acquired is None:
             self._give_up_login_task(task, login_queue, hint_proxy_name)
@@ -1050,6 +1050,32 @@ class LoginCoordinator:
             login_queue,
         )
 
+    @staticmethod
+    def _has_exited(worker) -> bool:
+        """True for a worker thread that started and has since stopped (e.g. task cap)."""
+        started = getattr(worker, "_started", None)
+        return bool(started is not None and started.is_set() and not worker.is_alive())
+
+    def _login_candidates(self, exclude: set):
+        """Workers a pool sweep may log in through, in pool order."""
+        login_ctx = self._login_state()
+        return [
+            w for w in self._all_workers
+            if w.proxy_name not in exclude
+            and self._may_log_in(w)
+            and not self._has_exited(w)
+            and login_ctx.login_attempts_per_proxy.get(w.proxy_name, 0)
+            < LOGIN_ATTEMPTS_PER_PROXY_LIMIT
+        ]
+
+    def _may_log_in(self, worker) -> bool:
+        """With LOGIN_PROXY_NAME set, only that proxy may log in (BFR-053).
+
+        Sweeping the pool after a failed login spreads Cloudflare's penalty
+        on the signin POST to every proxy IP.
+        """
+        return not self._login_proxy_name or worker.proxy_name == self._login_proxy_name
+
     # -- public API --------------------------------------------------------
 
     def is_login_worker(self, worker_proxy_name: str, worker_id: int) -> bool:
@@ -1089,6 +1115,7 @@ class LoginCoordinator:
                 self.logged_in_worker_id, worker.worker_id,
             )
             for worker in self._all_workers
+            if not self._has_exited(worker)
         )
 
     def handle_login_required(
@@ -1216,6 +1243,7 @@ class LoginCoordinator:
                 need_switch = (
                     stale_count >= LOGIN_MAX_FAILURES_BEFORE_PROXY_SWITCH
                     or proxy_attempts >= LOGIN_ATTEMPTS_PER_PROXY_LIMIT
+                    or not self._may_log_in(worker)
                 )
 
                 if not need_switch:
@@ -1282,7 +1310,7 @@ class LoginCoordinator:
                 cur_attempts = login_ctx.login_attempts_per_proxy.get(
                     worker.proxy_name, 0,
                 )
-                if cur_attempts < LOGIN_ATTEMPTS_PER_PROXY_LIMIT:
+                if cur_attempts < LOGIN_ATTEMPTS_PER_PROXY_LIMIT and self._may_log_in(worker):
                     login_ctx.login_failures_per_proxy[worker.proxy_name] = 0
                     verified, _, parked = self._login_and_verify_with_lease(
                         worker, task, login_queue,
@@ -1310,6 +1338,10 @@ class LoginCoordinator:
                 self._login_proxy_name
                 and worker.proxy_name != self._login_proxy_name
                 and self._cooldown_until_ms <= int(time.time() * 1000)
+                and any(
+                    w.proxy_name == self._login_proxy_name and not self._has_exited(w)
+                    for w in self._all_workers
+                )
             ):
                 lp_attempts = login_ctx.login_attempts_per_proxy.get(
                     self._login_proxy_name, 0,
@@ -1329,7 +1361,7 @@ class LoginCoordinator:
             own_attempts = login_ctx.login_attempts_per_proxy.get(
                 worker.proxy_name, 0,
             )
-            if own_attempts < LOGIN_ATTEMPTS_PER_PROXY_LIMIT:
+            if own_attempts < LOGIN_ATTEMPTS_PER_PROXY_LIMIT and self._may_log_in(worker):
                 verified, _, parked = self._login_and_verify_with_lease(
                     worker, task, login_queue,
                 )
