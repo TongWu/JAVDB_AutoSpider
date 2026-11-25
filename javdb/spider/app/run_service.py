@@ -381,6 +381,7 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
 
     runtime = state.get_active_runtime()
     if runtime is not None:
+        runtime.login.dry_run = bool(dry_run)
         runtime.proxy.always_bypass_time = always_bypass_time
         state.sync_legacy_globals_from_runtime(runtime)
     else:

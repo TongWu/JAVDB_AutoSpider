@@ -24,6 +24,7 @@ import base64
 import json
 import time
 import logging
+import threading
 from pathlib import Path
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, quote, urlparse
@@ -533,6 +534,16 @@ def _save_captcha_for_debug(image_data):
     save_captcha_image(image_data, os.path.join(captcha_dir, 'javdb_captcha.png'))
 
 
+# curl_cffi's exceptions do not subclass requests.RequestException, so a proxy
+# that refuses or drops the connection must be caught explicitly (ADR-063: it
+# classifies as ``transport`` and moves the sweep to the next candidate).
+try:
+    from curl_cffi.requests.exceptions import RequestException as _CurlRequestException
+    _NETWORK_ERRORS = (requests.RequestException, _CurlRequestException)
+except ImportError:  # curl_cffi is optional
+    _NETWORK_ERRORS = (requests.RequestException,)
+
+
 def get_captcha_from_user(captcha_url, session, headers, use_auto_solve=True, proxies=None):
     """
     Download the captcha image and solve it.
@@ -584,6 +595,9 @@ def get_captcha_from_user(captcha_url, session, headers, use_auto_solve=True, pr
         logger.warning("AI captcha solving failed")
         return None
 
+    except _NETWORK_ERRORS:
+        # A dead proxy is a transport failure, not a captcha failure (ADR-063).
+        raise
     except Exception as e:
         logger.warning(f"Error processing captcha: {e}")
         return None
@@ -602,7 +616,7 @@ def _extract_session_cookie(session, is_curl_cffi):
     return None
 
 
-def login_javdb(username, password, proxies=None, cf_cookies=None, user_agent=None):
+def login_javdb(username, password, proxies=None, cf_cookies=None, user_agent=None, deadline=None):
     """
     Login to JavDB and return session cookie.
     
@@ -782,6 +796,12 @@ def login_javdb(username, password, proxies=None, cf_cookies=None, user_agent=No
 
         logger.info(f"Submitting to: {signin_path}")
 
+        # Captcha solving can eat the lease budget; never POST past it.
+        if deadline is not None and time.monotonic() >= deadline:
+            message = "Login deadline reached before the signin POST (lease time budget)"
+            logger.warning(message)
+            return False, None, message
+
         login_response = session.post(login_url, data=login_data, headers=post_headers,
                                       timeout=30, allow_redirects=True, proxies=proxies)
 
@@ -845,13 +865,45 @@ def login_javdb(username, password, proxies=None, cf_cookies=None, user_agent=No
 
         return True, session_cookie, "Login successful"
 
-    except requests.RequestException as e:
+    except _NETWORK_ERRORS as e:
         return False, None, f"Network error: {e}"
     except Exception as e:
         return False, None, f"Unexpected error: {e}"
 
 
-def login_with_retry(username, password, max_retries=None, proxies=None):
+# ADR-063 D5 — why the last ``login_with_retry`` on this thread failed.  A
+# thread-local keeps the 3-tuple return shape unchanged; the caller reads it
+# right after the call, in the same thread.
+_LAST_FAILURE = threading.local()
+
+
+def last_login_failure_reason():
+    """Reason for the last failed ``login_with_retry`` on this thread, or ``None``."""
+    return getattr(_LAST_FAILURE, 'reason', None)
+
+
+def classify_login_failure(message, *, clearance_used):
+    """Map a failed login's message to a reason for proxy blocking (ADR-063 D5).
+
+    ``cf_challenge`` is returned only for a signin POST that Cloudflare still
+    challenged after a ``cf_clearance`` retry, because only that shows the
+    proxy's IP is flagged.  A challenge on the login page GET is
+    ``get_challenge`` (often a broken bypass host), network errors are
+    ``transport``, captcha failures ``captcha``, everything else ``other``.
+    """
+    msg = (message or '').lower()
+    if 'cloudflare challenge detected during login post' in msg:
+        return 'cf_challenge' if clearance_used and 'cf-mitigated=challenge' in msg else 'other'
+    if 'blocked by cloudflare' in msg or 'cloudflare challenge detected' in msg:
+        return 'get_challenge'
+    if 'network error' in msg:
+        return 'transport'
+    if any(k in msg for k in ('captcha', '验证码', '驗證碼')):
+        return 'captcha'
+    return 'other'
+
+
+def login_with_retry(username, password, max_retries=None, proxies=None, deadline=None):
     """
     Login to JavDB with retry logic for captcha failures.
 
@@ -866,6 +918,9 @@ def login_with_retry(username, password, max_retries=None, proxies=None):
             Single-shot captcha accuracy is low (~25%), so several retries
             are expected before a successful solve.
         proxies: Optional proxy dict for requests (e.g., {'http': '...', 'https': '...'})
+        deadline: Optional ``time.monotonic()`` value.  No new attempt starts
+            once it has passed, so a login stays inside the DO lease it runs
+            under (ADR-063 D8).  That failure is classified ``other``.
 
     Returns:
         tuple: (success: bool, session_cookie: str, message: str)
@@ -876,13 +931,20 @@ def login_with_retry(username, password, max_retries=None, proxies=None):
     session_cookie = None
     message = None
     clearance = None  # (cookies, user_agent) once fetched after a challenged POST
+    cf_cookies = None
 
     for attempt in range(1, max_retries + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            message = "Login deadline reached before the next attempt (lease time budget)"
+            logger.warning(message)
+            break
         logger.info(f"Login attempt {attempt}/{max_retries}")
 
         cf_cookies, user_agent = clearance or (None, None)
+        extra = {} if deadline is None else {'deadline': deadline}
         success, session_cookie, message = login_javdb(
-            username, password, proxies=proxies, cf_cookies=cf_cookies, user_agent=user_agent)
+            username, password, proxies=proxies, cf_cookies=cf_cookies, user_agent=user_agent,
+            **extra)
 
         if success:
             break
@@ -938,6 +1000,9 @@ def login_with_retry(username, password, max_retries=None, proxies=None):
             else:
                 logger.error(f"All {max_retries} attempts failed")
 
+    _LAST_FAILURE.reason = None if success else classify_login_failure(
+        message, clearance_used=cf_cookies is not None,
+    )
     return success, session_cookie, message
 
 

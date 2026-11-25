@@ -668,7 +668,10 @@ class TestHandleLoginRequiredFailOpenWithoutDO:
         assert len(coord._pending_login_tasks) == 0
         assert coord._poll_thread is None
         # The legacy login path was driven exactly once.
-        mock_lv.assert_called_once_with(worker)
+        # ADR-063 D8: every login also gets a deadline inside its lease.
+        mock_lv.assert_called_once()
+        assert mock_lv.call_args.args == (worker,)
+        assert isinstance(mock_lv.call_args.kwargs["deadline"], float)
         # Task is on its way to be re-fetched with the new cookie.
         assert login_queue.get_nowait() is task
         assert task.login_verified_after_refresh is True
@@ -701,7 +704,10 @@ class TestHandleLoginRequiredFailOpenWithoutDO:
                 login_queue=login_queue, task_queue=task_queue,
             )
 
-        mock_lv.assert_called_once_with(worker)
+        # ADR-063 D8: every login also gets a deadline inside its lease.
+        mock_lv.assert_called_once()
+        assert mock_lv.call_args.args == (worker,)
+        assert isinstance(mock_lv.call_args.kwargs["deadline"], float)
         assert coord.logged_in_worker_id == worker.worker_id
         assert login_queue.get_nowait() is task
         # version untouched: invalidate helper bailed before calling the (None) client.
@@ -1418,7 +1424,9 @@ class TestFindAndLoginNextWorkerWithLeaseReacquire:
     def _setup(self):
         w1 = _make_worker(0, "HintProxy")
         w2 = _make_worker(1, "ActualProxy")
-        coord = LoginCoordinator(all_workers=[w1, w2])
+        coord = LoginCoordinator(
+            all_workers=[w1, w2], login_proxy_name="ActualProxy",
+        )
         client = MagicMock()
         client.acquire_lease.return_value = AcquireLeaseResult(
             acquired=True, holder_id="runner-test",
@@ -1534,7 +1542,7 @@ class TestFindAndLoginNextWorkerWithLeaseReacquire:
     def test_no_do_configured_skips_reacquire(self):
         w1 = _make_worker(0, "P1")
         w2 = _make_worker(1, "P2")
-        coord = LoginCoordinator(all_workers=[w1, w2])
+        coord = LoginCoordinator(all_workers=[w1, w2], login_proxy_name="P2")
         state_mod.global_login_state_client = None
         task = _make_task()
         login_q = queue.Queue()

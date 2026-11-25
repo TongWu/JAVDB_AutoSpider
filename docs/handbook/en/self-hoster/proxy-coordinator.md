@@ -569,6 +569,12 @@ continue fetching non-login pages normally.
 | `POST /login_state/publish` | Lease holder publishes new cookie (version+1) |
 | `POST /login_state/invalidate` | Optimistic-lock marks cookie as invalid |
 | `POST /login_state/release_lease` | Lease holder releases the mutual exclusion lock |
+| `POST /login_state/record_attempt` | Append a success/failure record; `reason:"cf_challenge"` on a failure marks the proxy login-blocked (ADR-063) |
+| `POST /login_state/report_all_blocked` | Spider reports every proxy is blocked; answers `first:true` once per blocked window (ADR-063) |
+
+`GET /login_state` also returns `last_success_proxy` (kept across `invalidate`)
+and `login_blocked` (proxy name to `blocked_until`). The block TTL is
+`LOGIN_PROXY_BLOCK_TTL_SEC` in `wrangler.toml` (default 86400, at most 30 days).
 
 ### 13.3 Deployment (Same as S5)
 

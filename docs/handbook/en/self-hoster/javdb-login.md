@@ -190,7 +190,24 @@ that proxy may log in. When it is banned, out of the pool or out of login
 attempts, login-required pages fail for the run instead of other proxies trying
 to log in, because Cloudflare penalises every IP that repeats the signin POST
 ([BFR-053](../../../design/BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.md)).
-Leave it empty to let any proxy log in.
+
+Leave it empty for automatic selection
+([ADR-063](../../../design/ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.md)):
+
+- The proxy that logged in last (`last_success_proxy` on the coordinator) is
+  tried first, then the others by health score or pool order.
+- A proxy whose signin POST is still challenged by Cloudflare after the
+  `cf_clearance` retry is marked login-blocked for 24 hours
+  (`LOGIN_PROXY_BLOCK_TTL_SEC` in the Worker's `wrangler.toml`). Every runner
+  skips it until then.
+- At most 3 distinct proxies try to log in per process; a login that has not
+  finished 240 s after its coordinator lease stops starting new attempts.
+- When every proxy in `PROXY_POOL` is blocked, one alert email goes out per
+  blocked window. The run needs the `SMTP_*`, `EMAIL_FROM` and `EMAIL_TO`
+  settings for that. A dry run never sends it, and neither does a run whose login
+  budget is already spent.
+- The Worker must be deployed first; against an older Worker the spider still
+  works but never learns about blocks.
 
 ## Manual Cookie Extraction
 

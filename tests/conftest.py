@@ -601,3 +601,16 @@ def sample_magnets():
             'timestamp': '2024-01-11'
         }
     ]
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _reset_process_login_ledger():
+    """ADR-063 D7: the login ledger is process-wide; isolate every test."""
+    from javdb.spider.runtime.login_ledger import PROCESS_LOGIN_LEDGER
+
+    PROCESS_LOGIN_LEDGER.reset()
+    yield
+    PROCESS_LOGIN_LEDGER.reset()

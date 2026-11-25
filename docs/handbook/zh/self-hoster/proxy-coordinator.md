@@ -557,6 +557,12 @@ version, last_verified_at)` 加一个 `lease` 互斥锁。同一个
 | `POST /login_state/publish` | 持锁者发布新 cookie（version+1） |
 | `POST /login_state/invalidate` | 乐观锁标记 cookie 失效 |
 | `POST /login_state/release_lease` | 持锁者释放互斥锁 |
+| `POST /login_state/record_attempt` | 追加一次 success/failure 记录；失败带 `reason:"cf_challenge"` 会把该代理标为登录封锁（ADR-063） |
+| `POST /login_state/report_all_blocked` | 爬虫报告所有代理都被封锁；每个封锁时段只有第一次返回 `first:true`（ADR-063） |
+
+`GET /login_state` 还会返回 `last_success_proxy`（`invalidate` 不会清除它）和
+`login_blocked`（代理名到 `blocked_until`）。封锁 TTL 是 `wrangler.toml` 里的
+`LOGIN_PROXY_BLOCK_TTL_SEC`（默认 86400，最多 30 天）。
 
 ### 13.3 部署（与 §5 同步）
 

@@ -7,6 +7,7 @@ import uuid
 from typing import Any, Optional
 
 from javdb.spider.runtime.config import LOGIN_ATTEMPTS_PER_PROXY_LIMIT, PROXY_POOL
+from javdb.spider.runtime.login_ledger import PROCESS_LOGIN_LEDGER
 from javdb.proxy.coordinator.movie_claim_client import (
     MOVIE_CLAIM_MODE_AUTO,
     MOVIE_CLAIM_MODE_FORCE_ON,
@@ -55,12 +56,19 @@ class ProxyRunState:
 @dataclass
 class LoginRunState:
     login_attempted: bool = False
+    # ADR-063 D5: reason of the last failed login ("cf_challenge", ...), or None.
+    last_login_failure_reason: Optional[str] = None
+    # ADR-063 D9: a dry run never sends the all-blocked alert email.
+    dry_run: bool = False
     refreshed_session_cookie: Optional[str] = None
     logged_in_proxy_name: Optional[str] = None
     current_login_state_version: Optional[int] = None
-    login_attempts_per_proxy: dict[str, int] = field(default_factory=dict)
+    # ADR-063 D7: attempt counters are process-wide (see login_ledger), so a
+    # fresh runtime per backfill chunk does not reset the per-process bound.
+    login_attempts_per_proxy: dict[str, int] = field(
+        default_factory=lambda: PROCESS_LOGIN_LEDGER.attempts_per_proxy
+    )
     login_failures_per_proxy: dict[str, int] = field(default_factory=dict)
-    login_total_attempts: int = 0
     login_total_budget: int = field(
         default_factory=lambda: (
             len(PROXY_POOL) * LOGIN_ATTEMPTS_PER_PROXY_LIMIT
@@ -69,6 +77,14 @@ class LoginRunState:
     )
     login_budget_deducted_proxies: set[str] = field(default_factory=set)
     login_budget_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def login_total_attempts(self) -> int:
+        return PROCESS_LOGIN_LEDGER.total_attempts
+
+    @login_total_attempts.setter
+    def login_total_attempts(self, value: int) -> None:
+        PROCESS_LOGIN_LEDGER.total_attempts = value
 
 
 @dataclass

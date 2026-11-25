@@ -87,7 +87,7 @@ def _run(conn, monkeypatch, argv):
     def fake_get_db(_path):
         yield conn
 
-    def fake_fetch(movies, *, use_proxy):
+    def fake_fetch(movies, *, use_proxy, dry_run=True):
         for movie in movies:
             yield movie, PAGES.get(movie["Href"])
 
@@ -174,7 +174,15 @@ def test_fetch_movie_details_uses_the_spider_detail_backend(monkeypatch):
     monkeypatch.setattr(state, "initialize_request_handler", lambda: None)
 
     movies = [{"Href": "/v/a"}, {"Href": "/v/b"}]
-    got = list(cli.fetch_movie_details(movies, use_proxy=False))
+    seen = {}
+
+    def _create(**kwargs):
+        seen["dry_run"] = kwargs["runtime"].login.dry_run
+        return backend
+
+    monkeypatch.setattr(run_service, "create_detail_backend", _create)
+    got = list(cli.fetch_movie_details(movies, use_proxy=False, dry_run=True))
+    assert seen["dry_run"] is True  # ADR-063 D9: a dry run never sends the all-blocked email
 
     assert got == [(movies[0], "DETAIL"), (movies[1], None)]
     assert acks == ["reported", "failed"] and backend.shut

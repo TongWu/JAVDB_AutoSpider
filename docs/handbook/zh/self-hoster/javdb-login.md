@@ -177,7 +177,17 @@ PROXY_COORDINATOR_TOKEN = 'your_shared_secret'
 它被封、不在池中或登录次数用尽时，本次运行中需要登录的页面直接失败，不会换其他代理去登录，
 因为 Cloudflare 会惩罚每一个反复提交登录 POST 的 IP
 （[BFR-053](../../../design/BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.zh.md)）。
-留空则任何代理都可以登录。
+
+留空则自动选择登录代理
+（[ADR-063](../../../design/ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.zh.md)）：
+
+- 先试上一次登录成功的代理（协调器上的 `last_success_proxy`），再按健康分数或池内顺序试其他代理。
+- 登录 POST 在 `cf_clearance` 重试后仍被 Cloudflare 挑战的代理，会被标为“登录封锁”24 小时
+  （Worker `wrangler.toml` 里的 `LOGIN_PROXY_BLOCK_TTL_SEC`）。所有 runner 在到期前都会跳过它。
+- 每个进程最多让 3 个不同的代理尝试登录；一次登录在拿到协调器租约 240 秒后还没结束，就不再开始新的尝试。
+- `PROXY_POOL` 里所有代理都被封锁时，每个封锁时段发一封告警邮件。这需要运行里有 `SMTP_*`、`EMAIL_FROM`、`EMAIL_TO`
+  配置。干跑不会发，登录预算已用完的运行也不会发。
+- 必须先部署 Worker；对着旧版 Worker，爬虫仍能运行，但看不到封锁信息。
 
 ## 手动提取 Cookie
 

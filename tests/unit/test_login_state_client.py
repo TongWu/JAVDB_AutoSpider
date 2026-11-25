@@ -30,6 +30,7 @@ from javdb.proxy.coordinator.login_state_client import (  # noqa: E402
     PublishResult,
     RecordAttemptResult,
     ReleaseLeaseResult,
+    ReportAllBlockedResult,
     create_login_state_client_from_env,
     _extract_server_time_ms,
 )
@@ -576,3 +577,107 @@ def test_lease_ttl_constants_match_worker():
     """
     assert LEASE_TTL_MIN_MS == 5_000
     assert LEASE_TTL_MAX_MS == 300_000
+
+
+# ── ADR-063: last_success_proxy / login_blocked / reason / report_all_blocked ──
+
+
+def test_get_state_parses_adr063_fields():
+    c = _make_client()
+    body = {
+        "proxy_name": None, "cookie": None, "version": 4,
+        "last_verified_at": 1, "has_active_lease": False, "server_time": 9,
+        "last_success_proxy": "Milan-ARM1",
+        "login_blocked": {"JP-1": 1_700_000_000_000},
+    }
+    with patch.object(c._session, "get", return_value=_mock_response(200, body)):
+        r = c.get_state()
+    assert r.last_success_proxy == "Milan-ARM1"
+    assert dict(r.login_blocked) == {"JP-1": 1_700_000_000_000}
+
+
+def test_get_state_defaults_when_worker_is_old():
+    c = _make_client()
+    body = {
+        "proxy_name": "JP-1", "cookie": "x", "version": 1,
+        "last_verified_at": 1, "has_active_lease": False, "server_time": 9,
+    }
+    with patch.object(c._session, "get", return_value=_mock_response(200, body)):
+        r = c.get_state()
+    assert r.last_success_proxy is None
+    assert dict(r.login_blocked) == {}
+
+
+def _record_attempt_body(**kwargs) -> dict:
+    c = _make_client()
+    captured: dict = {}
+
+    def fake_post(url, json, timeout):  # noqa: A002
+        captured["body"] = json
+        return _mock_response(200, {
+            "recent_attempt_count": 1, "recent_failure_count": 1,
+            "cooldown_until_ms": 0, "server_time": 1,
+        })
+
+    with patch.object(c._session, "post", side_effect=fake_post):
+        c.record_attempt("runner-A", "JP-1", "failure", **kwargs)
+    return captured["body"]
+
+
+def test_record_attempt_sends_reason_only_when_given():
+    assert _record_attempt_body(reason="cf_challenge")["reason"] == "cf_challenge"
+    assert "reason" not in _record_attempt_body()
+
+
+def test_record_attempt_rejects_unknown_reason():
+    c = _make_client()
+    with pytest.raises(LoginStateUnavailable):
+        c.record_attempt("runner-A", "JP-1", "failure", reason="bogus")
+
+
+def test_report_all_blocked_parses_response_and_sends_body():
+    c = _make_client()
+    captured: dict = {}
+
+    def fake_post(url, json, timeout):  # noqa: A002
+        captured.update({"url": url, "body": json})
+        return _mock_response(200, {
+            "all_blocked": True, "first": True,
+            "blocked_until_ms": 1_700_000_000_000, "server_time": 5,
+        })
+
+    with patch.object(c._session, "post", side_effect=fake_post):
+        r = c.report_all_blocked("runner-A", ["JP-1", "JP-2"])
+    assert isinstance(r, ReportAllBlockedResult)
+    assert (r.all_blocked, r.first, r.blocked_until_ms, r.server_time_ms) == (
+        True, True, 1_700_000_000_000, 5,
+    )
+    assert captured["url"].endswith("/login_state/report_all_blocked")
+    assert captured["body"] == {"holder_id": "runner-A", "proxies": ["JP-1", "JP-2"]}
+
+
+def test_report_all_blocked_rejects_empty_inputs():
+    c = _make_client()
+    with pytest.raises(LoginStateUnavailable):
+        c.report_all_blocked("runner-A", [])
+    with pytest.raises(LoginStateUnavailable):
+        c.report_all_blocked("", ["JP-1"])
+
+
+def test_report_all_blocked_malformed_response_raises_unavailable():
+    c = _make_client()
+    with patch.object(c._session, "post", return_value=_mock_response(200, {"first": True})):
+        with pytest.raises(LoginStateUnavailable):
+            c.report_all_blocked("runner-A", ["JP-1"])
+
+
+@pytest.mark.parametrize("bad", [["A"], "A", 5])
+def test_get_state_rejects_a_non_mapping_login_blocked(bad):
+    c = _make_client()
+    body = {
+        "proxy_name": None, "cookie": None, "version": 1, "last_verified_at": 1,
+        "has_active_lease": False, "server_time": 9, "login_blocked": bad,
+    }
+    with patch.object(c._session, "get", return_value=_mock_response(200, body)):
+        with pytest.raises(LoginStateUnavailable):
+            c.get_state()

@@ -137,6 +137,13 @@ jobs:
           VAR_PROXY_QBITTORRENT_ENABLED: 'false'
           VAR_PROXY_PIKPAK_ENABLED: 'false'
           VAR_LOGIN_PROXY_NAME: ${{ vars.LOGIN_PROXY_NAME || '' }}
+          # ADR-063 D9: the all-blocked alert email needs SMTP in this run.
+          VAR_SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          VAR_SMTP_PORT: ${{ vars.SMTP_PORT }}
+          VAR_SMTP_USER: ${{ secrets.SMTP_USER }}
+          VAR_SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          VAR_EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          VAR_EMAIL_TO: ${{ secrets.EMAIL_TO }}
           # ============ GPT API FOR LOGIN (required for auto-login) ============
           VAR_GPT_API_URL: ${{ secrets.GPT_API_URL }}
           VAR_GPT_API_KEY: ${{ secrets.GPT_API_KEY }}
@@ -221,7 +228,7 @@ jobs:
           echo "  - Max movies phase 2: 1"
           echo ""
           echo "NOTE: This workflow does NOT commit or push any changes"
-          echo "NOTE: qBittorrent, PikPak, and Email steps are DISABLED"
+          echo "NOTE: qBittorrent, PikPak, and report Email steps are DISABLED (the all-proxies-blocked login alert may still be sent)"
           echo "NOTE: All DB writes from this run will be ROLLED BACK at end"
           echo "============================================"
 

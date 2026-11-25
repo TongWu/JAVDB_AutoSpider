@@ -93,7 +93,7 @@ def plan_updates(rows: list[dict], page_magnets: list[dict]) -> tuple[list, int]
     return updates, unresolved
 
 
-def fetch_movie_details(movies: list[dict], *, use_proxy: bool):
+def fetch_movie_details(movies: list[dict], *, use_proxy: bool, dry_run: bool = True):
     """Yield ``(movie, MovieDetail | None)`` via the spider's detail backend
     (parallel over the proxy pool when configured, else sequential)."""
     import requests
@@ -105,6 +105,7 @@ def fetch_movie_details(movies: list[dict], *, use_proxy: bool):
     from javdb.spider.runtime.context import SpiderRuntime
 
     runtime = state.bind_active_runtime(SpiderRuntime())
+    runtime.login.dry_run = dry_run  # ADR-063 D9: a dry run never sends the all-blocked email
     backend = None
     try:
         state.setup_proxy_pool(use_proxy)
@@ -163,7 +164,7 @@ def run(args, fetch=fetch_movie_details) -> dict:
         if not rows:
             break
         movies = _group_movies(rows)
-        for movie, detail in fetch(movies, use_proxy=use_proxy):
+        for movie, detail in fetch(movies, use_proxy=use_proxy, dry_run=not args.apply):
             if detail is None:
                 stats["fetch_failed"] += 1
                 stats["failed_ids"].append(movie["MovieId"])

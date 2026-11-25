@@ -85,13 +85,13 @@ Three defects combined into a feedback loop. Each failed login made the next one
 
 ## Follow-Up
 
-- [ ] Set the GitHub variable `LOGIN_PROXY_NAME=Milan-ARM1`, the one proxy whose signin POST still passed on 2026-11-24.
+- [x] Set the GitHub variable `LOGIN_PROXY_NAME=Milan-ARM1`, the one proxy whose signin POST still passed on 2026-11-24.
 - [x] Pin CloudflareBypassForScraping to one known-good version on all 13 proxy hosts. On 2026-11-24, five hosts answered `/html` with 500 "Failed to bypass Cloudflare protection": USEast-VA-Node2, Node3, Node5, France and Poland.
   - **Cause:** not the version. Containers restarted in place kept a stale X display lock, so Xvfb never started and the browser failed with `Missing X server or $DISPLAY`.
   - **Fix:** the 12 x86 hosts are pinned to digest `sha256:0e679c1c…` (pre-v3.0, the image the healthy hosts already ran) and clear the lock before start. Milan-ARM1 keeps its own healthy arm64 build, which runs the same Chrome 146.
 - [x] Align the curl_cffi impersonation target (`chrome131`, `request.py:158`) with the browser the bypass service reports. The `/cookies` clearance retry swaps in that browser's User-Agent but keeps the chrome131 TLS fingerprint and `Sec-Ch-Ua` headers. Done in [PR #354](https://github.com/TongWu/JAVDB_AutoSpider_CICD/pull/354): Chrome 146 on Windows.
 - [ ] Re-test the 12 challenged proxies one at a time, at most once a day. Do not run a full ProxyLoginProbe sweep: each success also kills the shared session.
-- [ ] Backfill builds a new runtime per chunk, so the per-runtime login budget resets every chunk. Consider sharing one budget per process if logins still recur after this fix.
+- [x] Backfill builds a new runtime per chunk, so the login counters reset every chunk. Fixed: per-proxy attempts, the total attempt count and the set of proxies tried now live in a process-wide ledger shared by every runtime (`login_total_budget` itself is still evaluated per runtime). See [ADR-063](../ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.md) D7.
 - [ ] A cookie adopted mid-run by the login-state poller can still be invalidated by an in-flight direct request that was sent without it and comes back as a login wall. The fix would tag each request with the session version it was sent under and skip DO invalidation on a mismatch. The narrow window was reported after merge by CodeRabbit on PR #353; startup adoption is unaffected.
-- [ ] The DO login lease TTL is 60 s with no renewal, while a login with retries can take longer. A peer could start a concurrent login.
+- [ ] The DO login lease TTL is 60 s with no renewal, while a login with retries can take longer. A peer could start a concurrent login. Planned in [ADR-063](../ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.md) D8.
 - [ ] `secrets.JAVDB_SESSION_COOKIE` is empty in CI runs, so every run depends on the DO cookie. Decide whether a seed cookie should be kept there.

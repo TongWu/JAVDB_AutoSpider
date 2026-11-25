@@ -27,8 +27,8 @@ of the Worker repo.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Mapping, Optional, Sequence
 
 import requests
 
@@ -110,6 +110,11 @@ class LoginStateGetResult:
         has_active_lease: ``True`` iff some runner currently holds the
             re-login mutex.  Holder identity is intentionally not exposed.
         server_time_ms: Server clock at response time, for skew diagnostics.
+        last_success_proxy: ADR-063 — proxy of the last successful publish;
+            survives ``invalidate``.  ``None`` before any login or on a
+            Worker that predates the field.
+        login_blocked: ADR-063 — unexpired login blocks, proxy name to
+            ``blocked_until`` (ms epoch).  Empty on an old Worker.
     """
 
     proxy_name: Optional[str]
@@ -118,6 +123,8 @@ class LoginStateGetResult:
     last_verified_at: int
     has_active_lease: bool
     server_time_ms: int
+    last_success_proxy: Optional[str] = None
+    login_blocked: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -199,6 +206,20 @@ class RecordAttemptResult:
 
 
 @dataclass(frozen=True)
+class ReportAllBlockedResult:
+    """Reply from ``POST /login_state/report_all_blocked`` (ADR-063).
+
+    ``first`` is ``True`` only for the first report of a blocked episode;
+    the caller emails the alert only then.
+    """
+
+    all_blocked: bool
+    first: bool
+    blocked_until_ms: int
+    server_time_ms: int
+
+
+@dataclass(frozen=True)
 class ReleaseLeaseResult:
     """Reply from ``POST /login_state/release_lease``.
 
@@ -251,6 +272,9 @@ class LoginStateClient(BaseDOClient):
         """
         resp = self._do_request("GET", "/login_state")
         try:
+            blocked = resp.get("login_blocked") or {}
+            if not isinstance(blocked, Mapping):
+                raise TypeError("login_blocked is not a mapping")
             return LoginStateGetResult(
                 proxy_name=resp.get("proxy_name"),
                 cookie=resp.get("cookie"),
@@ -258,6 +282,8 @@ class LoginStateClient(BaseDOClient):
                 last_verified_at=int(resp["last_verified_at"]),
                 has_active_lease=bool(resp["has_active_lease"]),
                 server_time_ms=_extract_server_time_ms(resp),
+                last_success_proxy=resp.get("last_success_proxy") or None,
+                login_blocked={str(k): int(v) for k, v in blocked.items()},
             )
         except (KeyError, TypeError, ValueError) as e:
             raise LoginStateUnavailable(
@@ -369,6 +395,7 @@ class LoginStateClient(BaseDOClient):
         holder_id: str,
         proxy_name: str,
         outcome: str,
+        reason: Optional[str] = None,
     ) -> RecordAttemptResult:
         """Record a login attempt outcome on the cross-runner DO (P2-C).
 
@@ -397,6 +424,12 @@ class LoginStateClient(BaseDOClient):
             "proxy_name": proxy_name,
             "outcome": outcome,
         }
+        if reason is not None:
+            if reason != "cf_challenge":
+                raise LoginStateUnavailable(
+                    f"reason must be 'cf_challenge' when given; got {reason!r}"
+                )
+            body["reason"] = reason
         resp = self._do_request("POST", "/login_state/record_attempt", body)
         try:
             return RecordAttemptResult(
@@ -408,6 +441,39 @@ class LoginStateClient(BaseDOClient):
         except (KeyError, TypeError, ValueError) as e:
             raise LoginStateUnavailable(
                 f"malformed record_attempt response: {_redact_resp(resp)!r} ({e})"
+            ) from e
+
+    def report_all_blocked(
+        self,
+        holder_id: str,
+        proxies: Sequence[str],
+    ) -> ReportAllBlockedResult:
+        """ADR-063 — report that every proxy in *proxies* is login-blocked.
+
+        The Worker answers ``first=True`` once per blocked episode, so only
+        that caller sends the alert email.  Raises
+        :class:`LoginStateUnavailable` on any failure; callers treat that
+        as "do not alert".
+        """
+        if not holder_id:
+            raise LoginStateUnavailable("holder_id must be a non-empty string")
+        if not proxies or any(not p for p in proxies):
+            raise LoginStateUnavailable("proxies must be a non-empty list of names")
+        resp = self._do_request(
+            "POST",
+            "/login_state/report_all_blocked",
+            {"holder_id": holder_id, "proxies": list(proxies)},
+        )
+        try:
+            return ReportAllBlockedResult(
+                all_blocked=bool(resp["all_blocked"]),
+                first=bool(resp["first"]),
+                blocked_until_ms=int(resp.get("blocked_until_ms", 0) or 0),
+                server_time_ms=_extract_server_time_ms(resp),
+            )
+        except (KeyError, TypeError, ValueError) as e:
+            raise LoginStateUnavailable(
+                f"malformed report_all_blocked response: {_redact_resp(resp)!r} ({e})"
             ) from e
 
     def release_lease(self, holder_id: str) -> ReleaseLeaseResult:

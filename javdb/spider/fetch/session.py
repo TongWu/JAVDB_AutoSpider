@@ -190,7 +190,7 @@ def resolve_login_proxy_endpoints():
 def attempt_login_refresh(explicit_proxies=None, explicit_proxy_name=None,
                           *, spider_uses_proxy=True, publish_to_do=True,
                           persist_api_store=True, persist_config_file=True,
-                          runtime=None):
+                          runtime=None, deadline=None):
     """Attempt to refresh session cookie by logging in via login.py.
 
     Can be called multiple times within a session, subject to per-proxy
@@ -230,6 +230,8 @@ def attempt_login_refresh(explicit_proxies=None, explicit_proxy_name=None,
     runtime = _resolve_runtime(runtime)
     login_ctx = _login_state(runtime)
     services = _runtime_services(runtime)
+    # ADR-063: a stale reason from an earlier attempt must never label this one.
+    login_ctx.last_login_failure_reason = None
 
     if not LOGIN_FEATURE_AVAILABLE:
         logger.warning("Login feature not available (GPT_API_KEY/GPT_API_URL not configured)")
@@ -309,7 +311,12 @@ def attempt_login_refresh(explicit_proxies=None, explicit_proxy_name=None,
 
         success, session_cookie, message = login_with_retry(
             JAVDB_USERNAME, JAVDB_PASSWORD, proxies=login_proxies,
+            **({'deadline': deadline} if deadline is not None else {}),
         )
+        import javdb.spider.auth.login as _login_mod
+        # getattr: callers may substitute a minimal login module.
+        _reason = getattr(_login_mod, 'last_login_failure_reason', None)
+        login_ctx.last_login_failure_reason = _reason() if _reason else None
 
         login_ctx.login_total_attempts += 1
         if used_proxy_name:
