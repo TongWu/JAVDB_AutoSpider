@@ -195,8 +195,8 @@ branches:
 在那边都会一直挂起。在该行内联标注：
 
 ```yaml
-build-arm:
-  runs-on: [self-hosted, ARM64]  # PUBLIC_RUNNER: ubuntu-24.04-arm
+build-x64:
+  runs-on: [self-hosted, X64]  # PUBLIC_RUNNER: ubuntu-latest
 ```
 
 所有 `.github/workflows/*.yml` 中带此标记的 `runs-on:` 行都会被改写为

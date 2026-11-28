@@ -17,13 +17,14 @@ Token + repo resolution (ADR-008 D18):
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass, field
 import os
 import re
 from typing import Optional
 
 import httpx
 
-from javdb.infra.config import cfg
+from javdb.infra.config import cfg_with_source
 
 _GH_REPO_URL_RE = re.compile(
     r"github\.com[:/](?P<owner>[^/]+)/(?P<name>[^/]+?)(?:\.git)?/?$"
@@ -45,18 +46,33 @@ def _parse_repo_from_url(url: str) -> Optional[str]:
     return f"{m.group('owner')}/{m.group('name')}"
 
 
-def resolve_token_and_repo() -> tuple[str, str]:
-    """Return (token, repo) from config per ADR-008 D18.
+@dataclass(frozen=True)
+class DispatchIdentity:
+    """One in-memory resolution; secrets are excluded from representations."""
 
-    - token: cfg('GIT_PASSWORD', '')
-    - repo: parsed from cfg('GIT_REPO_URL', '') or env GH_ACTIONS_REPO
-    """
-    token = str(cfg("GIT_PASSWORD", "") or "")
-    repo_url = str(cfg("GIT_REPO_URL", "") or "")
-    repo = _parse_repo_from_url(repo_url)
+    token: str = field(repr=False)
+    repo: str = field(repr=False)
+    token_source: str
+    repo_key: str
+    repo_source: str
+
+
+def resolve_dispatch_identity() -> DispatchIdentity:
+    """Resolve actual dispatch inputs once, preserving ADR-008 D18 precedence."""
+    token, token_source = cfg_with_source('GIT_PASSWORD', '')
+    repo_url, repo_source = cfg_with_source('GIT_REPO_URL', '')
+    repo = _parse_repo_from_url(str(repo_url or ''))
+    repo_key = 'GIT_REPO_URL'
     if not repo:
-        repo = os.environ.get("GH_ACTIONS_REPO", "")
-    return token, repo or ""
+        repo = os.environ.get('GH_ACTIONS_REPO', '')
+        repo_key, repo_source = 'GH_ACTIONS_REPO', 'environment'
+    return DispatchIdentity(str(token or ''), repo or '', token_source, repo_key, repo_source)
+
+
+def resolve_token_and_repo() -> tuple[str, str]:
+    """Compatibility accessor for clients that do not capture dispatch evidence."""
+    identity = resolve_dispatch_identity()
+    return identity.token, identity.repo
 
 
 _GH_API_BASE = "https://api.github.com"

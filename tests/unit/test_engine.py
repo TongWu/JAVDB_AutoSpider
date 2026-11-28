@@ -1672,3 +1672,59 @@ class TestSiteChallengeRequeueCap:
         assert results[0].error in (
             'site_challenge_exhausted', 'all_proxies_failed',
         )
+
+
+class TestLoggedInWorkerSendsCookie:
+    """BFR-053: a cookie adopted from the DO only reaches javdb if sent explicitly."""
+
+    def _fetch(self, logged_in_worker_id):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from javdb.spider.fetch.fetch_engine import _EngineWorker
+
+        worker = SimpleNamespace(
+            use_cookie=False,
+            worker_id=3,
+            _coordinator=SimpleNamespace(logged_in_worker_id=logged_in_worker_id),
+            _handler=MagicMock(),
+        )
+        worker._holds_login_session = lambda: _EngineWorker._holds_login_session(worker)
+        _EngineWorker._fetch_html(worker, "https://javdb.com/v/x", False)
+        return worker._handler.get_page.call_args.kwargs["use_cookie"]
+
+    def test_logged_in_worker_sends_cookie(self):
+        assert self._fetch(logged_in_worker_id=3) is True
+
+    def test_other_workers_keep_use_cookie_false(self):
+        assert self._fetch(logged_in_worker_id=1) is False
+
+
+class TestBypassLoginWallForLoggedInWorker:
+    """BFR-053: the bypass service sends no cookie, so its login wall is not a stale session."""
+
+    LOGIN_HTML = "<html><head><title>登入 | JavDB</title></head><body></body></html>"
+    PAGE_HTML = "<html><head><title>ABC-001</title></head><body>detail</body></html>"
+
+    def _ctx(self, holds_session, pages):
+        from unittest.mock import MagicMock
+        from javdb.spider.fetch.fetch_engine import WorkerContext
+
+        worker = MagicMock()
+        worker._is_task_expired.return_value = False
+        worker._should_prefer_bypass.return_value = True
+        worker._holds_login_session.return_value = holds_session
+        worker._fetch_html.side_effect = pages
+        return WorkerContext(worker, MagicMock()), worker
+
+    def test_logged_in_worker_falls_back_to_direct(self):
+        ctx, worker = self._ctx(True, [self.LOGIN_HTML, self.PAGE_HTML])
+        assert ctx.fetch("https://javdb.com/v/x") == self.PAGE_HTML
+        assert [c.args[1] for c in worker._fetch_html.call_args_list] == [True, False]
+
+    def test_other_workers_still_raise_login_required(self):
+        import pytest
+        from javdb.spider.fetch.fetch_engine import LoginRequired
+
+        ctx, _ = self._ctx(False, [self.LOGIN_HTML])
+        with pytest.raises(LoginRequired):
+            ctx.fetch("https://javdb.com/v/x")

@@ -44,7 +44,6 @@ from javdb.storage.sessions.pending_verify import (
     F_STATS_READ_ERROR,
     F_TORRENTS_DELETED,
     F_TORRENTS_UPSERTED,
-    F_WORKER_STAGE_ROLLBACK_FAILED,
     F_WRITE_MODE,
 )
 
@@ -303,14 +302,12 @@ def _format_pending_verify_section(records, alerts):
                 f"{rec.get(F_DERIVED_RECOMPUTE_DRIFT, 0)}  "
                 f"samples={rec.get(F_DERIVED_DRIFT_SAMPLES) or []}"
             )
-        wsf = int(rec.get(F_WORKER_STAGE_ROLLBACK_FAILED, 0) or 0)
         cpm = int(rec.get(F_CLEANUP_PATH_MISMATCH_COUNT, 0) or 0)
         soc = int(rec.get(F_STAGED_CLAIM_ORPHAN_COUNT, 0) or 0)
         sre = bool(rec.get(F_STATS_READ_ERROR))
-        if wsf or cpm or soc or sre:
+        if cpm or soc or sre:
             lines.append(
-                f"  worker_stage_rollback_failed={wsf}  "
-                f"cleanup_path_mismatch_count={cpm}  "
+                f"  cleanup_path_mismatch_count={cpm}  "
                 f"staged_claim_orphan_count={soc}  "
                 f"stats_read_error={sre}"
             )
@@ -371,10 +368,6 @@ def _format_health_snapshot_section(snapshot_path):
     lines.append(
         f"Σ derived_recompute_drift:  "
         f"{snap.get('total_derived_recompute_drift', 0)}"
-    )
-    lines.append(
-        f"Σ worker_stage_rollback_failed: "
-        f"{snap.get('total_worker_stage_rollback_failed', 0)}"
     )
     lines.append(
         f"Σ stats_read_error:          "
@@ -677,6 +670,9 @@ Finished: {end_str}
   Skipped (History): {overall_skip} (P1: {p1_skip}, P2: {p2_skip})
   No New Torrents:   {overall_nonew} (P1: {p1_nonew}, P2: {p2_nonew})
   Failed:            {overall_fail} (P1: {p1_fail}, P2: {p2_fail})"""
+
+        for warning in spider_stats.get('index_warnings') or []:
+            spider_block += f"\n\n  ⚠ {warning}"
 
         failed_movies = spider_stats.get('failed_movies') or []
         if failed_movies:

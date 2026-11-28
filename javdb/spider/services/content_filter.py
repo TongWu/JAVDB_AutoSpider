@@ -21,20 +21,23 @@ class Rule:
 class FilterDecision:
     keep: bool
     reasons: list[str]
+    # An include / regex_include / require_lead rule needed data the page lacks
+    # (no tags parsed, unknown lead gender) and was treated as satisfied
+    # (fail open, BFR-052 #6). The runner fails the run when every parsed page
+    # had this, since that is a parser regression, not a strict rule.
+    missing_data: bool = False
 
 
 def evaluate(detail, rules: Iterable[Rule], actor_ages=None) -> FilterDecision:
     """Evaluate parsed movie detail metadata against content-filter rules."""
     enabled_rules = [rule for rule in rules if rule.enabled]
 
-    for rule in enabled_rules:
-        if _matches_exclude_rule(detail, rule):
-            return FilterDecision(
-                keep=False,
-                reasons=[_exclude_reason(rule)],
-            )
+    excluded_by = next(
+        (rule for rule in enabled_rules if _matches_exclude_rule(detail, rule)), None,
+    )
 
     reasons: list[str] = []
+    missing_data = False
 
     include_tag_rules = [
         rule
@@ -42,7 +45,9 @@ def evaluate(detail, rules: Iterable[Rule], actor_ages=None) -> FilterDecision:
         if rule.dimension == 'tag' and rule.mode == 'include'
         and _normalized_match_value(rule.value)
     ]
-    if include_tag_rules and not any(
+    if include_tag_rules and not detail.tags:
+        missing_data = True
+    elif include_tag_rules and not any(
         _matches_link(rule.value, tag)
         for rule in include_tag_rules
         for tag in detail.tags
@@ -61,8 +66,13 @@ def evaluate(detail, rules: Iterable[Rule], actor_ages=None) -> FilterDecision:
     # `regex_exclude` and the plain `tag include` dimension semantics. A rule must
     # NOT be satisfied by a field of the other dimension (e.g. an actor rule by a
     # same-named tag). The set is satisfied if at least one rule matches at least
-    # one field of its own dimension.
-    if include_regex_rules and not any(
+    # one field of its own dimension. Rules are OR'd, so one rule whose data is
+    # unknown may be satisfied and keeps the movie.
+    regex_data_missing = any(
+        _regex_include_data_missing(rule, detail) for rule in include_regex_rules
+    )
+    missing_data = missing_data or regex_data_missing
+    if include_regex_rules and not regex_data_missing and not any(
         _regex_include_satisfied(rule, detail) for rule in include_regex_rules
     ):
         expected = ', '.join(_clean_value(rule.value) for rule in include_regex_rules)
@@ -71,6 +81,9 @@ def evaluate(detail, rules: Iterable[Rule], actor_ages=None) -> FilterDecision:
     for rule in enabled_rules:
         if rule.dimension != 'gender':
             continue
+        if rule.mode == 'require_lead' and _lead_gender_unknown(detail):
+            missing_data = True
+            continue
         reason = _gender_drop_reason(detail, rule)
         if reason:
             reasons.append(reason)
@@ -78,9 +91,15 @@ def evaluate(detail, rules: Iterable[Rule], actor_ages=None) -> FilterDecision:
     reasons.extend(_age_drop_reasons(enabled_rules, actor_ages))
     reasons.extend(_release_date_drop_reasons(enabled_rules, detail))
 
+    # An exclude wins outright, but its page still reports missing data so the
+    # parser-health guard counts every parsed page (BFR-052 #6).
+    if excluded_by is not None:
+        return FilterDecision(
+            keep=False, reasons=[_exclude_reason(excluded_by)], missing_data=missing_data,
+        )
     if reasons:
-        return FilterDecision(keep=False, reasons=reasons)
-    return FilterDecision(keep=True, reasons=[])
+        return FilterDecision(keep=False, reasons=reasons, missing_data=missing_data)
+    return FilterDecision(keep=True, reasons=[], missing_data=missing_data)
 
 
 def _matches_exclude_rule(detail, rule: Rule) -> bool:
@@ -116,6 +135,13 @@ def _gender_drop_reason(detail, rule: Rule) -> str:
     ):
         return 'all actors are male'
     return ''
+
+
+def _lead_gender_unknown(detail) -> bool:
+    """No lead gender could be read, and the page does not explicitly say it
+    lists no actors (``no_actor_listing``, which still drops)."""
+    lead_gender = detail.actors[0].gender if detail.actors else ''
+    return not lead_gender and not getattr(detail, 'no_actor_listing', False)
 
 
 def _matches_link(value: str, item) -> bool:
@@ -165,6 +191,14 @@ def _regex_include_satisfied(rule: Rule, detail) -> bool:
     the ``regex_exclude`` / plain ``tag include`` dimension semantics."""
     items = detail.actors if rule.dimension == 'actor' else detail.tags
     return any(_matches_regex(rule.value, item) for item in items)
+
+
+def _regex_include_data_missing(rule: Rule, detail) -> bool:
+    """The rule's own dimension list is empty and that is not a confirmed
+    no-actor page, so whether it matches is unknown."""
+    if rule.dimension == 'actor':
+        return not detail.actors and not getattr(detail, 'no_actor_listing', False)
+    return not detail.tags
 
 
 def _clean_value(value: str | None) -> str:

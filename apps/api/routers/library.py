@@ -85,7 +85,7 @@ def _domain_400_response(description: str) -> dict:
 
 _PERIOD_DAYS = {"7d": 7, "30d": 30, "90d": 90}
 # in_library omitted — Phase-2-gated; its rows still count toward total
-_SUMMARY_KEYS = ("queued", "downloading", "completed", "stalled", "failed", "total")
+_SUMMARY_KEYS = ("queued", "downloading", "completed", "stalled", "failed", "offloaded", "total")
 _RECENT_COLS = (
     "qb_hash", "video_code", "href", "category",
     "state", "queued_at", "completed_at", "last_seen_at",

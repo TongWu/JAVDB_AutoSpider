@@ -271,9 +271,13 @@ def db_append_pikpak_history(
     *session_id*: tags the row for X3 rollback. Required — callers must
     thread the active session id (or ``None`` when intentionally
     untagged) explicitly.
+
+    Raises ``RuntimeError`` when a non-strict DualConnection swallowed the D1
+    write, so the caller does not report a row D1 never stored as saved.
     """
     _ensure_imports()
     with _get_db(db_path or _OPERATIONS_DB_PATH) as conn:
+        failures_before = getattr(conn, "d1_failure_count", 0)
         cur = conn.execute(
             """INSERT INTO PikpakHistory
                (TorrentHash, TorrentName, Category, MagnetUri,
@@ -292,6 +296,8 @@ def db_append_pikpak_history(
              record.get('ErrorMessage', record.get('error_message')),
              session_id),
         )
+        if getattr(conn, "d1_failure_count", 0) > failures_before:
+            raise RuntimeError("D1 PikpakHistory write failed")
         return cur.lastrowid
 
 

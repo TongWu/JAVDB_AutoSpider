@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from argparse import Namespace
+import logging
 import os
 import sys
 
@@ -245,6 +246,84 @@ def test_spider_main_writes_partial_result_json_on_failure(tmp_path, monkeypatch
     assert result.page_range == "2-*"
     assert result.exit_code == 2
     assert result.failure_reason == "exit code 2"
+
+
+def _index_result_with(**extra):
+    def fake_fetch(**kwargs):
+        return {
+            "all_index_results_phase1": [{"href": "https://example.test/1"}],
+            "all_index_results_phase2": [],
+            "any_proxy_banned": False,
+            "use_proxy": kwargs["use_proxy"],
+            "use_cf_bypass": kwargs["use_cf_bypass"],
+            "csv_path": kwargs["csv_path"],
+            "last_valid_page": 2,
+            **extra,
+        }
+    return fake_fetch
+
+
+@pytest.mark.parametrize("extra", [
+    {"unread_pages": 1, "page1_cards": 40, "page1_fresh": 40, "page1_fresh_unlabeled": 0},
+    {"unread_pages": 0, "page1_cards": 40, "page1_fresh": 0, "page1_fresh_unlabeled": 0},
+])
+def test_daily_index_guard_fails_before_detail_stage(tmp_path, monkeypatch, extra):
+    # BFR-052: a broken daily index exits 1 with a result JSON, and no detail
+    # page is fetched.
+    import javdb.spider.app.run_service as run_service
+
+    result_path = tmp_path / "spider-result.json"
+    monkeypatch.setattr(
+        run_service, "parse_arguments",
+        lambda: _base_args(result_json=str(result_path), start_page=1),
+    )
+    _patch_lightweight_spider_run(monkeypatch, run_service, tmp_path)
+    monkeypatch.setattr(run_service, "fetch_all_index_pages", _index_result_with(**extra))
+    detail_calls = []
+    monkeypatch.setattr(
+        run_service, "process_detail_entries",
+        lambda **kwargs: detail_calls.append(kwargs),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_service.main()
+
+    assert exc_info.value.code == 1
+    assert detail_calls == []
+    result = read_spider_result(result_path)
+    assert result.exit_code == 1
+    assert result.session_id is None
+
+
+def test_adhoc_run_is_exempt_from_the_index_guard(tmp_path, monkeypatch, caplog):
+    import javdb.spider.app.run_service as run_service
+
+    caplog.set_level(logging.INFO)
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    result_path = tmp_path / "spider-result.json"
+    monkeypatch.setattr(
+        run_service, "parse_arguments",
+        lambda: _base_args(
+            result_json=str(result_path), start_page=1,
+            url="https://javdb.com/actors/EvkJ",
+        ),
+    )
+    _patch_lightweight_spider_run(monkeypatch, run_service, tmp_path)
+    monkeypatch.setattr(
+        run_service, "fetch_all_index_pages",
+        # Actor listings rarely carry today/yesterday badges.
+        _index_result_with(
+            unread_pages=2, page_scan_stop_reason="end-of-content",
+            page1_cards=40, page1_fresh=1, page1_fresh_unlabeled=0,
+        ),
+    )
+
+    run_service.main()
+
+    assert read_spider_result(result_path).exit_code == 0
+    assert "Index guard" not in caplog.text
+    assert not summary.exists() or "Index guard" not in summary.read_text(encoding="utf-8")
 
 
 def test_create_detail_backend_selects_parallel(monkeypatch):

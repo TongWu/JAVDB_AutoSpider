@@ -34,10 +34,10 @@ def _flush_log_handlers() -> None:
     flush_log_handlers()
 
 
-def _git_commit_and_push(**kwargs: object) -> None:
+def _git_commit_and_push(**kwargs: object) -> bool:
     from javdb.infra.git_helper import git_commit_and_push
 
-    git_commit_and_push(**kwargs)
+    return git_commit_and_push(**kwargs)
 
 
 def commit_workflow_outputs(request: GitCommitRequest) -> GitCommitResult:
@@ -50,7 +50,7 @@ def commit_workflow_outputs(request: GitCommitRequest) -> GitCommitResult:
 
     try:
         _flush_log_handlers()
-        _git_commit_and_push(
+        succeeded = _git_commit_and_push(
             files_to_add=list(request.files_to_add),
             commit_message=request.commit_message,
             from_pipeline=request.from_pipeline,
@@ -61,5 +61,12 @@ def commit_workflow_outputs(request: GitCommitRequest) -> GitCommitResult:
         )
     except Exception as exc:
         return GitCommitResult(committed=False, skipped_reason=None, error=str(exc))
+
+    if not succeeded:
+        return GitCommitResult(
+            committed=False,
+            skipped_reason=None,
+            error="git-commit-and-push-failed",
+        )
 
     return GitCommitResult(committed=True, skipped_reason=None, error=None)

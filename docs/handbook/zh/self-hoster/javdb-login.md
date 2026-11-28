@@ -45,22 +45,40 @@ python3 -m apps.cli.pipeline --url "https://javdb.com/actors/RdEb4"
 
 ## 验证码处理
 
-JavDB 在登录表单上显示一个扭曲的图片验证码。脚本通过把图片发送给一个
-OpenAI 兼容的视觉模型（`GPT_API_URL` + `GPT_API_KEY`）来自动识别。**没有手动
-输入的回退方式**——如果未配置 GPT API，登录无法进行。
+JavDB 在登录表单上显示一个扭曲的 5 位字母图片验证码。脚本会自动识别：优先用
+本地 OCR 模型（`ddddocr`），失败时再交给 OpenAI 兼容的视觉模型
+（`GPT_API_URL` + `GPT_API_KEY`）。**没有手动输入的回退方式。**
+`GPT_API_URL` + `GPT_API_KEY` 仍然必须配置，因为登录功能是否启用由它们决定。
 
 ### 工作原理
 
 1. 脚本从登录页下载验证码图片。
-2. 把图片连同"只返回字符"的提示词发送给配置的模型（`CAPTCHA_MODEL`）。
-3. 对返回内容做清洗（剥离代码块 / 引号 / 空白，再转小写——JavDB 的比较是
-   大小写敏感的，且答案为小写）。
-4. 提交候选答案。识别错误时会用新验证码重试，最多 `LOGIN_MAX_RETRIES` 次。
+2. **本地 OCR（已安装 `ddddocr` 时）：** 用两个 ddddocr 模型识别图片。
+   两者给出相同的 5 位字母时，直接采用这个答案。否则就换一张图重新识别，
+   最多换 20 次。换图只是一次很轻的 GET 请求，不算登录尝试。到最后一张图时，
+   只要任意一个模型读出 5 位字母就采用。
+3. **AI 兜底：** 没有安装 `ddddocr`，或者它没给出 5 位答案时，把图片发给配置的
+   模型（`CAPTCHA_MODEL`）。返回内容会先清洗：去掉代码块标记、引号和空白，
+   再转成小写。
+4. 提交答案。识别错误时会用新验证码重试，最多 `LOGIN_MAX_RETRIES` 次。
+
+### 本地 OCR（ddddocr）
+
+```bash
+pip install -r requirements-captcha.txt
+```
+
+- GitHub Actions 的 spider job 会自动安装。
+- 它没有放进 `requirements.txt`，因为体积较大：onnxruntime + opencv，
+  下载约 190MB，安装后约 400MB。
+- 运行开销很小：单核 CPU 上每张图约 20ms（两个模型合计），峰值内存约 140MB。
+- 2026-11 的实测（用假账号，所以只判断验证码对不对）：每次登录尝试 15 次里
+  对了 12 次（约 80%）。两个模型结果一致时，14 次里对了 12 次。
 
 ### 为什么需要重试
 
-JavDB 扭曲验证码的单次识别准确率本身就很低（在一次 720 次的压测中，最好的
-模型也只有约 25%），因此脚本依赖重试：总成功率 `= 1 - (1 - p)^n`。当 `p≈0.25`
+只用 AI 识别时，单次准确率很低（在一次 720 次的压测中，最好的模型也只有约
+25%；本地 OCR 可提升到约 80%），因此脚本依赖重试：总成功率 `= 1 - (1 - p)^n`。当 `p≈0.25`
 时，8 次重试可把登录成功率提升到约 90%。如果经常登录失败，调高
 `LOGIN_MAX_RETRIES`。
 
@@ -68,6 +86,10 @@ JavDB 扭曲验证码的单次识别准确率本身就很低（在一次 720 次
 
 `CAPTCHA_MODEL` 接受你的端点提供的任意支持视觉的模型。已压测的选项（准确率在
 第一梯队内统计上并无显著差异）：
+
+> 名称以 `qwen3` 开头的模型会收到 `enable_thinking: false`（作为顶层字段，阿里云兼容网关接受），
+> 因为 Qwen3.x 默认会为一个 4 字符的答案消耗约 600 个隐藏输出 token。该参数会发给所配置的任何端点，
+> 所以不接受它的端点需要使用不以 `qwen3` 开头的模型名。其他模型（包括默认的 `qwen-vl-ocr`）不会收到该参数。
 
 | 模型 | 单次准确率 | 说明 |
 |---|---|---|
@@ -124,7 +146,7 @@ LOGIN_VERIFICATION_URLS = []  # 用于验证会话有效性的 URL
 
 ### GitHub Actions
 
-`DailyIngestion.yml` 和 `AdHocIngestion.yml` 工作流包含登录步骤，会在每次运行前自动刷新会话 cookie。
+`DailyIngestion.yml` 和 `AdHocIngestion.yml` 工作流没有单独的登录步骤。爬虫在页面遇到登录墙时按需登录，并通过 Proxy Coordinator 与其他 runner 共享 cookie（见下文）。
 
 ## 与 CI Runner 共享登录状态
 
@@ -150,6 +172,22 @@ PROXY_COORDINATOR_TOKEN = 'your_shared_secret'
 `PROXY_POOL` 中的代理登录——把 `LOGIN_PROXY_NAME` 设为池中某个代理即可。当协
 调器未配置或不可达时，发布步骤会被静默跳过；本地 cookie 与 `config.py` 更新
 仍照常成功。
+
+在并行爬虫或回填运行中，`LOGIN_PROXY_NAME` 是硬绑定：只有该代理可以登录。
+它被封、不在池中或登录次数用尽时，本次运行中需要登录的页面直接失败，不会换其他代理去登录，
+因为 Cloudflare 会惩罚每一个反复提交登录 POST 的 IP
+（[BFR-053](../../../design/BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.zh.md)）。
+
+留空则自动选择登录代理
+（[ADR-063](../../../design/ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.zh.md)）：
+
+- 先试上一次登录成功的代理（协调器上的 `last_success_proxy`），再按健康分数或池内顺序试其他代理。
+- 登录 POST 在 `cf_clearance` 重试后仍被 Cloudflare 挑战的代理，会被标为“登录封锁”24 小时
+  （Worker `wrangler.toml` 里的 `LOGIN_PROXY_BLOCK_TTL_SEC`）。所有 runner 在到期前都会跳过它。
+- 每个进程最多让 3 个不同的代理尝试登录；一次登录在拿到协调器租约 240 秒后还没结束，就不再开始新的尝试。
+- `PROXY_POOL` 里所有代理都被封锁时，每个封锁时段发一封告警邮件。这需要运行里有 `SMTP_*`、`EMAIL_FROM`、`EMAIL_TO`
+  配置。干跑不会发，登录预算已用完的运行也不会发。
+- 必须先部署 Worker；对着旧版 Worker，爬虫仍能运行，但看不到封锁信息。
 
 ## 手动提取 Cookie
 
@@ -178,3 +216,8 @@ PROXY_COORDINATOR_TOKEN = 'your_shared_secret'
 - 确认 cookie 已在 `config.py` 中更新
 - 登录和爬虫使用相同的 proxy/网络
 - 尝试重新登录
+
+**临时运行（`--url`）以 `ADHOC SPIDER FAILED` 失败：**
+- 爬虫无法为某个索引页刷新登录，因此以退出码 1 停止，而不是写出不完整或空的 CSV。顺序模式和并行（proxy pool）模式都是如此。
+- 仅在并行（代理池）模式下：当跨 runner 登录冷却期生效且没有其他 runner 正在登录时，它也会提前停止。
+- 刷新会话（`python3 -m apps.cli.login`）或修复验证码识别，然后重新运行。

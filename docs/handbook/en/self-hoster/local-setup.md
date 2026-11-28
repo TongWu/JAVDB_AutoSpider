@@ -47,8 +47,8 @@ Key packages installed:
 # SOCKS5 proxy support
 pip install "requests[socks]"
 
-# OCR-based captcha solving (also requires the tesseract-ocr system package)
-pip install pytesseract Pillow
+# Local captcha OCR for JavDB login (~400MB installed; see javdb-login.md)
+pip install -r requirements-captcha.txt
 ```
 
 ## Step 3 -- Create config.py

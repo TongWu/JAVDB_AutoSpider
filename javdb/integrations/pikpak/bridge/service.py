@@ -21,7 +21,7 @@ PIKPAK_EMAIL = cfg('PIKPAK_EMAIL', '')
 PIKPAK_PASSWORD = cfg('PIKPAK_PASSWORD', '')
 PIKPAK_LOG_FILE = cfg('PIKPAK_LOG_FILE', 'logs/pikpak_bridge.log')
 REPORTS_DIR = cfg('REPORTS_DIR', 'reports')
-TORRENT_CATEGORY = cfg('TORRENT_CATEGORY', 'JavDB')
+TORRENT_CATEGORY = cfg('TORRENT_CATEGORY', 'Daily Ingestion')
 TORRENT_CATEGORY_ADHOC = cfg('TORRENT_CATEGORY_ADHOC', 'Ad Hoc')
 
 # Optional adhoc qBittorrent instance
@@ -35,12 +35,39 @@ GIT_REPO_URL = cfg('GIT_REPO_URL', '')
 GIT_BRANCH = cfg('GIT_BRANCH', 'main')
 
 PIKPAK_REQUEST_DELAY = cfg('PIKPAK_REQUEST_DELAY', 3)
+# PikPak rejects a magnet that does not fit with this error_description. A
+# single rejection can be one oversized torrent; this many in a row means the
+# drive is full, so the rest of the batch is left in qB for the next run.
+PIKPAK_STORAGE_FULL_ERROR = 'storage space is not enough'
+PIKPAK_STORAGE_FULL_STOP_AFTER = 3
 
 # PikPak root folder. All torrents are uploaded under this folder, with one
 # sub-folder per qBittorrent category (e.g. ``/Javdb_AutoSpider/Ad Hoc``).
 # Override via GitHub variable ``PIKPAK_ROOT_FOLDER`` or CLI ``--root-folder``.
 PIKPAK_ROOT_FOLDER_DEFAULT = '/Javdb_AutoSpider'
 PIKPAK_ROOT_FOLDER = cfg('PIKPAK_ROOT_FOLDER', PIKPAK_ROOT_FOLDER_DEFAULT)
+
+# PikPak offline task phases (``task['phase']`` in pikpakapi responses).
+PIKPAK_PHASE_COMPLETE = 'PHASE_TYPE_COMPLETE'
+PIKPAK_PHASE_ERROR = 'PHASE_TYPE_ERROR'
+_PIKPAK_UNFINISHED_PHASES = ('PHASE_TYPE_PENDING', 'PHASE_TYPE_RUNNING')
+_PIKPAK_ALL_PHASES = [
+    'PHASE_TYPE_PENDING', 'PHASE_TYPE_RUNNING', PIKPAK_PHASE_ERROR, PIKPAK_PHASE_COMPLETE,
+]
+
+# PikpakHistory.TransferStatus for a task PikPak accepted but has not finished
+# yet. The qB torrent is paused (not deleted) and ErrorMessage holds the PikPak
+# task id so a later bridge run can finalize it.
+PIKPAK_STATUS_SUBMITTED = 'submitted'
+# ErrorMessage of a ``submitted`` row is ``"<task_id> submitted_at=<local time>"``
+# (a bare task id has no known submission time, hence no deadline).
+_SUBMITTED_AT_SEP = ' submitted_at='
+# A submitted task not COMPLETE after this long is given up: the qB torrent is
+# resumed and the row marked ``failed`` so nothing stays paused forever.
+PIKPAK_SUBMITTED_DEADLINE = timedelta(days=7)
+# Part of the ``failed`` ErrorMessage written at that deadline. A hash whose
+# latest row carries it (with a confirmed phase) is never offloaded again.
+_EXPIRED_MARKER = ' not complete after '
 
 PROXY_HTTP = cfg('PROXY_HTTP', None)
 PROXY_HTTPS = cfg('PROXY_HTTPS', None)
@@ -53,7 +80,7 @@ PROXY_POOL_MAX_FAILURES = cfg('PROXY_POOL_MAX_FAILURES', 3)
 QB_ALLOW_INSECURE_HTTP = cfg('QB_ALLOW_INSECURE_HTTP', False)
 
 from javdb.infra.logging import setup_logging, get_logger
-from javdb.infra.git_helper import has_git_credentials
+from javdb.infra.git_helper import has_git_credentials, mask_sensitive_info
 from javdb.proxy.policy import (
     describe_proxy_override,
     should_proxy_module,
@@ -65,6 +92,7 @@ from javdb.integrations.pikpak.bridge.result import PikPakBridgeResult
 from javdb.workflow.stats_sink import PikPakStats, save_pikpak_stats
 from javdb.workflow.git_side_effects import GitCommitRequest, commit_workflow_outputs
 from javdb.ops.reconcile.service import apply_cleanup_completed as _apply_cleanup_completed
+from javdb.ops.reconcile.service import mark_offloaded as _mark_offloaded
 
 # --------------------------
 # Setup Logging
@@ -306,6 +334,18 @@ async def _resolve_pikpak_parent_id(client, target_path, cache):
         return None
 
 
+async def _log_pikpak_quota(client):
+    try:
+        quota = (await client.get_quota_info()).get('quota') or {}
+        gib = lambda key: int(quota.get(key) or 0) / 1024**3
+        logger.warning(
+            "PikPak quota: %.1f / %.1f GiB used (%.1f GiB in trash)",
+            gib('usage'), gib('limit'), gib('usage_in_trash'),
+        )
+    except Exception as e:
+        logger.warning(f"Could not read PikPak quota: {e}")
+
+
 async def process_pikpak_batch(
     magnets,
     email,
@@ -316,6 +356,12 @@ async def process_pikpak_batch(
 ):
     """
     Process PikPak offline downloads in batch with delay between requests to avoid rate limiting.
+
+    Returns ``(submitted, failed)``: ``submitted`` is a list of
+    ``(magnet, task_id, phase)`` for accepted offline tasks (the download may
+    still be running — only ``phase == PIKPAK_PHASE_COMPLETE`` means done);
+    ``failed`` is a list of ``(magnet, error)``, including tasks PikPak
+    reported as ``PHASE_TYPE_ERROR`` right away.
 
     Args:
         magnets: List of magnet URIs to download
@@ -342,6 +388,7 @@ async def process_pikpak_batch(
 
     success_magnets = []
     failed_magnets = []
+    storage_full_streak = 0
 
     logger.info(
         f"Starting batch upload of {len(magnets)} torrents to PikPak "
@@ -361,13 +408,23 @@ async def process_pikpak_batch(
                 "Processing magnet %d/%d -> '%s' (%s)",
                 i + 1, len(magnets), target_path, magnet_id,
             )
-            await client.offline_download(magnet, parent_id=parent_id)
+            result = await client.offline_download(magnet, parent_id=parent_id)
+            task = (result or {}).get('task') or {}
+            task_id = task.get('id')
+            phase = task.get('phase') or ''
+            if not task_id:
+                raise RuntimeError("PikPak returned no offline task id")
+            if phase == PIKPAK_PHASE_ERROR:
+                raise RuntimeError(
+                    f"PikPak offline task {task_id} failed: {task.get('message') or phase}"
+                )
 
             logger.info(
-                "Successfully added magnet to PikPak ('%s') (%s)",
-                target_path, magnet_id,
+                "Submitted magnet to PikPak ('%s') (%s, task=%s, phase=%s)",
+                target_path, magnet_id, task_id, phase or 'unknown',
             )
-            success_magnets.append(magnet)
+            success_magnets.append((magnet, task_id, phase))
+            storage_full_streak = 0
 
             if i < len(magnets) - 1:
                 logger.debug(f"Waiting {delay_between_requests} seconds before next request...")
@@ -377,6 +434,20 @@ async def process_pikpak_batch(
             magnet_id = _magnet_log_identifier(magnet, magnet_to_category.get(magnet))
             logger.error("Failed to add magnet (%s), Error: %s", magnet_id, e)
             failed_magnets.append((magnet, str(e)))
+            if PIKPAK_STORAGE_FULL_ERROR in str(e).lower():
+                storage_full_streak += 1
+            else:
+                storage_full_streak = 0
+            if storage_full_streak >= PIKPAK_STORAGE_FULL_STOP_AFTER:
+                # Unattempted magnets get no history row and stay in qB, so
+                # the next run retries them.
+                logger.warning(
+                    "PikPak storage is full (%d consecutive rejections); skipping %d "
+                    "remaining torrents, they stay in qBittorrent for the next run",
+                    storage_full_streak, len(magnets) - i - 1,
+                )
+                await _log_pikpak_quota(client)
+                break
 
             # Still add delay even after failed requests to be respectful
             if i < len(magnets) - 1:
@@ -404,6 +475,26 @@ async def process_pikpak_single(magnet, email, password, root_folder=None, categ
     )
 
 
+async def fetch_pikpak_task_phases(email, password):
+    """Return ``{task_id: phase}`` for every offline task on the PikPak account."""
+    client = PikPakApi(username=email, password=password)
+    await client.login()
+    await client.refresh_access_token()
+
+    phases = {}
+    page_token = None
+    while True:
+        page = await client.offline_list(
+            next_page_token=page_token, phase=_PIKPAK_ALL_PHASES,
+        ) or {}
+        for task in page.get('tasks') or []:
+            if task.get('id'):
+                phases[task['id']] = task.get('phase') or ''
+        page_token = page.get('next_page_token')
+        if not page_token:
+            return phases
+
+
 # --------------------------
 # PikPak History Management
 # --------------------------
@@ -412,9 +503,10 @@ def save_to_pikpak_history(torrent_info, transfer_status, error_msg=None,
     """Save torrent transfer information to PikPak history.
 
     ``session_id`` (ADR-046 P5) tags the PikpakHistory row with the active
-    workflow session so a rollback can scope to just these rows. PikpakHistory
-    has a NULLABLE SessionId, so a session-less standalone call (``None``)
-    persists the row untagged — never raises.
+    workflow session as provenance (rollback keeps PikpakHistory: it records
+    qB deletes and PikPak tasks that really happened). PikpakHistory has a
+    NULLABLE SessionId, so a session-less standalone call (``None``) persists
+    the row untagged. Returns False when a write failed; never raises.
     """
     from javdb.infra.config import use_sqlite, use_csv
 
@@ -432,6 +524,7 @@ def save_to_pikpak_history(torrent_info, transfer_status, error_msg=None,
         'error_message': error_msg or ''
     }
 
+    ok = True
     if use_sqlite():
         try:
             from javdb.storage.db import init_db
@@ -444,21 +537,102 @@ def save_to_pikpak_history(torrent_info, transfer_status, error_msg=None,
             )
         except Exception as e:
             logger.warning(f"Failed to write pikpak history to db backend: {e}")
+            ok = False
 
     if use_csv():
-        os.makedirs(os.path.dirname(PIKPAK_HISTORY_FILE), exist_ok=True)
-        file_exists = os.path.exists(PIKPAK_HISTORY_FILE)
-        with open(PIKPAK_HISTORY_FILE, 'a', newline='', encoding='utf-8-sig') as f:
-            fieldnames = [
-                'torrent_hash', 'torrent_name', 'category', 'magnet_uri', 'added_to_qb_date',
-                'deleted_from_qb_date', 'uploaded_to_pikpak_date', 'transfer_status', 'error_message'
-            ]
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow(record)
+        try:
+            os.makedirs(os.path.dirname(PIKPAK_HISTORY_FILE), exist_ok=True)
+            file_exists = os.path.exists(PIKPAK_HISTORY_FILE)
+            with open(PIKPAK_HISTORY_FILE, 'a', newline='', encoding='utf-8-sig') as f:
+                fieldnames = [
+                    'torrent_hash', 'torrent_name', 'category', 'magnet_uri', 'added_to_qb_date',
+                    'deleted_from_qb_date', 'uploaded_to_pikpak_date', 'transfer_status', 'error_message'
+                ]
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                if not file_exists:
+                    writer.writeheader()
+                writer.writerow(record)
+        except Exception as e:
+            # Reported as a failed write, so callers take their recovery path
+            # (a raise here would abort the batch and strand paused torrents).
+            logger.warning(f"Failed to write pikpak history CSV: {e}")
+            ok = False
 
     logger.info(f"Saved to PikPak history: {torrent_info['name']} - {transfer_status}")
+    return ok
+
+
+def _latest_pikpak_history_rows():
+    """Return ``{torrent_hash: latest PikpakHistory row}``, or ``None`` when
+    the history cannot be read."""
+    from javdb.infra.config import use_sqlite
+
+    try:
+        if use_sqlite():
+            from javdb.storage.repos.operations_repo import OperationsRepo
+            rows = sorted(OperationsRepo().load_pikpak_history(), key=lambda r: r.get('Id') or 0)
+        elif os.path.exists(PIKPAK_HISTORY_FILE):
+            # CSV mode: rows are appended in order, so the last one per hash wins.
+            with open(PIKPAK_HISTORY_FILE, newline='', encoding='utf-8-sig') as f:
+                rows = [
+                    {'TorrentHash': r.get('torrent_hash'),
+                     'TransferStatus': r.get('transfer_status'),
+                     'ErrorMessage': r.get('error_message')}
+                    for r in csv.DictReader(f)
+                ]
+        else:
+            rows = []
+    except Exception as e:
+        logger.warning(f"Failed to load PikPak history: {e}")
+        return None
+
+    latest = {}
+    for row in rows:
+        if row.get('TorrentHash'):
+            latest[row['TorrentHash']] = row
+    return latest
+
+
+def load_submitted_pikpak_tasks():
+    """Return ``{torrent_hash: (task_id, submitted_at)}`` for torrents whose
+    latest PikpakHistory row is still ``submitted`` (PikPak task not yet
+    finalized). ``submitted_at`` is a naive local ``datetime`` or ``None``.
+
+    Best effort: on any read failure returns ``{}``, so the paused torrent is
+    simply re-submitted — never deleted without a confirmed completion.
+    """
+    latest = _latest_pikpak_history_rows()
+    if latest is None:
+        return {}
+    tasks = {}
+    for h, row in latest.items():
+        if row.get('TransferStatus') != PIKPAK_STATUS_SUBMITTED or not row.get('ErrorMessage'):
+            continue
+        task_id, _, ts = row['ErrorMessage'].partition(_SUBMITTED_AT_SEP)
+        try:
+            submitted_at = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            submitted_at = None
+        tasks[h] = (task_id, submitted_at)
+    return tasks
+
+
+def load_expired_pikpak_hashes():
+    """Return hashes whose latest PikpakHistory row is a ``failed`` deadline
+    expiry with a confirmed unfinished (pending/running) phase. Such a torrent
+    stays in qB and is not submitted again, or it would be paused again every
+    ~8 days.
+
+    Any other phase is not counted: ``unknown`` (task list unreadable) or an
+    empty phase means the task may be complete. Best effort: on a read failure
+    returns an empty set (the torrent is just re-submitted once).
+    """
+    return {
+        h for h, row in (_latest_pikpak_history_rows() or {}).items()
+        if row.get('TransferStatus') == 'failed'
+        and _EXPIRED_MARKER in (row.get('ErrorMessage') or '')
+        and any(f"(phase={p})" in row['ErrorMessage'] for p in _PIKPAK_UNFINISHED_PHASES)
+    }
 
 
 # --------------------------
@@ -584,7 +758,38 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                 else:
                     logger.debug(f"Skipping duplicate torrent from adhoc QB: {t['name']}")
 
-    old_torrents = [t for t in torrents if datetime.fromtimestamp(t['added_on']).date() <= cutoff_date]
+    # Torrents this bridge paused for a PikPak task are polled by hash: a
+    # stopped torrent may fall outside the 'downloading' filter on some qB
+    # builds, and must still reach the completion / failure / deadline checks.
+    submitted_tasks = load_submitted_pikpak_tasks()
+    # Hashes PikPak already had 7 days for stay in qB (disjoint from
+    # submitted_tasks: a hash has one latest row).
+    expired_hashes = load_expired_pikpak_hashes()
+    if expired_hashes:
+        logger.info(f"{len(expired_hashes)} hashes had a PikPak task expire; they stay in qBittorrent")
+    # Every instance is asked for every submitted hash: a copy paused on one
+    # instance must be resumed too. If any lookup fails, no submitted task may
+    # be finalized as 'failed' this run (a paused copy could be left behind).
+    # A configured adhoc qB that could not be reached counts as unchecked too.
+    submitted_lookup_failed = bool(QB_URL_ADHOC) and qb_adhoc is None
+    for client in ([qb] + ([qb_adhoc] if qb_adhoc else [])) if submitted_tasks else []:
+        try:
+            found = client.get_torrents_by_hashes(list(submitted_tasks))
+        except Exception as e:
+            submitted_lookup_failed = True
+            logger.warning(f"Failed to look up submitted PikPak torrents by hash: {e}")
+            continue
+        for t in found:
+            if t.get('hash') not in torrent_qb_map:
+                torrents.append(t)
+            torrent_qb_map.setdefault(t['hash'], set()).add(client)
+
+    old_torrents = [
+        t for t in torrents
+        if t['hash'] in submitted_tasks
+        or (datetime.fromtimestamp(t['added_on']).date() <= cutoff_date
+            and t['hash'] not in expired_hashes)
+    ]
     logger.info(f"Filtered {len(old_torrents)} torrents older than {days} days")
 
     if not old_torrents:
@@ -640,17 +845,188 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
 
     successfully_transferred = []
     failed_transfers = []
+    awaiting_pikpak = []  # submitted to PikPak, not finished: paused in qB
     delete_failed_count = 0
+    # Systemic failures (PikPak login/token, task list unreadable, unexpected
+    # batch error, PikpakHistory write failure) -> exit 1. Per-magnet
+    # rejections are only counted as failed transfers.
+    errors = []
     
+    def _clients_for(torrent):
+        # Every QB instance that holds this hash (primary + adhoc can both).
+        return torrent_qb_map.get(torrent['hash']) or {qb}
+
+    def _save_history(torrent, status, error_msg=None, session_id=None):
+        # A history write never legitimately fails: surface it as an error.
+        if save_to_pikpak_history(torrent, status, error_msg, session_id=session_id):
+            return True
+        errors.append(f"PikpakHistory '{status}' write failed for {torrent['name']}")
+        return False
+
+    def _mark_failed(torrent, error_msg):
+        """Record a failure and hand the torrent back to qB. An earlier run may
+        have paused it for a PikPak task, and start is idempotent, so always
+        resume: no torrent is left paused without a pending PikPak task."""
+        resumed = True
+        for client in _clients_for(torrent):
+            try:
+                client.start_torrents([torrent['hash']])
+            except Exception as e:
+                resumed = False
+                logger.warning(f"Failed to resume qBittorrent torrent {torrent['name']}: {e}")
+        failed_transfers.append((torrent, error_msg))
+        if submitted_lookup_failed and torrent['hash'] in submitted_tasks:
+            resumed = False  # another instance may still hold a paused copy
+        if not resumed:
+            # Keep any 'submitted' row (no terminal 'failed'), so the next run
+            # finds this torrent again and retries the resume.
+            logger.warning(f"Not recording '{torrent['name']}' as failed until it is resumed in qB")
+            return
+        _save_history(torrent, 'failed', error_msg, session_id=session_id)
+
+    def _finalize_completed(torrent):
+        """PikPak finished the task: only now drop the qB copy with its files.
+
+        The AcquisitionOutcome becomes 'offloaded', not 'completed': a
+        PikPak-only copy is not in the library, so a pending dedup purge waits
+        for the replacement to land in the rclone inventory.
+
+        Returns False (task left 'submitted') when a qB delete failed or a qB
+        instance could not be checked, so a later run retries.
+        """
+        nonlocal delete_failed_count
+        delete_errors = []
+        for client in _clients_for(torrent):
+            try:
+                client.delete_torrents([torrent['hash']], delete_files=True)
+            except Exception as delete_error:
+                delete_errors.append(delete_error)
+                logger.error(
+                    f"Failed to delete from one qBittorrent instance "
+                    f"after successful PikPak upload: {torrent['name']}, "
+                    f"Error: {delete_error}"
+                )
+        if not delete_errors and submitted_lookup_failed and torrent['hash'] in submitted_tasks:
+            # An instance whose lookup failed may still hold a paused copy:
+            # keep the task 'submitted' so the next run cleans that one too.
+            logger.warning(
+                f"Keeping PikPak task for {torrent['name']} pending: not every qB "
+                f"instance could be checked for leftover copies"
+            )
+            return False
+        if not delete_errors:
+            logger.info(f"Successfully deleted from qBittorrent: {torrent['name']}")
+            # The transfer happened either way; a failed write leaves the row
+            # 'submitted' (with the task id) and fails the run.
+            _save_history(torrent, 'success', session_id=session_id)
+            # With the qB copy gone, an earlier completion of this hash must not
+            # license a dedup purge. mark_offloaded falls back to revoking it
+            # (the D1 CHECK rejects 'offloaded' until its migration is applied);
+            # only a failed revoke is systemic. CSV-only mode has no
+            # AcquisitionOutcome (nor a DB purge gate), like save_to_pikpak_history.
+            from javdb.infra.config import use_sqlite
+            if use_sqlite() and not _mark_offloaded(torrent['hash']):
+                errors.append(
+                    f"AcquisitionOutcome completion revoke failed for {torrent['name']}"
+                )
+            successfully_transferred.append(torrent)
+            return True
+        # PikPak holds the content; only the qB cleanup failed. No terminal row:
+        # the task stays 'submitted' (paused) so the next run retries the delete.
+        delete_failed_count += 1
+        logger.warning(
+            f"Keeping PikPak task for {torrent['name']} pending: qB delete failed "
+            f"({'; '.join(str(e) for e in delete_errors)}), will retry next run"
+        )
+        return False
+
+    def _pause(torrent):
+        for client in _clients_for(torrent):
+            try:
+                client.stop_torrents([torrent['hash']])
+            except Exception as e:
+                logger.warning(f"Failed to pause qBittorrent torrent {torrent['name']}: {e}")
+
+    def _handle_submission(torrent, task_id, phase):
+        """PikPak accepted the task. Record it as ``submitted`` first, so
+        every qB pause or delete has a prior row holding the task id. Then
+        delete from qB only if it already completed; otherwise pause (never
+        delete) so a later run can finalize it."""
+        submitted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Untagged: the row tracks a live PikPak task and a paused qB torrent.
+        if not _save_history(
+            torrent, PIKPAK_STATUS_SUBMITTED, f"{task_id}{_SUBMITTED_AT_SEP}{submitted_at}",
+            session_id=None,
+        ):
+            # Without the 'submitted' row no later run would find this task:
+            # hand the torrent back to qB instead of leaving it paused.
+            for client in _clients_for(torrent):
+                try:
+                    client.start_torrents([torrent['hash']])
+                except Exception as e:
+                    logger.error(
+                        f"PikPak task {task_id} for {torrent['name']} is unrecorded and the "
+                        f"torrent could not be resumed; resume it manually: {e}"
+                    )
+            failed_transfers.append((torrent, "could not record the PikPak submission"))
+            return
+        if phase == PIKPAK_PHASE_COMPLETE and _finalize_completed(torrent):
+            return
+        logger.info(
+            f"PikPak task {task_id} for {torrent['name']} not finalized yet "
+            f"(phase={phase or 'unknown'}); pausing qBittorrent torrent"
+        )
+        _pause(torrent)
+        awaiting_pikpak.append(torrent)
+
+    # Finalize torrents submitted by earlier runs before uploading anything new.
+    to_upload = [t for t in old_torrents if t['hash'] not in submitted_tasks]
+    awaiting_check = [t for t in old_torrents if t['hash'] in submitted_tasks]
+    if awaiting_check:
+        logger.info(f"Checking {len(awaiting_check)} previously submitted PikPak tasks...")
+        try:
+            task_phases = asyncio.run(fetch_pikpak_task_phases(PIKPAK_EMAIL, PIKPAK_PASSWORD))
+        except Exception as e:
+            logger.error(f"Failed to query PikPak offline tasks; keeping torrents paused: {e}")
+            errors.append(f"PikPak offline task list unreadable: {e}")
+            task_phases = None
+        for torrent in awaiting_check:
+            task_id, submitted_at = submitted_tasks[torrent['hash']]
+            phase = task_phases.get(task_id) if task_phases is not None else 'unknown'
+            expired = (
+                submitted_at is not None
+                and datetime.now() - submitted_at > PIKPAK_SUBMITTED_DEADLINE
+            )
+            if phase == PIKPAK_PHASE_COMPLETE:
+                logger.info(f"PikPak task {task_id} completed: {torrent['name']}")
+                if not _finalize_completed(torrent):
+                    awaiting_pikpak.append(torrent)  # still 'submitted': retried next run
+            elif phase is None or phase == PIKPAK_PHASE_ERROR or expired:
+                # Task failed, vanished or timed out: hand the torrent back to qB.
+                if expired and phase not in (None, PIKPAK_PHASE_ERROR):
+                    error_msg = (
+                        f"PikPak offline task {task_id}{_EXPIRED_MARKER}"
+                        f"{PIKPAK_SUBMITTED_DEADLINE.days} days (phase={phase})"
+                    )
+                    logger.warning(f"{error_msg}: {torrent['name']}; resuming in qBittorrent")
+                else:
+                    error_msg = f"PikPak offline task {task_id} {'failed' if phase else 'not found'}"
+                    logger.error(f"{error_msg}: {torrent['name']}; resuming in qBittorrent")
+                _mark_failed(torrent, error_msg)
+            else:
+                logger.info(f"PikPak task {task_id} still {phase}: {torrent['name']}")
+                _pause(torrent)  # re-pause in case an earlier pause failed
+                awaiting_pikpak.append(torrent)
+
     if batch_mode:
         logger.info("Using batch mode: uploading all torrents in one session")
         
         # Collect all magnet URIs for batch processing
-        magnets_to_upload = [torrent['magnet_uri'] for torrent in old_torrents]
-        torrent_by_magnet = {torrent['magnet_uri']: torrent for torrent in old_torrents}
+        magnets_to_upload = [torrent['magnet_uri'] for torrent in to_upload]
+        torrent_by_magnet = {torrent['magnet_uri']: torrent for torrent in to_upload}
         magnet_to_category = {
             torrent['magnet_uri']: torrent.get('category', '') or ''
-            for torrent in old_torrents
+            for torrent in to_upload
         }
 
         logger.info(f"Starting batch upload of {len(magnets_to_upload)} torrents to PikPak...")
@@ -668,54 +1044,29 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                 )
             )
             
-            # Process successful uploads
-            for magnet in success_magnets:
+            # Process accepted uploads
+            for magnet, task_id, phase in success_magnets:
                 torrent = torrent_by_magnet[magnet]
-                logger.info(f"Successfully uploaded to PikPak: {torrent['name']}")
-
-                # Delete from every QB instance that still holds this hash
-                # (primary + adhoc can both have the same hash).
-                target_clients = torrent_qb_map.get(torrent['hash']) or {qb}
-                delete_errors = []
-                for client in target_clients:
-                    try:
-                        client.delete_torrents([torrent['hash']], delete_files=True)
-                    except Exception as delete_error:
-                        delete_errors.append(delete_error)
-                        logger.error(
-                            f"Failed to delete from one qBittorrent instance "
-                            f"after successful PikPak upload: {torrent['name']}, "
-                            f"Error: {delete_error}"
-                        )
-                if not delete_errors:
-                    logger.info(f"Successfully deleted from qBittorrent: {torrent['name']}")
-                    save_to_pikpak_history(torrent, 'success', session_id=session_id)
-                    successfully_transferred.append(torrent)
-                else:
-                    combined = "; ".join(str(e) for e in delete_errors)
-                    save_to_pikpak_history(torrent, 'failed_but_deleted', combined, session_id=session_id)
-                    delete_failed_count += 1
-                    failed_transfers.append((torrent, f"qB delete failed: {combined}"))
+                logger.info(f"Submitted to PikPak: {torrent['name']}")
+                _handle_submission(torrent, task_id, phase)
 
             # Process failed uploads
             for magnet, error_msg in failed_magnets:
                 torrent = torrent_by_magnet[magnet]
                 logger.error(f"Failed to upload to PikPak: {torrent['name']}, Error: {error_msg}")
-                save_to_pikpak_history(torrent, 'failed', error_msg, session_id=session_id)
-                failed_transfers.append((torrent, error_msg))
+                _mark_failed(torrent, error_msg)
 
         except Exception as e:
             logger.error(f"Unexpected error during batch processing: {e}")
-            # If batch processing fails completely, mark all as failed
-            failed_transfers = [(torrent, str(e)) for torrent in old_torrents]
-            successfully_transferred = []
-            for torrent in old_torrents:
-                save_to_pikpak_history(torrent, 'failed', str(e), session_id=session_id)
+            errors.append(f"PikPak batch upload failed: {e}")
+            # If batch processing fails completely, mark all uploads as failed
+            for torrent in to_upload:
+                _mark_failed(torrent, str(e))
     else:
         logger.info("Using individual mode: processing each torrent separately")
         
         # Process each torrent individually (original logic)
-        for torrent in old_torrents:
+        for torrent in to_upload:
             logger.info(f"Processing torrent: {torrent['name']}")
             
             try:
@@ -730,45 +1081,23 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                     )
                 )
                 
-                if success_magnets:  # Upload successful
-                    logger.info(f"Successfully uploaded to PikPak: {torrent['name']}")
-
-                    # Delete from every QB instance that still holds this hash.
-                    target_clients = torrent_qb_map.get(torrent['hash']) or {qb}
-                    delete_errors = []
-                    for client in target_clients:
-                        try:
-                            client.delete_torrents([torrent['hash']], delete_files=True)
-                        except Exception as delete_error:
-                            delete_errors.append(delete_error)
-                            logger.error(
-                                f"Failed to delete from one qBittorrent instance "
-                                f"after successful PikPak upload: {torrent['name']}, "
-                                f"Error: {delete_error}"
-                            )
-                    if not delete_errors:
-                        logger.info(f"Successfully deleted from qBittorrent: {torrent['name']}")
-                        save_to_pikpak_history(torrent, 'success', session_id=session_id)
-                        successfully_transferred.append(torrent)
-                    else:
-                        combined = "; ".join(str(e) for e in delete_errors)
-                        save_to_pikpak_history(torrent, 'failed_but_deleted', combined, session_id=session_id)
-                        delete_failed_count += 1
-                        failed_transfers.append((torrent, f"qB delete failed: {combined}"))
+                if success_magnets:  # Upload accepted
+                    _, task_id, phase = success_magnets[0]
+                    logger.info(f"Submitted to PikPak: {torrent['name']}")
+                    _handle_submission(torrent, task_id, phase)
 
                 else:  # Upload failed
                     error_msg = failed_magnets[0][1] if failed_magnets else "Unknown error"
                     logger.error(f"Failed to upload to PikPak: {torrent['name']}, Error: {error_msg}")
-                    save_to_pikpak_history(torrent, 'failed', error_msg, session_id=session_id)
-                    failed_transfers.append((torrent, error_msg))
+                    _mark_failed(torrent, error_msg)
 
             except Exception as e:
                 logger.error(f"Unexpected error processing torrent {torrent['name']}: {e}")
-                save_to_pikpak_history(torrent, 'failed', str(e), session_id=session_id)
-                failed_transfers.append((torrent, str(e)))
+                errors.append(f"PikPak upload failed for {torrent['name']}: {e}")
+                _mark_failed(torrent, str(e))
             
             # Add a small delay between processing different torrents to be respectful
-            if torrent != old_torrents[-1]:  # Don't sleep after the last torrent
+            if torrent != to_upload[-1]:  # Don't sleep after the last torrent
                 logger.debug(f"Waiting {PIKPAK_REQUEST_DELAY} seconds before processing next torrent...")
                 time.sleep(PIKPAK_REQUEST_DELAY)
     
@@ -801,6 +1130,8 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
         logger.info(f"Category '{category}': {stats['total']} total, {stats['successful']} successful, {stats['failed']} failed")
     
     logger.info(f"Overall: {successful_count} successful, {failed_count} failed")
+    if awaiting_pikpak:
+        logger.info(f"Awaiting PikPak completion (paused in qBittorrent): {len(awaiting_pikpak)}")
     
     if successful_count > 0:
         logger.info(f"Success rate: {(successful_count/total_processed)*100:.1f}%")
@@ -847,7 +1178,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     if not dry_run and has_git_credentials(GIT_USERNAME, GIT_PASSWORD):
         logger.info("Committing PikPak bridge results...")
         commit_message = f"Auto-commit: PikPak bridge results {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        commit_workflow_outputs(GitCommitRequest(
+        git_result = commit_workflow_outputs(GitCommitRequest(
             files_to_add=['logs/', REPORTS_DIR],
             commit_message=commit_message,
             from_pipeline=from_pipeline,
@@ -856,8 +1187,17 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             git_repo_url=GIT_REPO_URL,
             git_branch=GIT_BRANCH,
         ))
+        if not git_result.committed and git_result.error:
+            logger.warning(
+                "Failed to publish PikPak bridge results to Git: %s",
+                mask_sensitive_info(git_result.error),
+            )
     elif not dry_run:
         logger.info("Skipping git commit - no credentials provided (commit will be handled by workflow)")
+
+    if errors:
+        # Fixed wording, read by the email's analyze_pikpak_log.
+        logger.error("PikPak bridge failed: %d error(s); see above", len(errors))
 
     return {
         'total_torrents': len(torrents),
@@ -866,6 +1206,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
         'failed_count': failed_count,
         'uploaded_count': successful_count + delete_failed_count,
         'delete_failed_count': delete_failed_count,
+        'errors': errors,
     }
 
 
@@ -874,18 +1215,25 @@ def run_bridge(options: PikPakBridgeOptions) -> PikPakBridgeResult:
 
     Thin wrapper over :func:`pikpak_bridge` (the programmatic entry point used
     by the REST layer). ``pikpak_bridge`` returns a stats dict (or ``None`` if
-    nothing ran) and never raised ``SystemExit`` historically, so the CLI
-    always exited 0 — preserved here via ``PikPakBridgeResult.exit_code``.
+    nothing ran); its ``errors`` (systemic failures only) make
+    ``PikPakBridgeResult.exit_code`` 1.
+
+    An exception escaping the bridge (e.g. primary qB login) is logged with the
+    same fixed marker, so a non-fatal workflow step still reports FAILED.
     """
-    stats = pikpak_bridge(
-        options.days,
-        options.dry_run,
-        options.batch_mode,
-        options.proxy_override,
-        options.from_pipeline,
-        session_id=options.session_id,
-        root_folder=options.root_folder,
-    ) or {}
+    try:
+        stats = pikpak_bridge(
+            options.days,
+            options.dry_run,
+            options.batch_mode,
+            options.proxy_override,
+            options.from_pipeline,
+            session_id=options.session_id,
+            root_folder=options.root_folder,
+        ) or {}
+    except Exception as e:
+        logger.exception("PikPak bridge failed: unexpected error: %s", e)
+        return PikPakBridgeResult(dry_run=options.dry_run, errors=(str(e),))
     return PikPakBridgeResult(
         dry_run=options.dry_run,
         total_torrents=stats.get('total_torrents', 0),
@@ -894,4 +1242,5 @@ def run_bridge(options: PikPakBridgeOptions) -> PikPakBridgeResult:
         failed_count=stats.get('failed_count', 0),
         uploaded_count=stats.get('uploaded_count', 0),
         delete_failed_count=stats.get('delete_failed_count', 0),
+        errors=tuple(stats.get('errors', ())),
     )

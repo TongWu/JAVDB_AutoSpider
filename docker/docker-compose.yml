@@ -17,14 +17,20 @@ services:
       # Mount config.py (must exist on host)
       - ../config.py:/app/config.py:ro
       
-      # Mount logs directory (read-write)
-      - ../logs:/app/logs
-      
-      # Mount Ad Hoc directory (read-write)
-      - ../Ad Hoc:/app/Ad Hoc
-      
-      # Mount Daily Report directory (read-write)
-      - ../Daily Report:/app/Daily Report
+      # Mount logs directory (read-write). Long syntax stops Compose from
+      # creating a missing source as root; prepare it for UID/GID 10001 first.
+      - type: bind
+        source: ../.docker-runtime/logs
+        target: /app/logs
+        bind:
+          create_host_path: false
+
+      # Persist every configured SQLite file and report artifact (read-write)
+      - type: bind
+        source: ../.docker-runtime/reports
+        target: /app/reports
+        bind:
+          create_host_path: false
       
       # Optional: Mount parsed movies history if you want to preserve it
       # - ./parsed_movies_history.csv:/app/parsed_movies_history.csv
@@ -54,6 +60,4 @@ services:
 # Optional: create named volumes for better data management
 # volumes:
 #   logs:
-#   ad_hoc:
-#   daily_report:
-
+#   reports:

@@ -56,6 +56,8 @@ from apps.api.schemas.gh_actions import (
 )
 from javdb.integrations.gh_actions.client import (
     GitHubActionsClient,
+    DispatchIdentity,
+    resolve_dispatch_identity,
     resolve_token_and_repo,
 )
 
@@ -127,12 +129,12 @@ def _require_gh_admin() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _get_gh_client() -> GitHubActionsClient:
+def _get_gh_client(identity: Optional[DispatchIdentity] = None) -> GitHubActionsClient:
     """Build a GitHubActionsClient from config (ADR-008 D18).
 
     Raises 503 when token or repo cannot be resolved.
     """
-    token, repo = resolve_token_and_repo()
+    token, repo = (identity.token, identity.repo) if identity is not None else resolve_token_and_repo()
     if not token or not repo:
         raise HTTPException(
             status_code=503,
@@ -262,14 +264,21 @@ def dispatch_run(
     _user: Dict[str, Any] = Depends(require_role("admin")),
 ) -> DispatchResponse:
     """Dispatch a workflow run (admin only)."""
-    client = _get_gh_client()
+    import uuid
+    from apps.api.services.config_snapshots import capture_remote_start
+    job_id = 'workflow-' + uuid.uuid4().hex
+    identity = resolve_dispatch_identity()
+    # Validate token/repo first: a 503 never returns job_id, so evidence
+    # captured before it would be unreachable yet retained for 90 days.
+    client = _get_gh_client(identity)
+    snapshot_status = capture_remote_start(job_id, identity)
     try:
         client.dispatch_workflow(
             workflow_id=body.workflow_id,
             ref=body.ref,
             inputs=body.inputs,
         )
-        return DispatchResponse(dispatched=True)
+        return DispatchResponse(dispatched=True, job_id=job_id, config_snapshot_status=snapshot_status)
     except HTTPException:
         raise
     except Exception as exc:

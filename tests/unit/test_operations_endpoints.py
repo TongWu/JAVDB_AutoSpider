@@ -173,6 +173,8 @@ class TestQbFilterSmall:
         assert body["filtered_count"] == 3
         assert body["torrents_scanned"] == 5
         assert len(body["details"]) == 1
+        assert "job_id" not in body
+        assert "config_snapshot_status" not in body
 
     def test_qb_unreachable_raises_502(self, admin_client):
         """RuntimeError with 'connect' in message → 502."""

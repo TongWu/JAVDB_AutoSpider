@@ -158,10 +158,8 @@ def validate_index_html(html: str) -> Tuple[bool, bool]:
         or "暂无内容" in page_text
         or empty_message_div is not None
     )
-    if (
-        empty_message_div is not None
-        or (not age_modal and has_no_content_msg)
-        or (not age_modal and len(html) > 20000)
-    ):
+    # No size heuristic: a large page without these markers is unreadable,
+    # not the end of the listing (BFR-052).
+    if empty_message_div is not None or (not age_modal and has_no_content_msg):
         return False, True
     return False, False

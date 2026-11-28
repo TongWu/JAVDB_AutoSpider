@@ -152,6 +152,12 @@ def test_read_session_pre_state_falls_back_to_audit_on_error(monkeypatch):
     state = helpers.read_session_pre_state("sess-x")
     assert state.write_mode == "audit"
     assert state.status is None
+    assert state.read_failed is True
+
+
+def test_read_session_pre_state_missing_row_is_not_a_read_failure(monkeypatch):
+    monkeypatch.setattr(helpers, "db_get_session_status", lambda sid: None)
+    assert helpers.read_session_pre_state("sess-x").read_failed is False
 
 
 # ── find_run_sessions / find_window_sessions ───────────────────────────

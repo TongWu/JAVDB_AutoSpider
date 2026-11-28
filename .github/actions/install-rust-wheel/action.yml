@@ -5,6 +5,12 @@ outputs:
   cache-hit:
     description: 'Whether the wheel was restored from cache'
     value: ${{ steps.wheel-cache.outputs.cache-hit }}
+  wheel-path:
+    description: 'Absolute path of the unique wheel installed by this action'
+    value: ${{ steps.identity.outputs.wheel-path }}
+  wheel-sha256:
+    description: 'SHA-256 of the unique wheel installed by this action'
+    value: ${{ steps.identity.outputs.wheel-sha256 }}
 
 runs:
   using: 'composite'
@@ -61,11 +67,11 @@ runs:
         # The crate builds an abi3-py39 wheel (cp39-abi3 tag), so one wheel
         # per OS/arch serves every Python >= 3.9 — keying by Python version
         # would force needless rebuilds on machines without a C toolchain.
-        # `-v2` salt: the pre-existing keys were archived from a /tmp path
-        # and are unusable after the move to $RUNNER_TEMP (cache keys are
-        # immutable, so the old archive would still extract toward /tmp).
-        # Bumping the salt forces a clean one-time rebuild under the new path.
-        key: rust-wheel-v2-${{ runner.os }}-${{ runner.arch }}-abi3-${{ hashFiles('javdb/rust_core/src/**', 'javdb/rust_core/Cargo.toml', 'javdb/rust_core/Cargo.lock') }}
+        # `-v3` invalidates pre-metadata/rebuild-recipe keys. A native
+        # provenance pass only proves the installed extension matches this
+        # wheel, so the key must also bind every current build input: Rust
+        # sources/manifests, maturin metadata/package layout, and this recipe.
+        key: rust-wheel-v3-${{ runner.os }}-${{ runner.arch }}-abi3-${{ hashFiles('javdb/rust_core/src/**', 'javdb/rust_core/python/**', 'javdb/rust_core/Cargo.toml', 'javdb/rust_core/Cargo.lock', 'javdb/rust_core/pyproject.toml', '.github/actions/install-rust-wheel/action.yml') }}
 
     - name: Install from cached wheel
       if: steps.wheel-cache.outputs.cache-hit == 'true'
@@ -74,10 +80,10 @@ runs:
         shopt -s nullglob
         wheels=("${RUNNER_TEMP}/rust-wheel"/*.whl)
         if [ "${#wheels[@]}" -ne 1 ]; then
-          echo "::error::install-rust-wheel: cached entry holds ${#wheels[@]} wheels (expected exactly 1) — delete the cache key and re-run: gh cache delete 'rust-wheel-v2-${{ runner.os }}-${{ runner.arch }}-abi3-*'"
+          echo "::error::install-rust-wheel: cached entry holds ${#wheels[@]} wheels (expected exactly 1) — delete the cache key and re-run: gh cache delete 'rust-wheel-v3-${{ runner.os }}-${{ runner.arch }}-abi3-*'"
           exit 1
         fi
-        ${{ steps.pip.outputs.cmd }} install "${wheels[0]}"
+        ${{ steps.pip.outputs.cmd }} install --force-reinstall --no-deps "${wheels[0]}"
         echo "✓ Installed Rust extension from cache"
 
     - name: Install Rust toolchain
@@ -152,8 +158,33 @@ runs:
           echo "::error::install-rust-wheel: build produced ${#wheels[@]} wheels in ${RUNNER_TEMP}/rust-wheel (expected exactly 1)"
           exit 1
         fi
-        ${{ steps.pip.outputs.cmd }} install "${wheels[0]}"
+        ${{ steps.pip.outputs.cmd }} install --force-reinstall --no-deps "${wheels[0]}"
         echo "✓ Installed Rust extension from freshly built wheel"
+
+    - name: Export installed wheel identity
+      id: identity
+      shell: bash
+      run: |
+        shopt -s nullglob
+        wheels=("${RUNNER_TEMP}/rust-wheel"/*.whl)
+        if [ "${#wheels[@]}" -ne 1 ]; then
+          echo "::error::install-rust-wheel: cannot identify a unique installed wheel"
+          exit 1
+        fi
+        wheel_path="$(cd "$(dirname "${wheels[0]}")" && pwd -P)/$(basename "${wheels[0]}")"
+        wheel_sha256="$(${{ steps.pip.outputs.python_cmd }} - "${wheel_path}" <<'PY'
+        import hashlib
+        from pathlib import Path
+        import sys
+
+        print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())
+        PY
+        )"
+        echo "wheel-path=${wheel_path}" >> "$GITHUB_OUTPUT"
+        echo "wheel-sha256=${wheel_sha256}" >> "$GITHUB_OUTPUT"
+        echo "JAVDB_NATIVE_WHEEL_PATH=${wheel_path}" >> "$GITHUB_ENV"
+        echo "JAVDB_NATIVE_WHEEL_SHA256=${wheel_sha256}" >> "$GITHUB_ENV"
+        echo "✓ Bound installed extension provenance to ${wheel_path} (${wheel_sha256})"
 
     - name: Save Rust wheel to cache
       # Explicit, success-gated save (paired with the restore-only step

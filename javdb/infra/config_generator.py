@@ -199,14 +199,17 @@ def resolve_qb_allow_insecure_http(_n: Optional[str], default: bool) -> bool:
     """Resolve QB_ALLOW_INSECURE_HTTP for generated config.
 
     Explicit ``VAR_QB_ALLOW_INSECURE_HTTP`` / ``QB_ALLOW_INSECURE_HTTP`` wins.
-    Otherwise, if ``QB_URL`` is plain ``http://``, default to True so CI and
-    LAN Web UI URLs do not fail import-time validation in ``qb_config``.
+    Otherwise, if either configured qB endpoint is plain ``http://``, default
+    to True so CI and LAN Web UI URLs do not fail validation in ``qb_config``.
     """
     explicit = get_env_bool_optional('QB_ALLOW_INSECURE_HTTP')
     if explicit is not None:
         return explicit
-    qb_url = get_env('QB_URL', '').strip()
-    if qb_url.lower().startswith('http://'):
+    qb_urls = (
+        get_env('QB_URL', '').strip(),
+        get_env('QB_URL_ADHOC', '').strip(),
+    )
+    if any(qb_url.lower().startswith('http://') for qb_url in qb_urls):
         return True
     return default
 

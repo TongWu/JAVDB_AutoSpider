@@ -26,19 +26,20 @@ GIT_BRANCH = 'main'
 
 # qBittorrent Web UI settings
 QB_URL = 'https://your_qbittorrent_ip:your_qbittorrent_port'  # Include http:// or https://
-# Set True when QB_URL uses http:// (required for validation; config_generator sets this when generating from http QB_URL)
+# Set True when either configured qB URL uses http:// (required for validation;
+# config_generator infers it from either endpoint unless explicitly overridden)
 QB_ALLOW_INSECURE_HTTP = False
 QB_VERIFY_TLS = True  # Verify qBittorrent TLS certificates
 QB_USERNAME = 'your_qbittorrent_username'
 QB_PASSWORD = 'your_qbittorrent_password'
 
 # Torrent settings
-TORRENT_CATEGORY = 'JavDB'  # Category for all JavDB torrents
+TORRENT_CATEGORY = 'Daily Ingestion'  # Category for daily mode torrents
 TORRENT_CATEGORY_ADHOC = 'Ad Hoc'  # Category for adhoc mode torrents
 
 # Optional: Dedicated adhoc qBittorrent instance (leave empty to disable)
-# When set, pikpak_bridge scans both the primary and adhoc QB instances.
-# The adhoc instance is limited to the "Ad Hoc" category only.
+# When set, reconciliation and pikpak_bridge scan both primary and adhoc qB instances.
+# Reconciliation scans every selected category on each configured instance.
 QB_URL_ADHOC = ''
 QB_USERNAME_ADHOC = ''  # Falls back to QB_USERNAME when empty
 QB_PASSWORD_ADHOC = ''  # Falls back to QB_PASSWORD when empty
@@ -226,6 +227,11 @@ PROXY_COORDINATOR_TOKEN = ''
 # Name of the proxy to use for the login CLI (must match a PROXY_POOL entry so
 # the published cookie binds to a specific worker on CI runners).  Leave empty
 # to use the first pool proxy or the configured single PROXY_HTTP/HTTPS proxy.
+# In parallel runs, set: a hard pin, no other proxy attempts a login (BFR-053).
+# Empty: automatic selection (ADR-063) - the proxy that logged in last first,
+# proxies the coordinator marks login-blocked skipped, at most 3 proxies per
+# process, and one alert email when every proxy is blocked (not sent on a dry
+# run or once the run's login budget is spent).
 LOGIN_PROXY_NAME = ''
 
 # MovieClaim per-day mutex activation (P1-B / P2-E auto-toggle).
@@ -598,7 +604,8 @@ PIKPAK_ROOT_FOLDER = "/Javdb_AutoSpider"
 # Generate with: base64 -w0 ~/.config/rclone/rclone.conf
 RCLONE_CONFIG_BASE64 = ''
 
-# Remote root as rclone remote:path (e.g. 'gdrive:/剧集/MyFolder' or 'gdrive:' for remote root)
+# Library root as rclone remote:/folder (e.g. 'gdrive:/剧集/MyFolder'). A folder is required:
+# a bare remote root such as 'gdrive:' (or an unset value) is rejected and rclone runs exit 1.
 RCLONE_FOLDER_PATH = 'gdrive:/剧集/不可以色色/JAV-Sync'
 
 # =============================================================================

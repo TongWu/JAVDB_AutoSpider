@@ -114,8 +114,20 @@ class TestSkipLogic:
         inv = {'ABC-123': [RcloneEntry('ABC-123', '有码', '中字', 'p', 100, 1, 't')]}
         assert is_in_rclone_inventory('abc-123', inv) is True
 
-    def test_skip_when_has_zhongzi(self):
+    def test_no_skip_with_only_youma_zhongzi(self):
+        # 有码中字 alone must not stop the spider from fetching 无码中字.
         inv = {'ABC-123': [RcloneEntry('ABC-123', '有码', '中字', 'p', 100, 1, 't')]}
+        assert should_skip_from_rclone('ABC-123', inv, enable_dedup=False) is False
+
+    def test_no_skip_with_only_wuma_zhongzi(self):
+        inv = {'ABC-123': [RcloneEntry('ABC-123', '无码破解', '中字', 'p', 100, 1, 't')]}
+        assert should_skip_from_rclone('ABC-123', inv, enable_dedup=False) is False
+
+    def test_skip_when_both_families_have_zhongzi(self):
+        inv = {'ABC-123': [
+            RcloneEntry('ABC-123', '有码', '中字', 'p1', 100, 1, 't'),
+            RcloneEntry('ABC-123', '无码', '中字', 'p2', 100, 1, 't'),
+        ]}
         assert should_skip_from_rclone('ABC-123', inv, enable_dedup=False) is True
 
     def test_no_skip_when_only_wuzi(self):
@@ -165,12 +177,13 @@ class TestCheckDedupUpgrade:
         records = check_dedup_upgrade('ABC-123', types, entries)
         assert len(records) == 0
 
-    def test_sensor_upgrade_pojie_to_wuma(self):
+    def test_youma_torrent_never_deletes_wuma_family(self):
+        # A non-hacked torrent is 有码; it must not replace any 无码 copy
+        # (the old "Sensor upgrade" inference deleted 无码破解 folders here).
         entries = [RcloneEntry('ABC-123', '无码破解', '中字', 'p', 1000, 1, 't')]
         types = {'subtitle': True, 'hacked_subtitle': False, 'hacked_no_subtitle': False, 'no_subtitle': False}
         records = check_dedup_upgrade('ABC-123', types, entries)
-        assert len(records) == 1
-        assert 'Sensor upgrade' in records[0].deletion_reason
+        assert len(records) == 0
 
     def test_no_sensor_upgrade_for_youma(self):
         entries = [RcloneEntry('ABC-123', '有码', '中字', 'p', 1000, 1, 't')]

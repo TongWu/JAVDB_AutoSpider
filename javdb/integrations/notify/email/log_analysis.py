@@ -23,7 +23,6 @@ from javdb.integrations.notify.email._config import (
 from javdb.storage.sessions.pending_verify import (
     F_CLEANUP_PATH_MISMATCH_COUNT,
     F_COMMIT_ATTEMPTS,
-    F_D1_REQUEST_COUNT_AUDIT_BASELINE_RATIO,
     F_DERIVED_RECOMPUTE_DRIFT,
     F_FINAL_STATUS,
     F_KIND,
@@ -33,11 +32,15 @@ from javdb.storage.sessions.pending_verify import (
     F_STAGED_CLAIM_ORPHAN_COUNT,
     F_STATS_READ_ERROR,
     F_TS,
-    F_WORKER_STAGE_ROLLBACK_FAILED,
     KIND_PENDING_SESSION_VERIFY,
 )
 
 logger = get_logger(__name__)
+
+# Per-line read bound for whole-file streaming scans.
+_MAX_SCAN_LINE_CHARS = 64 * 1024
+# Overlap kept between capped chunks; must exceed the longest scanned marker prefix.
+_SCAN_CHUNK_OVERLAP_CHARS = 256
 
 
 def _read_capped(path, max_bytes=_MAX_READ_BYTES, encoding="utf-8"):
@@ -194,8 +197,9 @@ def analyze_pikpak_log(log_path):
     ]
 
     # The adhoc qB instance is optional: pikpak_bridge logs its connection
-    # failures at WARNING and keeps going on the primary QB (the process still
-    # exits 0 — see javdb/integrations/pikpak/bridge/service.py). Those WARNING
+    # failures at WARNING and keeps going on the primary QB (not a systemic
+    # failure, so the bridge still exits 0 — see
+    # javdb/integrations/pikpak/bridge/service.py). Those WARNING
     # lines carry the same "Failed to login / Connection refused" text as a real
     # primary-QB outage, so scan per line and skip the ones tagged "adhoc";
     # otherwise a tolerated degradation flips the whole pipeline email to FAILED.
@@ -205,6 +209,13 @@ def analyze_pikpak_log(log_path):
     for line in log_content.splitlines():
         if "adhoc" in line.lower():
             continue
+        # Systemic bridge failure: the step runs continue-on-error, so this
+        # line is what marks the email FAILED.
+        if "PikPak bridge failed" in line:
+            return True, (
+                "PikPak bridge failed (PikPak login / task listing / "
+                "history write); see log"
+            ), True
         for pattern in critical_patterns:
             if pattern in line:
                 return True, f"Cannot access qBittorrent in PikPak bridge: {pattern}", True
@@ -250,6 +261,25 @@ def analyze_pipeline_log(log_path):
     for pattern, message in syntax_errors:
         if re.search(pattern, log_content):
             return True, message, True
+
+    # The local pipeline (javdb/pipeline/service.py) runs the bridge as a
+    # non-fatal step and logs this line from its StepResult on any failure
+    # (non-zero exit, timeout, launch error), even when the bridge itself
+    # never wrote its own "PikPak bridge failed" marker. The bridge runs late,
+    # so scan the whole file line by line instead of the capped prefix.
+    pikpak_pattern = re.compile(r'PikPak Bridge failed \(non-fatal\): (.+)')
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            # readline(n) bounds memory even for a pathological newline-free log.
+            tail = ""
+            for line in iter(lambda: f.readline(_MAX_SCAN_LINE_CHARS), ""):
+                pikpak_match = pikpak_pattern.search(tail + line)
+                if pikpak_match:
+                    return True, f"PikPak bridge failed ({pikpak_match.group(1).strip()})", True
+                # A chunk cut mid-line may split the marker; carry a short tail into the next window.
+                tail = "" if line.endswith("\n") else line[-_SCAN_CHUNK_OVERLAP_CHARS:]
+    except OSError as exc:
+        logger.warning("Failed to scan %s: %s", log_path, exc)
 
     return False, None, True
 
@@ -499,6 +529,13 @@ def extract_spider_statistics(log_path):
     except Exception as e:
         logger.warning(f"Failed to extract spider statistics: {e}")
         return stats
+
+
+def extract_index_warnings(log_path):
+    """The spider's 'Index guard warning:' lines (BFR-052), for the email."""
+    if not os.path.exists(log_path):
+        return []
+    return re.findall(r'Index guard warning: (.+)', _read_capped(log_path))
 
 
 def extract_uploader_statistics(log_path):
@@ -972,8 +1009,6 @@ _PHASE2_PENDING_ALERT_THRESHOLDS = {
     'pending_residual_count_max': 0,
     'commit_attempts_max': 2,
     'derived_recompute_drift_max': 0,
-    'd1_request_count_audit_baseline_ratio_max': 2.0,
-    'worker_stage_rollback_failed_max': 0,
     'stats_read_error_max': 0,
 }
 
@@ -982,8 +1017,6 @@ _PHASE3_PENDING_ALERT_THRESHOLDS = {
     'pending_residual_count_max': 0,
     'commit_attempts_max': 1,
     'derived_recompute_drift_max': 0,
-    'd1_request_count_audit_baseline_ratio_max': 1.8,
-    'worker_stage_rollback_failed_max': 0,
     'stats_read_error_max': 0,
     'cleanup_path_mismatch_count_max': 0,
     'staged_claim_orphan_count_max': 0,
@@ -1009,7 +1042,7 @@ def _resolve_pending_alert_thresholds():
     return _PHASE3_PENDING_ALERT_THRESHOLDS
 
 
-# Critical alerts trigger the auto-fallback path; soft alerts only
+# Critical alerts make the subject `[PENDING-PAUSE]` (ADR-006); soft alerts only
 # annotate the subject line.  Names match the JSON field names of
 # `pending_session_verify` records.
 _CRITICAL_ALERT_FIELDS = (
@@ -1064,8 +1097,8 @@ def _evaluate_pending_alerts(records, thresholds=None):
 
     *alerts* is a list of ``(field, value, threshold, severity)`` tuples
     where severity is ``'critical'`` or ``'soft'``.  *has_critical* is
-    True iff at least one critical alert fired (drives the auto-fallback
-    decision in the calling workflow).
+    True iff at least one critical alert fired (drives the ADR-006
+    pause decision in the calling workflow).
     """
     th = thresholds or _resolve_pending_alert_thresholds()
     alerts = []
@@ -1075,14 +1108,10 @@ def _evaluate_pending_alerts(records, thresholds=None):
             (F_PENDING_RESIDUAL_COUNT, 'pending_residual_count_max'),
             (F_COMMIT_ATTEMPTS, 'commit_attempts_max'),
             (F_DERIVED_RECOMPUTE_DRIFT, 'derived_recompute_drift_max'),
-            (F_WORKER_STAGE_ROLLBACK_FAILED,
-             'worker_stage_rollback_failed_max'),
             (F_CLEANUP_PATH_MISMATCH_COUNT,
              'cleanup_path_mismatch_count_max'),
             (F_STAGED_CLAIM_ORPHAN_COUNT, 'staged_claim_orphan_count_max'),
             (F_STATS_READ_ERROR, 'stats_read_error_max'),
-            (F_D1_REQUEST_COUNT_AUDIT_BASELINE_RATIO,
-             'd1_request_count_audit_baseline_ratio_max'),
         ):
             limit = th.get(max_key)
             if limit is None:
@@ -1186,6 +1215,31 @@ def _build_dual_drift_advisory(reports_dir: str) -> str:
     return '\n'.join(lines) + '\n\n'
 
 
+# continue-on-error steps written to logs/job_status.txt by the ingestion
+# workflows: their failure degrades the run (⚠ DEGRADED), it does not fail it.
+OPTIONAL_STEP_STATUS_KEYS = ('QB_FILE_FILTER_STATUS', 'DEDUP_EXECUTOR_STATUS')
+
+
+def check_optional_step_failures():
+    """Return ``['Dedup Executor: failure', ...]`` for failed optional steps.
+
+    Only a ``failure`` outcome counts: ``success`` covers nothing-to-do days
+    and ``skipped`` means the step did not run (its cause is reported elsewhere).
+    """
+    failed = []
+    try:
+        with open('logs/job_status.txt', 'r') as f:
+            for line in f:
+                key, _, value = line.strip().partition('=')
+                if key in OPTIONAL_STEP_STATUS_KEYS and value.lower() == 'failure':
+                    failed.append(f"{key.replace('_STATUS', '').replace('_', ' ').title()}: failure")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.warning(f"Failed to read job status file: {e}")
+    return failed
+
+
 def check_workflow_job_status():
     """
     Check workflow job status from environment variable or status file.
@@ -1211,6 +1265,8 @@ def check_workflow_job_status():
                     line = line.strip()
                     if '=' in line:
                         key, value = line.split('=', 1)
+                        if key in OPTIONAL_STEP_STATUS_KEYS:
+                            continue  # see check_optional_step_failures
                         if value.lower() in ('failure', 'cancelled'):
                             job_name = key.replace('_STATUS', '').replace('_', ' ').title()
                             failed_jobs.append(f"{job_name}: {value}")

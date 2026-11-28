@@ -377,3 +377,18 @@ def test_commit_session_bulk_can_be_disabled(monkeypatch, value):
 def test_commit_session_bulk_accepts_enabled_values(monkeypatch, value):
     monkeypatch.setenv("COMMIT_SESSION_BULK", value)
     assert _db_hw._commit_session_bulk_enabled() is True
+
+
+# BFR-052: a missing ReportSessions row (e.g. deleted by a racing rollback)
+# must not be reported as an empty, successful drain.
+_MISSING_SID = "20260101T000000.000000Z-0001-0001"
+
+
+def test_commit_session_history_raises_for_missing_session():
+    with pytest.raises(LookupError, match="not found"):
+        db_commit_session_history(_MISSING_SID)
+
+
+def test_resume_finalizing_raises_for_missing_session():
+    with pytest.raises(LookupError, match="not found"):
+        _db_hw.db_resume_finalizing_session(_MISSING_SID)

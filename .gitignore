@@ -3,6 +3,7 @@ test_history_integrity.py
 /config.py
 .idea/
 logs/
+/.docker-runtime/
 html/
 
 # Sibling repos checked out next to this one (wiki + frontend + Worker)
@@ -111,6 +112,7 @@ rust_core/target/sdist/
 javdb/rust_core/target/wheels/
 javdb/rust_core/target/dist/
 javdb/rust_core/target/sdist/
+.native-parser/
 
 # Private keys / certificates
 *.pem
@@ -139,3 +141,6 @@ proxy_coordinator/
 
 # Superpowers brainstorm mockups
 .superpowers/
+
+# ADR-061 sanitized runtime diagnostics are not source artifacts.
+reports/D1/config_snapshot_events.jsonl

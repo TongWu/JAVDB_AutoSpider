@@ -1,0 +1,212 @@
+name: Backfill Torrent Quality
+
+# BFR-052 #9: re-fetch detail pages to fill TorrentHistory ResolutionType /
+# FileCount (and recompute MovieHistory.HiResIndicator) for rows that never got
+# them. Runs apps.cli.ops.backfill_torrent_quality in batches, feeding each
+# batch's next_after_id into the next, until count=0 or max_batches. Dry run by
+# default; a real run needs dry_run=false AND confirm_production=I-UNDERSTAND.
+# Re-dispatch with after_id = the next_after_id in the job summary to resume,
+# after re-running any write/fetch-failed ids the summary lists (procedure step 4-5).
+# Procedure: docs/handbook/en/ops/migration-scripts.md#backfill_torrent_quality-bfr-052
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: fetch and log what would change, write nothing'
+        required: false
+        default: true
+        type: boolean
+      confirm_production:
+        description: 'Type "I-UNDERSTAND" to allow a non-dry-run (writes D1)'
+        required: false
+        default: ''
+        type: string
+      after_id:
+        description: 'Start after this MovieHistory Id (next_after_id of the previous run; 0 = start)'
+        required: false
+        default: '0'
+        type: string
+      limit:
+        description: 'Movies per batch (--limit)'
+        required: false
+        default: '500'
+        type: string
+      max_batches:
+        description: 'Batches per run; stops early when a batch returns count=0'
+        required: false
+        default: '10'
+        type: string
+      since:
+        description: 'Only rows last written on/after this date, e.g. 2026-09-01 (empty = all)'
+        required: false
+        default: ''
+        type: string
+      no_proxy:
+        description: 'Fetch directly, without the proxy pool (debug)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: backfill-torrent-quality
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    name: Backfill
+    runs-on: ubuntu-latest
+    timeout-minutes: 1440
+    environment: Production
+    env:
+      TZ: Asia/Singapore
+      STORAGE_BACKEND: d1
+      D1_RECOVERY_OUTBOX_ENABLED: ${{ vars.D1_RECOVERY_OUTBOX_ENABLED || 'false' }}
+      D1_CIRCUIT_BREAKER_ENABLED: ${{ vars.D1_CIRCUIT_BREAKER_ENABLED || 'true' }}
+      D1_BATCHING_ENABLED: ${{ vars.D1_BATCHING_ENABLED || 'false' }}
+      # A dry run must not write D1: no outbox replay on the first get_db().
+      D1_STARTUP_REPLAY_ENABLED: ${{ (inputs.dry_run == false && vars.D1_STARTUP_REPLAY_ENABLED) || 'false' }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+      INPUT_CONFIRM_PRODUCTION: ${{ inputs.confirm_production }}
+      INPUT_AFTER_ID: ${{ inputs.after_id || '0' }}
+      INPUT_LIMIT: ${{ inputs.limit || '500' }}
+      INPUT_MAX_BATCHES: ${{ inputs.max_batches || '10' }}
+      INPUT_SINCE: ${{ inputs.since }}
+      INPUT_NO_PROXY: ${{ inputs.no_proxy }}
+
+    steps:
+      - name: Verify production confirmation
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          if [ "${INPUT_CONFIRM_PRODUCTION}" != "I-UNDERSTAND" ]; then
+            echo "::error::Refusing to run with dry_run=false unless confirm_production='I-UNDERSTAND'."
+            exit 1
+          fi
+
+      - name: Validate inputs
+        run: |
+          for v in "$INPUT_AFTER_ID" "$INPUT_LIMIT" "$INPUT_MAX_BATCHES"; do
+            if ! [[ "$v" =~ ^[0-9]+$ ]]; then
+              echo "::error::after_id, limit and max_batches must be non-negative integers (got '$v')"
+              exit 1
+            fi
+          done
+          if [ "$INPUT_LIMIT" -lt 1 ] || [ "$INPUT_MAX_BATCHES" -lt 1 ]; then
+            echo "::error::limit and max_batches must be >= 1"
+            exit 1
+          fi
+          if [ -n "$INPUT_SINCE" ] && ! [[ "$INPUT_SINCE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::since must be YYYY-MM-DD (got '$INPUT_SINCE')"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+          persist-credentials: false
+          lfs: true
+
+      - name: Set up Python, venv, dependencies, Rust extension
+        uses: ./.github/actions/setup-python-env
+        with:
+          python-version: '3.11'
+
+      - name: Generate config.py from GitHub Variables and Secrets
+        env:
+          # JavDB detail fetch: proxy pool, CF bypass, login (same as Migration.yml).
+          VAR_PROXY_POOL_JSON: ${{ secrets.PROXY_POOL_JSON }}
+          VAR_PROXY_MODE: ${{ vars.PROXY_MODE }}
+          VAR_PROXY_POOL_MAX_FAILURES: ${{ vars.PROXY_POOL_MAX_FAILURES || 3 }}
+          VAR_PROXY_MODULES_JSON: ${{ vars.PROXY_MODULES_JSON }}
+          VAR_LOGIN_PROXY_NAME: ${{ vars.LOGIN_PROXY_NAME || '' }}
+          # ADR-063 D9: the all-blocked alert email needs SMTP in this run.
+          VAR_SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          VAR_SMTP_PORT: ${{ vars.SMTP_PORT }}
+          VAR_SMTP_USER: ${{ secrets.SMTP_USER }}
+          VAR_SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          VAR_EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          VAR_EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          VAR_CF_BYPASS_SERVICE_PORT: ${{ vars.CF_BYPASS_SERVICE_PORT || '8000' }}
+          VAR_CF_BYPASS_ENABLED: ${{ vars.CF_BYPASS_ENABLED || 'True' }}
+          VAR_CF_BYPASS_VIA_PROXY: ${{ vars.CF_BYPASS_VIA_PROXY || 'False' }}
+          VAR_CF_BYPASS_PORT_MAP_JSON: ${{ vars.CF_BYPASS_PORT_MAP_JSON || '{}' }}
+          VAR_BASE_URL: ${{ vars.BASE_URL || 'https://javdb.com' }}
+          VAR_JAVDB_USERNAME: ${{ secrets.JAVDB_USERNAME }}
+          VAR_JAVDB_PASSWORD: ${{ secrets.JAVDB_PASSWORD }}
+          VAR_JAVDB_SESSION_COOKIE: ${{ secrets.JAVDB_SESSION_COOKIE }}
+          VAR_GPT_API_URL: ${{ secrets.GPT_API_URL }}
+          VAR_GPT_API_KEY: ${{ secrets.GPT_API_KEY }}
+          VAR_CAPTCHA_MODEL: ${{ vars.CAPTCHA_MODEL || 'qwen-vl-ocr' }}
+          VAR_MOVIE_SLEEP: ${{ vars.MOVIE_SLEEP }}
+          VAR_REQUEST_TIMEOUT: ${{ vars.REQUEST_TIMEOUT || '30' }}
+          VAR_PROXY_COORDINATOR_URL: ${{ vars.PROXY_COORDINATOR_URL }}
+          VAR_PROXY_COORDINATOR_TOKEN: ${{ secrets.PROXY_COORDINATOR_TOKEN }}
+          VAR_LOG_LEVEL: ${{ vars.LOG_LEVEL || 'INFO' }}
+          VAR_REPORTS_DIR: ${{ vars.REPORTS_DIR || 'reports' }}
+          # D1: TorrentHistory / MovieHistory live in the history DB.
+          VAR_STORAGE_BACKEND: d1
+          VAR_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          VAR_CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          VAR_D1_HISTORY_DB_ID: ${{ secrets.D1_HISTORY_DB_ID }}
+          VAR_D1_REPORTS_DB_ID: ${{ secrets.D1_REPORTS_DB_ID }}
+          VAR_D1_OPERATIONS_DB_ID: ${{ secrets.D1_OPERATIONS_DB_ID }}
+        run: python3 -m apps.cli.ops.config_generator --github-actions
+
+      - name: Run backfill batches
+        run: |
+          set -o pipefail
+          after="$INPUT_AFTER_ID"
+          rc=0
+          for i in $(seq 1 "$INPUT_MAX_BATCHES"); do
+            out="$(mktemp)"
+            CMD=(python3 -m apps.cli.ops.backfill_torrent_quality
+                 --after-id "$after" --limit "$INPUT_LIMIT" --github-output "$out")
+            [ -n "$INPUT_SINCE" ] && CMD+=(--since "$INPUT_SINCE")
+            [ "$INPUT_DRY_RUN" = "false" ] && CMD+=(--apply)
+            [ "$INPUT_NO_PROXY" = "true" ] && CMD+=(--no-proxy)
+            echo "::group::Batch $i: ${CMD[*]}"
+            "${CMD[@]}" 2>&1 | tee "batch_$i.log" || rc=$?
+            echo "::endgroup::"
+            sed -n 's/^write_failed_ids=//p' "batch_$i.log" | tr ',' '\n' >> write_failed.txt
+            sed -n 's/^fetch_failed_ids=//p' "batch_$i.log" | tr ',' '\n' >> fetch_failed.txt
+            count="$(sed -n 's/^count=//p' "$out" | tail -1)"
+            next="$(sed -n 's/^next_after_id=//p' "$out" | tail -1)"
+            echo "| $i | $after | ${count:-?} | ${next:-?} | $rc |" >> batches.md
+            # A failed write (exit 1, write_failed_ids=) stops the loop; the cursor
+            # already moved past those movies, so the summary lists them to re-run.
+            if [ "$rc" -ne 0 ] || [ -z "$next" ] || [ "${count:-0}" = "0" ]; then
+              break
+            fi
+            after="$next"
+          done
+          {
+            echo "## Backfill torrent quality ($([ "$INPUT_DRY_RUN" = "false" ] && echo apply || echo dry run))"
+            echo ""
+            echo "| Batch | after_id | count | next_after_id | exit |"
+            echo "|---|---|---|---|---|"
+            cat batches.md
+            echo ""
+            since_arg="${INPUT_SINCE:+ --since $INPUT_SINCE}"
+            apply_arg=""
+            [ "$INPUT_DRY_RUN" = "false" ] && apply_arg=" --apply"
+            # Actions runs this with bash -eo pipefail: a no-match grep must not end the step.
+            wf="$( { grep -v '^$' write_failed.txt 2>/dev/null || true; } | paste -sd, -)"
+            ff="$( { grep -v '^$' fetch_failed.txt 2>/dev/null || true; } | paste -sd, -)"
+            if [ -n "$wf" ]; then
+              echo "**Write failed for MovieHistory ids \`$wf\`.** Fix the cause, then, before resuming, run:"
+              echo ""
+              echo "    python3 -m apps.cli.ops.backfill_torrent_quality --movie-ids $wf$since_arg --apply"
+              echo "    python3 -m apps.cli.ops.backfill_torrent_quality --recompute-hires --movie-ids $wf$since_arg --apply"
+              echo ""
+            fi
+            if [ -n "$ff" ]; then
+              echo "Fetch failed (skipped) for MovieHistory ids \`$ff\`; re-run them with \`--movie-ids $ff$since_arg$apply_arg\`."
+              echo ""
+            fi
+            echo "Resume with \`after_id=${next:-$after}\` (count=0 means the scan is done)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

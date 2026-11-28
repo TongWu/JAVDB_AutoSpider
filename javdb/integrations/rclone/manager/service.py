@@ -21,12 +21,13 @@ Valid combinations
 Invalid: ``scan + execute`` without ``report``.
 """
 
+import json
 import os
 import re
 import csv
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
 from javdb.infra.config import cfg, use_db_storage
@@ -125,6 +126,25 @@ def run_manager(
 # ============================================================================
 # Inventory helpers
 # ============================================================================
+
+def _gha_run_identity() -> Tuple[Optional[str], Optional[int]]:
+    """(RunId, RunAttempt) from the GitHub Actions env, or (None, None) locally.
+
+    Stamped on scan staging sessions so StaleSessionCleanup (which skips
+    RunId-less rows) rolls back a stuck one and drops its staging table.
+    """
+    # shortcut: same parsing as align_inventory_with_moviehistory.py and
+    # run_service.py; move to a shared helper if another caller needs it.
+    run_id = os.environ.get('GITHUB_RUN_ID') or None
+    run_attempt: Optional[int] = None
+    raw_attempt = os.environ.get('GITHUB_RUN_ATTEMPT')
+    if raw_attempt:
+        try:
+            run_attempt = int(raw_attempt)
+        except ValueError:
+            run_attempt = None
+    return run_id, run_attempt
+
 
 def parse_root_path(root_path: str):
     """Split ``remote:/path`` into ``(remote_name, folder_path)``."""
@@ -1134,6 +1154,321 @@ def _write_dedup_csv_rows(path: str, rows: List[Dict[str, str]], fieldnames: Lis
         raise
 
 
+# Spider dedup records name the torrent that replaces the old folder; map
+# that to the uploader's AcquisitionOutcome.category. Inventory dedup
+# (weekly duplicates already on GDrive) leaves NewTorrentCategory empty.
+_REPLACEMENT_CATEGORY = {
+    '中字': 'subtitle',
+    '中字-破解': 'hacked_subtitle',
+    'subtitle': 'subtitle',
+    'no_subtitle': 'no_subtitle',
+    'hacked_subtitle': 'hacked_subtitle',
+    'hacked_no_subtitle': 'hacked_no_subtitle',
+}
+
+
+def _family_zhongzi_category(sensor: str) -> str:
+    """Uploader category of the 中字 copy of *sensor*'s family (有码 / 无码*)."""
+    from javdb.spider.contracts import is_uncensored_category
+    return 'hacked_subtitle' if is_uncensored_category(sensor) else 'subtitle'
+
+
+def _landed_replacement(row: Dict[str, str], inventory: Dict, excluded_paths=frozenset(),
+                        landed_out: Optional[list] = None) -> bool:
+    """True when GDrive already holds a same-family copy that supersedes *row*'s folder.
+
+    A 中字 copy supersedes a 无字 folder; a larger copy with the same subtitle
+    state supersedes a smaller one. Lets a record whose own replacement qB
+    never accepted go once the family got a better copy some other way.
+    Copies in *excluded_paths* (any path with a DedupRecords row: pending
+    deletion, or already purged while the inventory is stale) never count,
+    so two folders can never license each other's deletion.
+    """
+    from javdb.spider.contracts import is_uncensored_category
+    code = (row.get('VideoCode', row.get('video_code')) or '').upper()
+    path = row.get('ExistingGdrivePath', row.get('existing_gdrive_path')) or ''
+    sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
+    subtitle = row.get('ExistingSubtitle', row.get('existing_subtitle')) or ''
+    size = int(row.get('ExistingFolderSize', row.get('existing_folder_size')) or 0)
+    if not code or not sensor:
+        return False
+    for entry in inventory.get(code, ()):
+        if entry.folder_path == path or entry.folder_path in excluded_paths:
+            continue
+        if is_uncensored_category(entry.sensor_category) != is_uncensored_category(sensor):
+            continue
+        if ((subtitle == '无字' and entry.subtitle_category == '中字' and entry.folder_size > 0)
+                or (entry.subtitle_category == subtitle and size and entry.folder_size > size)):
+            if landed_out is None:
+                return True
+            landed_out.append(entry.folder_path)  # collect every candidate
+    return bool(landed_out)
+
+
+def _has_live_keeper(row: Dict[str, str], inventory: Dict, excluded_paths=frozenset()) -> bool:
+    """True when the inventory still holds a non-empty same-family copy of *row*'s code.
+
+    Inventory dedup records carry no replacement torrent: the folder goes
+    because the analysis kept another one. That keeper may be an empty or
+    partial-upload folder (the scan registers bare dirs with size 0), or gone
+    by execute time, so purge only while a real one survives. Copies in
+    *excluded_paths* (pending deletion or already purged) never count.
+    """
+    from javdb.spider.contracts import is_uncensored_category
+    code = (row.get('VideoCode', row.get('video_code')) or '').upper()
+    path = row.get('ExistingGdrivePath', row.get('existing_gdrive_path')) or ''
+    sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
+    if not code or not sensor:
+        return False
+    return bool(_live_keepers(row, inventory, excluded_paths))
+
+
+def _live_keepers(row: Dict[str, str], inventory: Dict, excluded_paths=frozenset()) -> list:
+    """Inventory entries that qualify as *row*'s keeper (see :func:`_has_live_keeper`)."""
+    from javdb.spider.contracts import is_uncensored_category
+    code = (row.get('VideoCode', row.get('video_code')) or '').upper()
+    path = row.get('ExistingGdrivePath', row.get('existing_gdrive_path')) or ''
+    sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
+    return [
+        entry for entry in inventory.get(code, ())
+        if entry.folder_path != path and entry.folder_path not in excluded_paths
+        and is_uncensored_category(entry.sensor_category) == is_uncensored_category(sensor)
+        and entry.folder_size > 0
+    ]
+
+
+def _any_nonempty_on_remote(paths, drive: str, root: str) -> bool:
+    """True when at least one inventory *path* is non-empty on the remote right now."""
+    from javdb.integrations.rclone.dedup import _get_folder_stats
+    for p in dict.fromkeys(paths):
+        stats = _get_folder_stats(to_full_remote_path(p, drive=drive, root=root))
+        if stats and stats[0] > 0:
+            return True
+    return False
+
+
+def _keeper_confirmed_on_remote(rows, inventory: Dict, excluded_paths, drive: str, root: str) -> bool:
+    """True when every inventory row in *rows* has a keeper that is non-empty on the remote now.
+
+    The inventory is the last scan; a keeper deleted since then must not
+    license purging what may now be the only copy. Spider rows (with a
+    replacement torrent) are not checked here.
+    """
+    from javdb.integrations.rclone.dedup import _get_folder_stats
+    for row in rows:
+        if (row.get('NewTorrentCategory', row.get('new_torrent_category')) or '').strip():
+            continue
+        if not any(
+            (stats := _get_folder_stats(to_full_remote_path(k.folder_path, drive=drive, root=root)))
+            and stats[0] > 0
+            for k in _live_keepers(row, inventory, excluded_paths)
+        ):
+            logger.warning(
+                "Holding inventory dedup record %s: no keeper confirmed on the remote",
+                row.get('ExistingGdrivePath', row.get('existing_gdrive_path', '?')),
+            )
+            return False
+    return True
+
+
+def _replacement_accepted(
+    row: Dict[str, str],
+    repo_factory: Callable,
+    inventory_factory: Callable = dict,
+    excluded_paths=frozenset(),
+    keeper_factory: Optional[Callable] = None,
+    landed_out: Optional[list] = None,
+) -> bool:
+    """True when *row* may be purged now.
+
+    A spider record replaces the old folder with a new torrent, so the folder
+    may only go once that torrent has completed downloading (BFR-051: purging
+    first lost folders whose replacement qB rejected; a merely queued torrent
+    can still stall forever). A later completed 中字 torrent of the same
+    family, or a superseding copy already on GDrive, also counts, so a record
+    whose own replacement never arrives is not stuck.
+    Unknown categories or detect times are held rather than guessed.
+    An inventory record (no replacement torrent) needs a live keeper instead,
+    looked up in *keeper_factory* (defaults to *inventory_factory*).
+    """
+    new_category = (row.get('NewTorrentCategory', row.get('new_torrent_category')) or '').strip()
+    if not new_category:
+        if _has_live_keeper(row, (keeper_factory or inventory_factory)(), excluded_paths):
+            return True
+        logger.warning(
+            "Holding inventory dedup record %s: no non-empty keeper left in inventory",
+            row.get('ExistingGdrivePath', row.get('existing_gdrive_path', '?')),
+        )
+        return False
+    category = _REPLACEMENT_CATEGORY.get(new_category)
+    detected = row.get('DateTimeDetected', row.get('detect_datetime')) or ''
+    try:
+        # Written with naive datetime.now() / chrono::Local on the same runner.
+        since = datetime.strptime(detected, '%Y-%m-%d %H:%M:%S').astimezone(timezone.utc)
+    except ValueError:
+        return False
+    if not category:
+        return False
+    video_code = row.get('VideoCode', row.get('video_code')) or ''
+    since_str = since.strftime('%Y-%m-%dT%H:%M:%S')
+    candidates = [category]
+    if (row.get('ExistingSubtitle', row.get('existing_subtitle')) or '') == '无字':
+        sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
+        candidates.append(_family_zhongzi_category(sensor))
+    repo = repo_factory()
+    if any(repo.has_completed_since(video_code, c, since_str) for c in dict.fromkeys(candidates)):
+        return True
+    return _landed_replacement(row, inventory_factory(), excluded_paths, landed_out)
+
+
+class _NoCompletions:
+    """Outcome repo stand-in while a queued-outcome hand-off is pending."""
+
+    @staticmethod
+    def has_completed_since(video_code, category, since) -> bool:
+        return False
+
+
+_NO_COMPLETIONS = _NoCompletions()
+
+
+def _filter_accepted_replacements(
+    pending: List[Dict[str, str]],
+    inventory_cache: Optional[Dict] = None,
+    excluded_paths=frozenset(),
+    *,
+    dry_run: bool = False,
+) -> List[Dict[str, str]]:
+    """Drop pending rows whose replacement torrent has not completed yet.
+
+    Held rows stay pending in the DB and are re-checked on the next run.
+    *inventory_cache* (a dict) keeps the rclone inventory loaded once across
+    calls; it is only read for rows the acquisition lookup does not clear.
+    """
+    if inventory_cache is None:
+        inventory_cache = {}
+
+    def inventory_factory():
+        if 'inventory' not in inventory_cache:
+            from javdb.spider.services.dedup_store import load_rclone_inventory
+            inventory_cache['inventory'] = {
+                k.upper(): v for k, v in load_rclone_inventory(
+                    os.path.join(REPORTS_DIR, RCLONE_INVENTORY_CSV)).items()
+            }
+        return inventory_cache['inventory']
+
+    def scan_inventory_factory():
+        # Keepers are checked against the RcloneInventory table the report read
+        # (rewritten by --scan), not the Ledger, which lags until the hourly
+        # reconcile and keeps only the largest row per category.
+        if 'scan_inventory' not in inventory_cache:
+            from javdb.infra.config import use_sqlite
+            from javdb.spider.services.dedup_store import (
+                _csv_load_rclone_inventory, _legacy_load_rclone_inventory)
+            load = _legacy_load_rclone_inventory if use_sqlite() else _csv_load_rclone_inventory
+            inventory_cache['scan_inventory'] = {
+                k.upper(): v for k, v in load(
+                    os.path.join(REPORTS_DIR, RCLONE_INVENTORY_CSV)).items()
+            }
+        return inventory_cache['scan_inventory']
+
+    from contextlib import ExitStack
+    from javdb.ops.reconcile.persistence import open_outcome_repo
+    from javdb.storage.sessions.queued_retry import has_pending_queued, retry_all_failed_queued
+
+    # A 'queued' write the uploader handed off still has to reset an older
+    # completion of a re-queued hash (BFR-052); until it lands, no completion
+    # releases a purge (a confirmed landed copy still does). A dry run only
+    # looks for pending files: it writes nothing.
+    if 'outcomes_trusted' not in inventory_cache:
+        inventory_cache['outcomes_trusted'] = (
+            not has_pending_queued() if dry_run else retry_all_failed_queued())
+        if not inventory_cache['outcomes_trusted']:
+            logger.warning("Queued-outcome hand-offs are still pending; no acquisition "
+                           "completion releases a purge this run")
+
+    ready: List[Dict[str, str]] = []
+    held = 0
+    with ExitStack() as stack:
+        repo = None
+
+        def repo_factory():
+            nonlocal repo
+            if not inventory_cache['outcomes_trusted']:
+                return _NO_COMPLETIONS
+            if repo is None:
+                repo = stack.enter_context(open_outcome_repo())
+            return repo
+
+        for row in pending:
+            try:
+                landed: list = []
+                ok = _replacement_accepted(row, repo_factory, inventory_factory, excluded_paths,
+                                           scan_inventory_factory, landed)
+                if ok and landed:
+                    # Released by a superseding copy, not a completion: the purge
+                    # step re-checks that copy on the remote, one group per row.
+                    inventory_cache.setdefault('landed', {}).setdefault(
+                        row.get('ExistingGdrivePath', row.get('existing_gdrive_path', '')), []
+                    ).append(landed)
+            except Exception as e:
+                logger.warning("Replacement check failed, holding %s: %s",
+                               row.get('VideoCode', row.get('video_code', '?')), e)
+                ok = False
+            if ok:
+                ready.append(row)
+            else:
+                held += 1
+    if held:
+        logger.info(
+            "Held %s dedup record(s): replacement torrent not yet completed in qBittorrent",
+            held,
+        )
+    return ready
+
+
+def _configured_root_on_remote(drive_name: str, root: str, *, context: str) -> bool:
+    """True when ``RCLONE_FOLDER_PATH`` names a folder that exists on the remote.
+
+    ``rclone_purge`` counts "directory not found" as already purged, so an
+    unset or wrong root would mark every pending record deleted while the
+    real folders stay put. Checked once per executor run, before any purge.
+    """
+    import subprocess as _subprocess
+    if not drive_name or not root:
+        logger.error(
+            "%s: refusing to purge — RCLONE_FOLDER_PATH has no remote folder "
+            "(drive=%r, root=%r)", context, drive_name, root,
+        )
+        return False
+    remote_root = f"{drive_name}:{root}"
+    try:
+        result = _subprocess.run(
+            ['rclone', 'lsjson', '--stat', remote_root],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, _subprocess.TimeoutExpired) as e:
+        logger.error("%s: refusing to purge — cannot check %s: %s", context, remote_root, e)
+        return False
+    if result.returncode != 0:
+        logger.error(
+            "%s: refusing to purge — configured root %s not found on the remote: %s",
+            context, remote_root, (result.stderr or '').strip(),
+        )
+        return False
+    try:
+        is_dir = json.loads(result.stdout or '').get('IsDir') is True
+    except (ValueError, AttributeError):
+        is_dir = False
+    if not is_dir:
+        logger.error(
+            "%s: refusing to purge — configured root %s is not a folder: %r",
+            context, remote_root, (result.stdout or '').strip(),
+        )
+        return False
+    return True
+
+
 def _execute_dedup_purge(
     dedup_csv: str,
     dry_run: bool = False,
@@ -1193,6 +1528,7 @@ def _execute_dedup_purge(
     file_fieldnames = list(rows[0].keys())
 
     rows_by_path: Dict[str, List[Dict[str, str]]] = {}
+    db_rows: List[Dict[str, str]] = []
     if from_file_only:
         for r in rows:
             path = r.get('ExistingGdrivePath', r.get('existing_gdrive_path', ''))
@@ -1218,7 +1554,8 @@ def _execute_dedup_purge(
         # done" where the DB has no pending row left for that path.
         db_deleted_paths: set = set()
         db_pending_paths: set = set()
-        for r in load_dedup_csv(dedup_csv, from_file_only=False):
+        db_rows = load_dedup_csv(dedup_csv, from_file_only=False)
+        for r in db_rows:
             path = r.get('ExistingGdrivePath', r.get('existing_gdrive_path', ''))
             if not path:
                 continue
@@ -1242,18 +1579,27 @@ def _execute_dedup_purge(
     drive_name = get_configured_drive_name()
     root = get_configured_root_folder()
 
-    unique_paths: Dict[str, bool] = {}
+    inventory_cache: Dict = {}
+    # Every path with a dedup record (pending or already deleted) is off
+    # limits as evidence for releasing another record.
+    dedup_paths = frozenset(
+        r.get('ExistingGdrivePath', r.get('existing_gdrive_path', '')) for r in [*rows, *db_rows]
+    )
+    unique_paths: Dict[str, List[Dict[str, str]]] = {}
     for row in pending:
         folder_path = row.get('ExistingGdrivePath', row.get('existing_gdrive_path', ''))
         if not folder_path:
             logger.warning(f"Skipping record with empty path: {row.get('VideoCode', row.get('video_code', '?'))}")
             skip_count += 1
             continue
-        unique_paths.setdefault(folder_path, True)
+        unique_paths.setdefault(folder_path, []).append(row)
 
     _assert_remote_drive_resolved(
         drive_name, unique_paths.keys(), context='dedup execute',
     )
+    if not dry_run and unique_paths and not _configured_root_on_remote(
+            drive_name, root, context='dedup execute'):
+        return 1
 
     purged_pairs: list = []
     lease_lost = False
@@ -1282,6 +1628,28 @@ def _execute_dedup_purge(
                 )
                 break
             next_renew_at = time.monotonic() + DEDUP_LEASE_RENEW_INTERVAL_SECONDS
+        # Checked right before deleting, so a replacement reconcile marked
+        # 'failed' mid-run is caught. Every pending row for the path must
+        # pass: one unaccepted row keeps the folder and all its rows pending.
+        # Inventory rows need a non-empty keeper still in the inventory.
+        path_rows = unique_paths[folder_path]
+        inventory_cache.get('landed', {}).pop(folder_path, None)  # rebuilt by the check below
+        if len(_filter_accepted_replacements(path_rows, inventory_cache, dedup_paths,
+                                             dry_run=dry_run)) != len(path_rows):
+            skip_count += 1
+            continue
+        if not dry_run and not _keeper_confirmed_on_remote(
+                path_rows, inventory_cache.get('scan_inventory', {}), dedup_paths, drive_name, root):
+            skip_count += 1
+            continue
+        # Each row released by a superseding copy needs one of its own copies
+        # on the remote; another row's copy must not vouch for it.
+        landed_groups = inventory_cache.get('landed', {}).get(folder_path, [])
+        if not dry_run and not all(
+                _any_nonempty_on_remote(g, drive_name, root) for g in landed_groups):
+            logger.warning("Holding %s: its superseding copy is not confirmed on the remote", folder_path)
+            skip_count += 1
+            continue
         full_path = to_full_remote_path(folder_path, drive=drive_name, root=root)
         ok = rclone_purge(full_path, dry_run=dry_run)
         if ok:
@@ -1302,15 +1670,22 @@ def _execute_dedup_purge(
             _write_dedup_csv_rows(dedup_csv, rows, file_fieldnames)
 
     if not dry_run:
-        retention = int(cfg('DEDUP_RETENTION_DAYS', '30'))
-        cleanup_deleted_records(dedup_csv, older_than_days=retention)
+        if lease_lost:
+            logger.warning(
+                "Skipping dedup retention cleanup — the lease was lost "
+                "mid-purge and another runner may now hold it and be "
+                "writing these same rows"
+            )
+        else:
+            retention = int(cfg('DEDUP_RETENTION_DAYS', '30'))
+            cleanup_deleted_records(dedup_csv, older_than_days=retention)
         export_dedup_history()
 
     total_unique = success_count + fail_count
     logger.info("=" * 60)
     logger.info("DEDUP EXECUTOR COMPLETE")
     logger.info(f"Pending rows: {len(pending)}, unique paths: {total_unique}")
-    logger.info(f"Purged: {success_count}, failed: {fail_count}, skipped (empty path): {skip_count}")
+    logger.info(f"Purged: {success_count}, failed: {fail_count}, skipped (empty path or held): {skip_count}")
     logger.info("=" * 60)
 
     if lease_lost and from_file_only:
@@ -1443,6 +1818,9 @@ def run_execute_inventory_purge_from_csv(
     _assert_remote_drive_resolved(
         drive_name, _candidate_paths, context='inventory-purge execute',
     )
+    if not dry_run and any(_candidate_paths) and not _configured_root_on_remote(
+            drive_name, root, context='inventory-purge execute'):
+        return 1
 
     for row in rows:
         source_path = (row.get('source_path') or row.get('SourcePath') or '').strip()
@@ -1556,10 +1934,13 @@ def run_rclone_manager(
         # inherited session is owned by the caller.
         created_local_session = staging_sid is None
         if created_local_session:
+            run_id, run_attempt = _gha_run_identity()
             staging_sid = session_repo.create_report_session(
                 report_type="rclone_inventory",
                 report_date=datetime.now().strftime("%Y%m%d"),
                 csv_filename=RCLONE_INVENTORY_CSV,
+                run_id=run_id,
+                run_attempt=run_attempt,
             )
         try:
             # open_rclone_staging is inside the try so a failure here also
@@ -1697,6 +2078,20 @@ def run_manager_from_options(
         return 1
     remote_name, root_folder = resolved
 
+    # Only the scan honours --root-path; relativisation, report and purge all
+    # rebuild paths from RCLONE_FOLDER_PATH, so a different root must not run.
+    if options.root_path and options.root_path.strip():
+        configured = (get_configured_drive_name(), get_configured_root_folder())
+        if not all(configured) or (remote_name, root_folder) != configured:
+            logger.error(
+                "--root-path %s:/%s does not match RCLONE_FOLDER_PATH %s:/%s "
+                "(unset or empty counts as a mismatch). Inventory paths, the "
+                "dedup report and purges all use RCLONE_FOLDER_PATH — set it "
+                "to the same remote:/folder or drop --root-path.",
+                remote_name, root_folder, configured[0] or '<unset>', configured[1],
+            )
+            return 1
+
     if options.output:
         output_path = options.output
     else:
@@ -1768,10 +2163,13 @@ def run_manager_from_options(
                 # ADR-046 D2: inherit the explicit session_id (never the global).
                 _staging_session_id = session_id
                 if _staging_session_id is None:
+                    run_id, run_attempt = _gha_run_identity()
                     _staging_session_id = session_repo.create_report_session(
                         report_type="rclone_inventory",
                         report_date=datetime.now().strftime("%Y%m%d"),
                         csv_filename=os.path.basename(output_path),
+                        run_id=run_id,
+                        run_attempt=run_attempt,
                     )
                     _created_local_staging_session = True
                     logger.info(

@@ -25,12 +25,13 @@ so these tests pin the convention:
    test-execution jobs instead pull LFS objects (``reports/*.db``,
    needed by impact-selected tests; see commit c1a78737) via
    ``./.github/actions/ensure-git-lfs`` after checkout;
-5. ``build-rust-extension.yml`` pins each wheel-build job to an
-   architecture-specific self-hosted runner via the array form
-   ``[self-hosted, X64]`` / ``[self-hosted, ARM64]`` (each carrying a
-   ``# PUBLIC_RUNNER:`` marker for the public mirror). Pointing both jobs at
-   the same arch would build an x64 wheel under the ``*-arm-*`` artifact name
-   and warm the wrong per-arch cache.
+5. ``build-rust-extension.yml`` pins each wheel-build job to its
+   architecture: build-x64 on the self-hosted array form
+   ``[self-hosted, X64]`` (with a ``# PUBLIC_RUNNER:`` marker for the public
+   mirror), build-arm on the GitHub-hosted ``ubuntu-24.04-arm`` (the single
+   self-hosted ARM64 box was a bottleneck). Pointing both jobs at the same
+   arch would build an x64 wheel under the ``*-arm-*`` artifact name and warm
+   the wrong per-arch cache.
 """
 
 from __future__ import annotations
@@ -76,7 +77,7 @@ IS_PUBLIC_MIRROR = not _PUBLISH_WORKFLOW.exists()
 EXPECTED_WHEEL_RUNNERS = (
     {"build-x64": "ubuntu-latest", "build-arm": "ubuntu-24.04-arm"}
     if IS_PUBLIC_MIRROR
-    else {"build-x64": ["self-hosted", "X64"], "build-arm": ["self-hosted", "ARM64"]}
+    else {"build-x64": ["self-hosted", "X64"], "build-arm": "ubuntu-24.04-arm"}
 )
 
 # Mirror of the rewrite pattern in publish-to-public.yml ("Replace private
@@ -134,9 +135,8 @@ def test_unit_tests_jobs_run_self_hosted():
     runners = {
         job_id: job.get("runs-on") for job_id, job in workflow["jobs"].items()
     }
-    # Jobs pin the self-hosted ARM64 fleet via the arch-label array form
-    # ``[self-hosted, ARM64]`` (see test_build_rust_extension... for why the
-    # bare label is unsafe); accept both the array and the bare string.
+    # Jobs run on any self-hosted runner (``[self-hosted]``, arch-agnostic);
+    # accept both the array and the bare string.
     not_self_hosted = {
         job_id: runner
         for job_id, runner in runners.items()
@@ -221,11 +221,11 @@ def test_setup_python_env_composite_seeds_tool_cache_first():
 
 
 def test_build_rust_extension_jobs_pin_runner_arch():
-    """Each wheel-build job must pin an architecture-specific self-hosted runner.
+    """Each wheel-build job must pin an architecture-specific runner.
 
-    The wheel build runs on the self-hosted fleet via the arch-label array form
-    ``[self-hosted, <arch>]`` (the bare ``self-hosted`` label is unsafe — see
-    the module docstring). Pointing both jobs at the same arch would build an
+    build-x64 uses the self-hosted arch-label array ``[self-hosted, X64]`` (the
+    bare ``self-hosted`` label could land on any arch); build-arm uses the
+    GitHub-hosted ``ubuntu-24.04-arm``. Pointing both jobs at the same arch would build an
     x64 wheel under the ``*-arm-*`` artifact name (and warm the wrong per-arch
     cache), so build-x64 pins ``X64`` and build-arm pins ``ARM64``. On the
     public mirror the equivalent contract is the rewritten GitHub-hosted pair —

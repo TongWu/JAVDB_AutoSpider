@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel
 
@@ -56,6 +56,8 @@ class RunLogsResponse(BaseModel):
 
 
 class DispatchResponse(BaseModel):
+    job_id: str
+    config_snapshot_status: Literal['captured', 'snapshot_unavailable']
     dispatched: bool
 
 

@@ -648,6 +648,16 @@ class DualConnection:
                 raise
         return DualCursor.for_write(sqlite_cur, d1_cur, sql)
 
+    def execute_authoritative(self, sql: str, params: Iterable[Any] = ()):
+        """Run a read on D1 without :meth:`execute`'s SQLite fallback.
+
+        For callers that derive D1 writes from what they read, where a
+        lagging mirror row is worse than a failed read: the D1 error raises.
+        """
+        if not _is_read(sql):
+            raise ValueError("execute_authoritative only runs reads")
+        return self._d1.execute(sql, params)
+
     def executemany(self, sql: str, seq_of_params: Iterable[Iterable[Any]]):
         # P0-2: D1 auto-commits each HTTP batch, so a naive
         # ``sqlite.executemany(N) ; d1.executemany(N)`` lets D1 commit a
@@ -788,7 +798,9 @@ class DualConnection:
         except Exception as exc:
             self._record_d1_failure(script, exc, kind="executescript")
 
-    def batch_execute(self, statements: Sequence[Tuple[str, Sequence[Any]]]):
+    def batch_execute(
+        self, statements: Sequence[Tuple[str, Sequence[Any]]], *, atomic: bool = False,
+    ):
         sqlite_cursors = [
             self._sqlite.execute(sql, params)
             for sql, params in statements
@@ -806,7 +818,9 @@ class DualConnection:
         try:
             batch = getattr(self._d1, "batch_execute", None)
             if callable(batch):
-                d1_cursors = batch(statements)
+                d1_cursors = batch(statements, atomic=True) if atomic else batch(statements)
+            elif atomic:
+                raise RuntimeError("authoritative D1 connection requires atomic batch support")
             else:
                 d1_cursors = [
                     self._d1.execute(sql, params)

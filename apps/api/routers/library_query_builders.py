@@ -17,6 +17,7 @@ def build_acquisition_summary_query() -> tuple[str, list]:
         "COALESCE(SUM(CASE WHEN state='completed' THEN 1 ELSE 0 END), 0) AS completed, "
         "COALESCE(SUM(CASE WHEN state='stalled' THEN 1 ELSE 0 END), 0) AS stalled, "
         "COALESCE(SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END), 0) AS failed, "
+        "COALESCE(SUM(CASE WHEN state='offloaded' THEN 1 ELSE 0 END), 0) AS offloaded, "
         "COUNT(*) AS total "
         "FROM AcquisitionOutcome"
     )

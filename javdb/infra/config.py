@@ -7,6 +7,17 @@ variable never causes an already-configured variable to silently fall back
 to its hardcoded default.
 """
 
+import json
+import os
+from pathlib import Path
+from typing import Any, Optional
+
+from javdb.infra.api_config_store import (
+    decrypt_encrypted_store_value,
+    split_store,
+)
+
+
 try:
     import config as _config_module
 except ModuleNotFoundError as exc:
@@ -16,16 +27,143 @@ except ModuleNotFoundError as exc:
         raise
 
 
+# Store only redacted observations, including distinct caller defaults.
+from threading import Lock
+from javdb.infra.config_snapshot import canonical_json, redact_field
+
+_observations = {}
+_observation_lock = Lock()
+
+
+def observed_config_fields():
+    import copy
+    with _observation_lock:
+        return copy.deepcopy(list(_observations.values()))
+
+
+_API_CONFIG_STORE_PATH_ENV = "JAVDB_API_CONFIG_STORE_PATH"
+_api_override_snapshot: dict[str, Any] | None = None
+
+
+class UndecryptableAPIConfigOverrideError(RuntimeError):
+    """An explicit encrypted API override cannot be read safely."""
+
+
+class UnreadableAPIConfigOverrideError(RuntimeError):
+    """An explicit API override store cannot be safely read."""
+
+
+def _api_config_store_path() -> Path | None:
+    """Return the explicitly selected API override store for this process."""
+    configured = os.environ.get(_API_CONFIG_STORE_PATH_ENV, "").strip()
+    return Path(configured) if configured else None
+
+
+def _read_api_overrides(store_path: Path) -> dict[str, Any]:
+    """Read a sparse API override store without accepting present corruption."""
+    try:
+        raw = json.loads(store_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, ValueError, TypeError) as exc:
+        raise UnreadableAPIConfigOverrideError(
+            "Unable to read explicit API config override store."
+        ) from exc
+    active, _legacy, versioned = split_store(raw)
+    if not versioned:
+        return {}
+
+    values: dict[str, Any] = {}
+    for key, item in active.items():
+        if not isinstance(key, str):
+            continue
+        if isinstance(item, dict) and "enc" in item:
+            decrypted, value = decrypt_encrypted_store_value(item)
+            if not decrypted:
+                raise UndecryptableAPIConfigOverrideError(
+                    f"Unable to decrypt explicit API config override: {key}"
+                )
+            values[key] = value
+        else:
+            values[key] = item
+    return values
+
+
+def validate_api_child_override_store(store_path: Path) -> None:
+    """Fail before launch when an explicit API child override is unreadable."""
+    _read_api_overrides(store_path)
+
+
+def _load_api_overrides() -> dict[str, Any]:
+    """Load sparse API overrides without emitting configuration values.
+
+    Only API-spawned children receive ``JAVDB_API_CONFIG_STORE_PATH``; API
+    processes and manually launched CLIs therefore continue to read
+    ``config.py`` unless they explicitly opt in. The API writer encrypts
+    sensitive entries when ``SECRETS_ENCRYPTION_KEY`` is valid.
+    """
+    global _api_override_snapshot
+    if _api_override_snapshot is not None:
+        return _api_override_snapshot
+    store_path = _api_config_store_path()
+    if store_path is None:
+        _api_override_snapshot = {}
+        return _api_override_snapshot
+    _api_override_snapshot = _read_api_overrides(store_path)
+    return _api_override_snapshot
+
+
+def _reset_api_override_snapshot_for_tests() -> None:
+    """Clear the process snapshot; tests use this to model a fresh child."""
+    global _api_override_snapshot
+    _api_override_snapshot = None
+
+
+def child_runtime_config_snapshot() -> dict[str, Any]:
+    """Return the API-child runtime map from the immutable ``cfg`` snapshot."""
+    from javdb.infra.config_generator import get_config_map
+
+    return {
+        name: cfg(name, default)
+        for name, _env_name, _type_func, default, _section in get_config_map(
+            github_actions_mode=False
+        )
+    }
+
+
 def cfg(name, default):
-    """Return *config.<name>* if available, otherwise *default*."""
-    if _config_module is None:
-        return default
-    return getattr(_config_module, name, default)
+    """Return an explicit saved override, then *config.<name>*, then *default*.
+
+    API saves are sparse, and only an explicitly opted-in child reads them
+    before ``config.py``. Unregistered and custom ``config.py`` fields remain
+    available through this accessor without rewriting ``config.py``.
+    """
+    return cfg_with_source(name, default)[0]
+
+
+def cfg_with_source(name, default):
+    """Resolve the value and its source together, reading each source once."""
+    overrides = _load_api_overrides()
+    if name in overrides:
+        value, source = overrides[name], 'override_store'
+    else:
+        missing = object()
+        value = getattr(_config_module, name, missing)
+        if value is missing:
+            value, source = default, 'default'
+        else:
+            source = 'config_module'
+    try:
+        field = redact_field(name, value, source)
+        with _observation_lock:
+            _observations[canonical_json(field)] = field
+    except Exception:
+        # Observation must never change config resolution or leak raw values.
+        pass
+    return value, source
 
 
 # ── Storage-mode helpers ──────────────────────────────────────────────────
-
-from typing import Optional
 
 _storage_mode_override: Optional[str] = None
 

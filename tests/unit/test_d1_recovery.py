@@ -2,11 +2,22 @@ from __future__ import annotations
 
 import json
 import logging
+import multiprocessing
+import os
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from javdb.storage.d1_client import D1PermanentError, D1TransientError
+from javdb.storage.d1_client import (
+    D1Connection,
+    D1PermanentError,
+    D1RecoveryBlockerError,
+    D1TransientError,
+)
 from javdb.storage.d1_recovery import (
     RecoveryEvent,
     RecoveryPolicy,
@@ -18,6 +29,15 @@ from javdb.storage.d1_recovery import (
     replay_ordering_key,
     startup_drain,
 )
+import javdb.storage.d1_recovery as d1_recovery
+
+
+def _try_acquire_outbox_lock_in_process(path, result_queue):
+    try:
+        with d1_recovery._outbox_lock(path, blocking=False):
+            result_queue.put("acquired")
+    except BlockingIOError:
+        result_queue.put("blocked")
 
 
 def _policy(key="history:s1:seq1", ordering="history:s1", operation_type="pending_stage"):
@@ -440,6 +460,271 @@ def test_compact_replayed_moves_replayed_events(tmp_path):
     assert result == {"active": 0, "processed": 2}
     assert active.read_text(encoding="utf-8") == ""
     assert "reports:s1:stats" in processed.read_text(encoding="utf-8")
+
+
+def test_outbox_lock_excludes_separate_process(tmp_path):
+    outbox = tmp_path / "d1_recovery_outbox.jsonl"
+    result_queue = multiprocessing.Queue()
+
+    with d1_recovery._outbox_lock(outbox):
+        contender = multiprocessing.Process(
+            target=_try_acquire_outbox_lock_in_process,
+            args=(str(outbox), result_queue),
+        )
+        contender.start()
+        assert result_queue.get(timeout=5) == "blocked"
+        contender.join(timeout=5)
+        assert contender.exitcode == 0
+
+
+def test_storage_imports_when_fcntl_is_unavailable():
+    """A Windows-style interpreter can still import the D1 storage layer."""
+    project_root = Path(__file__).resolve().parents[2]
+    child_env = dict(os.environ)
+    child_env["PYTHONPATH"] = str(project_root)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; sys.modules['fcntl'] = None; "
+                "import javdb.storage.d1_port; print('imported')"
+            ),
+        ],
+        cwd=project_root,
+        env=child_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "imported"
+
+
+def test_outbox_lock_uses_windows_byte_range_backend(monkeypatch, tmp_path):
+    """When fcntl is absent, msvcrt locks the same sidecar for the append."""
+    calls = []
+
+    class FakeMsvcrt:
+        LK_LOCK = 1
+        LK_NBLCK = 2
+        LK_UNLCK = 3
+
+        @staticmethod
+        def locking(fd, mode, length):
+            calls.append((mode, length))
+
+    monkeypatch.setattr(d1_recovery, "_fcntl", None)
+    monkeypatch.setattr(d1_recovery, "_msvcrt", FakeMsvcrt)
+    outbox = tmp_path / "d1_recovery_outbox.jsonl"
+
+    append_event(
+        outbox,
+        RecoveryEvent.queued(_policy(), "INSERT INTO t VALUES (?)", ["x"], "timeout"),
+    )
+
+    assert calls == [(FakeMsvcrt.LK_LOCK, 1), (FakeMsvcrt.LK_UNLCK, 1)]
+    assert (tmp_path / "d1_recovery_outbox.jsonl.lock").read_bytes() == b"\0"
+    assert "history:s1:seq1" in outbox.read_text(encoding="utf-8")
+
+
+def test_outbox_lock_fails_closed_without_a_supported_backend(monkeypatch, tmp_path):
+    """A platform without a lock primitive cannot acknowledge an append."""
+    monkeypatch.setattr(d1_recovery, "_fcntl", None)
+    monkeypatch.setattr(d1_recovery, "_msvcrt", None)
+    outbox = tmp_path / "d1_recovery_outbox.jsonl"
+
+    with pytest.raises(RuntimeError, match="interprocess lock backend"):
+        append_event(
+            outbox,
+            RecoveryEvent.queued(_policy(), "INSERT INTO t VALUES (?)", ["x"], "timeout"),
+        )
+
+    assert not outbox.exists()
+
+
+def test_append_skips_directory_fsync_where_unsupported(monkeypatch, tmp_path):
+    """Windows cannot open directories, so only the journal file is synced."""
+    monkeypatch.setattr(d1_recovery, "_DIRECTORY_FSYNC_SUPPORTED", False)
+    opened = []
+    real_open = os.open
+
+    def tracking_open(path, flags, *args, **kwargs):
+        opened.append(os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(d1_recovery.os, "open", tracking_open)
+    outbox = tmp_path / "d1_recovery_outbox.jsonl"
+
+    append_event(
+        outbox,
+        RecoveryEvent.queued(_policy(), "INSERT INTO t VALUES (?)", ["x"], "timeout"),
+    )
+
+    assert os.fspath(tmp_path) not in opened
+    assert "history:s1:seq1" in outbox.read_text(encoding="utf-8")
+
+
+def test_compaction_serializes_real_compactors_and_preserves_gate_blocker(
+    tmp_path,
+    monkeypatch,
+):
+    """A post-snapshot append survives two real compactors and blocks its key."""
+    monkeypatch.setenv("REPORTS_DIR", str(tmp_path))
+    active = tmp_path / "D1" / "d1_recovery_outbox.jsonl"
+    processed = tmp_path / "D1" / "d1_recovery_outbox.processed.jsonl"
+    policy = _policy(key="reports:s1:stats", ordering="reports:s1")
+    append_event(
+        active,
+        RecoveryEvent.queued(
+            policy,
+            "INSERT INTO stats VALUES (?)",
+            ["s1"],
+            "timeout",
+        ),
+    )
+    append_event(active, RecoveryEvent.replayed(policy, attempt=1))
+
+    first_snapshot_taken = threading.Event()
+    release_first_compactor = threading.Event()
+    second_compactor_waiting = threading.Event()
+    producer_waiting = threading.Event()
+    first_completed = threading.Event()
+    second_completed = threading.Event()
+    producer_completed = threading.Event()
+    real_read = d1_recovery._read_raw_event_lines
+    real_lock = d1_recovery._outbox_lock
+    read_count = 0
+    read_count_lock = threading.Lock()
+    first_results = []
+    second_results = []
+    actor_errors = []
+
+    def read_first_snapshot_then_wait(path):
+        nonlocal read_count
+        records = real_read(path)
+        with read_count_lock:
+            read_count += 1
+            is_first_read = read_count == 1
+        if is_first_read:
+            first_snapshot_taken.set()
+            assert release_first_compactor.wait(timeout=5)
+        return records
+
+    @contextmanager
+    def observe_contenders(path, *, blocking=True):
+        actor_name = threading.current_thread().name
+        if actor_name == "second-compactor":
+            second_compactor_waiting.set()
+        elif actor_name == "producer":
+            producer_waiting.set()
+        with real_lock(path, blocking=blocking):
+            yield
+
+    def run_compactor(results, completed):
+        try:
+            results.append(compact_replayed(active, processed))
+        except BaseException as exc:  # pragma: no cover - asserted below
+            actor_errors.append(exc)
+        finally:
+            completed.set()
+
+    def run_producer():
+        try:
+            append_event(
+                active,
+                RecoveryEvent.queued(
+                    _policy(key="history:s1:new", ordering="history:s1"),
+                    "INSERT INTO t VALUES (?)",
+                    ["new"],
+                    "timeout",
+                ),
+            )
+        except BaseException as exc:  # pragma: no cover - asserted below
+            actor_errors.append(exc)
+        finally:
+            producer_completed.set()
+
+    monkeypatch.setattr(
+        d1_recovery,
+        "_read_raw_event_lines",
+        read_first_snapshot_then_wait,
+    )
+    monkeypatch.setattr(d1_recovery, "_outbox_lock", observe_contenders)
+
+    first_compactor = threading.Thread(
+        target=run_compactor,
+        args=(first_results, first_completed),
+        name="first-compactor",
+    )
+    first_compactor.start()
+    assert first_snapshot_taken.wait(timeout=5)
+
+    second_compactor = threading.Thread(
+        target=run_compactor,
+        args=(second_results, second_completed),
+        name="second-compactor",
+    )
+    producer = threading.Thread(target=run_producer, name="producer")
+    second_compactor.start()
+    producer.start()
+    assert second_compactor_waiting.wait(timeout=5)
+    assert producer_waiting.wait(timeout=5)
+    assert not second_completed.is_set()
+    assert not producer_completed.is_set()
+
+    release_first_compactor.set()
+    for actor in (first_compactor, second_compactor, producer):
+        actor.join(timeout=5)
+        assert not actor.is_alive()
+
+    assert actor_errors == []
+    assert first_results == [{"active": 0, "processed": 2}]
+    assert len(second_results) == 1
+    assert second_results[0]["processed"] == 0
+    assert second_results[0]["active"] in {0, 1}
+    archived = [json.loads(line) for line in processed.read_text(encoding="utf-8").splitlines()]
+    assert [event["state"] for event in archived] == ["queued", "replayed"]
+    assert {event["idempotency_key"] for event in archived} == {"reports:s1:stats"}
+    assert not active.with_name(f"{active.name}.tmp").exists()
+    assert outbox_status(active)["pending_groups"]["history:s1"][0].params == ["new"]
+
+    with pytest.raises(D1RecoveryBlockerError, match="history:s1"):
+        D1Connection("account", "database", "token").assert_recovery_drained(
+            ordering_key="history:s1"
+        )
+
+
+def test_compact_replayed_keeps_pending_work_when_replacement_is_interrupted(
+    tmp_path,
+    monkeypatch,
+):
+    active = tmp_path / "d1_recovery_outbox.jsonl"
+    processed = tmp_path / "d1_recovery_outbox.processed.jsonl"
+    completed = _policy(key="reports:s1:completed", ordering="reports:s1")
+    pending = _policy(key="history:s1:new", ordering="history:s1")
+    append_event(
+        active,
+        RecoveryEvent.queued(completed, "INSERT INTO stats VALUES (?)", ["s1"], "timeout"),
+    )
+    append_event(active, RecoveryEvent.replayed(completed, attempt=1))
+    append_event(
+        active,
+        RecoveryEvent.queued(pending, "INSERT INTO t VALUES (?)", ["new"], "timeout"),
+    )
+    original = active.read_text(encoding="utf-8")
+
+    def fail_replace(_self, _target):
+        raise OSError("active replacement interrupted")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="active replacement interrupted"):
+        compact_replayed(active, processed)
+
+    assert active.read_text(encoding="utf-8") == original
+    assert outbox_status(active)["pending_groups"]["history:s1"][0].params == ["new"]
 
 
 def test_compact_replayed_keeps_active_when_processed_append_fails(

@@ -17,6 +17,7 @@ fixed in issue #226).
 
 from __future__ import annotations
 
+import os
 from typing import Any, Callable, Dict, Optional
 
 RuntimeConfigProvider = Callable[[], Dict[str, Any]]
@@ -45,6 +46,14 @@ def get_runtime_config() -> Dict[str, Any]:
     """
     provider = _provider
     if provider is None:
+        if os.getenv("JAVDB_API_CONFIG_STORE_PATH", "").strip():
+            # API-spawned CLI children have no application provider. Their
+            # core cfg accessor already owns a first-read immutable snapshot;
+            # reuse it rather than importing apps.api and registering a live
+            # store reader after login refresh.
+            from javdb.infra.config import child_runtime_config_snapshot
+
+            return child_runtime_config_snapshot()
         raise RuntimeError(
             "runtime config provider is not registered; the application layer "
             "must call javdb.infra.runtime_config.register_provider() before "

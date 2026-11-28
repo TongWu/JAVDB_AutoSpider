@@ -16,7 +16,18 @@ _ACQUISITION_OUTCOME_MIGRATIONS = (
     _PROJECT_ROOT / "javdb" / "migrations" / "d1" / "2026_05_29_add_acquisition_outcome.sql",
     _PROJECT_ROOT / "javdb" / "migrations" / "d1"
     / "2026_08_09_add_acquisition_state_changed_at.sql",
+    _PROJECT_ROOT / "javdb" / "migrations" / "d1"
+    / "2026_11_22_acquisition_outcome_offloaded_state.sql",
 )
+# PikpakHistory shares the operations DB; has_completed_since reads it (BFR-052).
+_PIKPAK_HISTORY_DDL = """
+CREATE TABLE IF NOT EXISTS PikpakHistory (
+    Id INTEGER PRIMARY KEY AUTOINCREMENT, TorrentHash TEXT, TorrentName TEXT,
+    Category TEXT, MagnetUri TEXT, DateTimeAddedToQb TEXT,
+    DateTimeDeletedFromQb TEXT, DateTimeUploadedToPikpak TEXT,
+    TransferStatus TEXT, ErrorMessage TEXT, SessionId TEXT
+);
+"""
 
 # Mock pikpakapi before any other imports to avoid Python 3.9 compatibility issues
 # The pikpakapi library uses `from types import NoneType` which is only available in Python 3.10+
@@ -31,6 +42,7 @@ import pytest
 import tempfile
 import shutil
 import javdb.infra.config as _cfg_mod
+import javdb.proxy.coordinator.do_client_base as _do_client_base_mod
 import javdb.spider.services.dedup_store as _dedup_store_mod
 import javdb.storage.db as _db_pkg
 import javdb.storage.db._db_connection as _db_conn_mod
@@ -41,6 +53,52 @@ import javdb.storage.db._db_migrations as _db_migrations_mod
 import javdb.storage.db._db_operations as _db_operations_mod
 import javdb.storage.db._db_rollback as _db_rollback_mod
 import javdb.storage.db._db_stats as _db_stats_mod
+
+
+@pytest.fixture(autouse=True)
+def _no_health_backoff(monkeypatch):
+    """Failing /health probes retry; don't really sleep between attempts."""
+    monkeypatch.setattr(_do_client_base_mod, "_HEALTH_BACKOFF_SEC", 0.0)
+
+
+@pytest.fixture
+def rclone_root_present(monkeypatch):
+    """Skip the purge executors' configured-root check (it calls rclone)."""
+    import javdb.integrations.rclone.manager.service as rm
+    monkeypatch.setattr(rm, "_configured_root_on_remote", lambda *a, **k: True)
+
+
+@pytest.fixture
+def isolated_auth_imports():
+    """Restore startup-test reloads without replacing registered dependencies.
+
+    Reload mutates a module's namespace in place; reimport also replaces the
+    module cache and its parent-package binding. FastAPI keeps the old callable
+    objects, whose globals still point into the original namespace. Restore all
+    three, plus the separately cached ephemeral secret, even after failed import.
+    """
+    import importlib
+
+    auth = importlib.import_module("apps.api.infra.auth")
+    parent = importlib.import_module("apps.api.infra")
+    namespace = dict(vars(auth))
+    parent_auth = parent.auth
+    state_name = "apps.api.infra._auth_runtime_state"
+    state = sys.modules.get(state_name)
+    state_namespace = dict(vars(state)) if state is not None else None
+    try:
+        yield
+    finally:
+        vars(auth).clear()
+        vars(auth).update(namespace)
+        sys.modules["apps.api.infra.auth"] = auth
+        parent.auth = parent_auth
+        if state is None:
+            sys.modules.pop(state_name, None)
+        else:
+            vars(state).clear()
+            vars(state).update(state_namespace)
+            sys.modules[state_name] = state
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -300,6 +358,7 @@ def acquisition_outcome_conn():
     conn.execute("PRAGMA foreign_keys = ON")
     for migration in _ACQUISITION_OUTCOME_MIGRATIONS:
         conn.executescript(migration.read_text(encoding="utf-8"))
+    conn.executescript(_PIKPAK_HISTORY_DDL)
     try:
         yield conn
     finally:
@@ -542,3 +601,16 @@ def sample_magnets():
             'timestamp': '2024-01-11'
         }
     ]
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _reset_process_login_ledger():
+    """ADR-063 D7: the login ledger is process-wide; isolate every test."""
+    from javdb.spider.runtime.login_ledger import PROCESS_LOGIN_LEDGER
+
+    PROCESS_LOGIN_LEDGER.reset()
+    yield
+    PROCESS_LOGIN_LEDGER.reset()

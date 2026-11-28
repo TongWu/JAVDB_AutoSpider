@@ -4,15 +4,20 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 
+# One anchor for seeds and assertions: a run that crosses UTC midnight must
+# not seed one day and assert the next.
+_NOW = datetime.now(timezone.utc)
+
+
 def _days_ago_iso(days: int) -> str:
     """Seed dates relative to now: the trend cutoff is computed from the current
     UTC date, so hard-coded dates silently fall out of the window over time."""
-    stamp = datetime.now(timezone.utc) - timedelta(days=days)
+    stamp = _NOW - timedelta(days=days)
     return stamp.strftime("%Y-%m-%dT00:00:00.000000Z")
 
 
 def _days_ago_day(days: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    return (_NOW - timedelta(days=days)).strftime("%Y-%m-%d")
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -58,7 +63,7 @@ def test_summary_counts_by_state(admin_client, seeded_outcomes):
     body = r.json()
     assert body == {
         "queued": 1, "downloading": 1, "completed": 1,
-        "stalled": 1, "failed": 0, "total": 4,
+        "stalled": 1, "failed": 0, "offloaded": 0, "total": 4,
     }
 
 
@@ -68,8 +73,22 @@ def test_summary_empty_table_is_all_zero(admin_client):
     assert r.status_code == 200
     assert r.json() == {
         "queued": 0, "downloading": 0, "completed": 0,
-        "stalled": 0, "failed": 0, "total": 0,
+        "stalled": 0, "failed": 0, "offloaded": 0, "total": 0,
     }
+
+
+def test_summary_counts_offloaded(admin_client, _isolate_sqlite):
+    # BFR-052: a torrent moved to PikPak is 'offloaded', its own KPI bucket.
+    with sqlite3.connect(_isolate_sqlite) as conn:
+        conn.execute(
+            "INSERT INTO AcquisitionOutcome (qb_hash, href, state) "
+            "VALUES ('o1', '/v/o1', 'offloaded')"
+        )
+        conn.commit()
+    r = admin_client.get("/api/library/acquisition/summary")
+    assert r.status_code == 200
+    assert r.json()["offloaded"] == 1
+    assert r.json()["total"] == 1
 
 
 def test_recent_returns_rows_newest_first(admin_client, seeded_outcomes):

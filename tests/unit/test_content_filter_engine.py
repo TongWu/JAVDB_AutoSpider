@@ -277,3 +277,101 @@ def test_disabled_rules_are_ignored():
     )
 
     assert decision == FilterDecision(keep=True, reasons=[])
+
+
+# --- BFR-052 #6: missing data fails open and is flagged ----------------------
+
+FEMALE_LEAD = ActorCredit(name='Lead', href='/actors/lead', gender='female')
+DRAMA = MovieLink(name='Drama', href='/tags/drama')
+
+
+def test_tag_include_keeps_movie_without_parsed_tags():
+    decision = evaluate(
+        make_detail(actors=[FEMALE_LEAD]),
+        [Rule(id=1, dimension='tag', mode='include', value='Drama', enabled=True)],
+    )
+
+    assert decision == FilterDecision(keep=True, reasons=[], missing_data=True)
+
+
+def test_tag_include_still_drops_on_real_non_matching_tags():
+    decision = evaluate(
+        make_detail(actors=[FEMALE_LEAD], tags=[MovieLink(name='Comedy', href='/tags/c')]),
+        [Rule(id=1, dimension='tag', mode='include', value='Drama', enabled=True)],
+    )
+
+    assert decision.keep is False
+    assert decision.missing_data is False
+
+
+def test_require_lead_keeps_unknown_lead_gender():
+    rule = Rule(id=1, dimension='gender', mode='require_lead', value='female', enabled=True)
+
+    no_actors = evaluate(make_detail(tags=[DRAMA]), [rule])
+    blank_gender = evaluate(
+        make_detail(actors=[ActorCredit(name='Lead', href='/actors/lead', gender='')]),
+        [rule],
+    )
+
+    assert no_actors == FilterDecision(keep=True, reasons=[], missing_data=True)
+    assert blank_gender == FilterDecision(keep=True, reasons=[], missing_data=True)
+
+
+def test_require_lead_drops_confirmed_no_actor_listing():
+    decision = evaluate(
+        MovieDetail(actors=[], tags=[DRAMA], no_actor_listing=True),
+        [Rule(id=1, dimension='gender', mode='require_lead', value='female', enabled=True)],
+    )
+
+    assert decision.keep is False
+    assert decision.missing_data is False
+
+
+def test_require_lead_still_drops_real_mismatch():
+    decision = evaluate(
+        make_detail(actors=[ActorCredit(name='Lead', href='/actors/lead', gender='male')]),
+        [Rule(id=1, dimension='gender', mode='require_lead', value='female', enabled=True)],
+    )
+
+    assert decision.keep is False
+    assert decision.missing_data is False
+
+
+def test_mixed_regex_include_keeps_movie_when_one_rule_lacks_data():
+    # Rules are OR'd: the actor rule cannot be judged (no actors parsed), so it
+    # may be satisfied, even though the tag rule does not match.
+    decision = evaluate(
+        make_detail(tags=[MovieLink(name='Comedy', href='/tags/c')]),
+        [
+            Rule(id=1, dimension='actor', mode='regex_include', value='Lead', enabled=True),
+            Rule(id=2, dimension='tag', mode='regex_include', value='Drama', enabled=True),
+        ],
+    )
+
+    assert decision == FilterDecision(keep=True, reasons=[], missing_data=True)
+
+
+def test_actor_regex_include_drops_confirmed_no_actor_listing():
+    decision = evaluate(
+        MovieDetail(actors=[], tags=[DRAMA], no_actor_listing=True),
+        [Rule(id=1, dimension='actor', mode='regex_include', value='Lead', enabled=True)],
+    )
+
+    assert decision.keep is False
+    assert decision.missing_data is False
+
+
+def test_excluded_page_still_reports_missing_tag_data():
+    # The exclude still drops the movie, but the parser-health guard must see
+    # that the page had no tags, or one excluded page hides a parser regression.
+    decision = evaluate(
+        make_detail(actors=[FEMALE_LEAD]),
+        [
+            Rule(id=1, dimension='actor', mode='exclude', value='Lead', enabled=True),
+            Rule(id=2, dimension='tag', mode='include', value='Drama', enabled=True),
+        ],
+    )
+
+    assert decision == FilterDecision(
+        keep=False, reasons=['excluded by actor rule: Lead'], missing_data=True,
+    )

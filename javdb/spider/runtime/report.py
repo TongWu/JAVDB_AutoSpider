@@ -62,6 +62,7 @@ def generate_summary_report(
     skipped_history_count, failed_count, no_new_torrents_count,
     csv_path, dry_run, use_history_for_saving,
     use_proxy, any_proxy_banned, any_proxy_banned_phase2,
+    exit_on_failure=True,
     dedup_csv_path=None,
 ) -> None:
     """Log the final summary report, proxy stats, and check exit conditions.
@@ -191,7 +192,8 @@ def generate_summary_report(
             logger.error(
                 "Spider produced NO results and proxy ban(s) were detected — all proxies may be blocked."
             )
-            sys.exit(2)
+            if exit_on_failure:
+                sys.exit(2)
 
     if len(rows) == 0 and use_proxy:
         log_section(logger, "WARNING: No entries found while using proxy", emoji='⚠', level=logging.WARNING)
@@ -218,4 +220,5 @@ def generate_summary_report(
                 "for an empty day.",
                 failed_count,
             )
-            sys.exit(2)
+            if exit_on_failure:
+                sys.exit(2)

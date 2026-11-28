@@ -60,9 +60,23 @@ would 404 in-browser.
 
 The main repo includes a fullstack compose file:
 
+> **New deployments only.** For an existing `javdb-api` deployment, migrate both
+> reports and logs with the
+> [Docker migration guide](docker-deploy.md#migrate-an-existing-reports-bind-mount)
+> and cut over before running any Compose command.
+
 ```bash
+# Create the ignored bind sources as UID/GID 10001 before Compose starts.
+# This works both for an operator with sudo and a root-managed host without it.
+./docker/prepare-runtime-directories.sh
+
 docker compose -f docker/docker-compose.fullstack.yml up -d --build
 ```
+
+The fullstack Compose file refuses to create these bind sources itself. Do not
+skip the preparation step: missing sources cause Compose to fail with a bind
+source error. Existing sources must be writable by the non-root API (UID/GID
+`10001`); preparation does not repair existing descendants.
 
 - Web: `http://localhost:8088`
 - API: `http://localhost:8100`

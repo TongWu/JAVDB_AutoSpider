@@ -236,13 +236,6 @@ def validate_index_html(html: str, page_num: int = 0, context_msg: str = ''):
             page_num,
         )
         return html, False, True
-    if not age_modal and len(html) > 20000:
-        logger.debug(
-            "[Page %d] Large HTML without movie list, treating as empty page",
-            page_num,
-        )
-        return html, False, True
-
     logger.debug(
         "[Page %d] Validation failed (no movie list, title='%s', "
         "age_modal=%s): %s",

@@ -128,7 +128,7 @@ def test_spider_job_payload_to_cli_args_supports_no_proxy():
 def test_run_health_check_payload_supports_no_proxy(monkeypatch):
     captured = {}
 
-    def fake_run(command, cwd, capture_output, text, timeout):
+    def fake_run(command, cwd, env, capture_output, text, timeout):
         captured["command"] = command
         return SimpleNamespace(returncode=0, stdout="ok")
 
@@ -141,3 +141,40 @@ def test_run_health_check_payload_supports_no_proxy(monkeypatch):
     assert "--check-smtp" in captured["command"]
     assert "--no-proxy" in captured["command"]
     assert "--use-proxy" not in captured["command"]
+
+
+def test_health_check_launch_uses_explicit_override_store_path(monkeypatch, tmp_path):
+    captured = {}
+    store_path = tmp_path / "api_config_store.json"
+
+    def fake_run(command, cwd, capture_output, text, timeout, env):
+        captured["env"] = env
+        return SimpleNamespace(returncode=0, stdout="ok")
+
+    monkeypatch.setattr(system_service.context, "STORE_PATH", store_path)
+    monkeypatch.setattr(system_service.subprocess, "run", fake_run)
+
+    result = asyncio.run(
+        system_service.run_health_check_payload(HealthCheckPayload(), "tester")
+    )
+
+    assert result["status"] == "ok"
+    assert captured["env"]["JAVDB_API_CONFIG_STORE_PATH"] == str(store_path)
+
+
+def test_legacy_login_cli_launch_uses_explicit_override_store_path(monkeypatch, tmp_path):
+    """Every system-service Python CLI launch uses the shared child contract."""
+    captured = {}
+    store_path = tmp_path / "api_config_store.json"
+
+    def fake_run(command, cwd, capture_output, text, timeout, env):
+        captured["env"] = env
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(system_service.context, "STORE_PATH", store_path)
+    monkeypatch.setattr(system_service.subprocess, "run", fake_run)
+
+    result = asyncio.run(system_service.refresh_javdb_session_payload("tester"))
+
+    assert result["status"] == "ok"
+    assert captured["env"]["JAVDB_API_CONFIG_STORE_PATH"] == str(store_path)

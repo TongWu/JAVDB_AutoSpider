@@ -1,11 +1,69 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
+
+import pytest
+import yaml
 
 from scripts.ci import select_tests
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+UNIT_TEST_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "unit-tests.yml"
+
+
+def _workflow_paths(event_name: str) -> tuple[str, ...]:
+    """Return the unit-test workflow's positive path filters for one event."""
+    workflow = yaml.safe_load(UNIT_TEST_WORKFLOW.read_text(encoding="utf-8"))
+    on_block = workflow.get("on") or workflow.get(True) or {}
+    return tuple(on_block[event_name]["paths"])
+
+
+def _github_path_pattern_matches(changed_path: str, pattern: str) -> bool:
+    """Match the GitHub path-filter subset used by this workflow.
+
+    GitHub evaluates patterns against the whole repository-relative path:
+    ``*`` and ``?`` stay within one path segment while ``**`` may cross
+    segment boundaries. The workflow currently contains only literal paths,
+    ``*`` and ``**`` patterns, so this intentionally does not claim to be a
+    complete replacement for GitHub's general glob grammar.
+    """
+    regex: list[str] = ["^"]
+    index = 0
+    while index < len(pattern):
+        if pattern.startswith("**/", index):
+            regex.append("(?:.*/)?")
+            index += 3
+        elif pattern.startswith("**", index):
+            regex.append(".*")
+            index += 2
+        elif pattern[index] == "*":
+            regex.append("[^/]*")
+            index += 1
+        elif pattern[index] == "?":
+            regex.append("[^/]")
+            index += 1
+        else:
+            regex.append(re.escape(pattern[index]))
+            index += 1
+    regex.append("$")
+    return re.fullmatch("".join(regex), changed_path) is not None
+
+
+def _github_path_filter_admits(changed_path: str, patterns: tuple[str, ...]) -> bool:
+    """Apply GitHub's ordered positive/negative path-filter evaluation."""
+    admitted = False
+    for raw_pattern in patterns:
+        is_negative = raw_pattern.startswith("!")
+        pattern = raw_pattern[1:] if is_negative else raw_pattern
+        if _github_path_pattern_matches(changed_path, pattern):
+            admitted = not is_negative
+    return admitted
+
+
+def _workflow_admits(changed_path: str, event_name: str) -> bool:
+    return _github_path_filter_admits(changed_path, _workflow_paths(event_name))
 
 
 def select(*changed_files: str, event_name: str = "", ref_name: str = "") -> select_tests.Selection:
@@ -15,6 +73,72 @@ def select(*changed_files: str, event_name: str = "", ref_name: str = "") -> sel
         event_name=event_name,
         ref_name=ref_name,
     )
+
+
+def test_d1_migration_is_admitted_and_routes_to_d1_regressions():
+    """A migration-only PR must reach its selector-provided D1 regressions."""
+    changed_path = "javdb/migrations/d1/2099_01_01_example.sql"
+
+    assert _workflow_admits(changed_path, "push")
+    assert _workflow_admits(changed_path, "pull_request")
+    assert _workflow_paths("push") == _workflow_paths("pull_request")
+
+    result = select(changed_path)
+    assert result.run_full_python is False
+    assert "tests/unit/test_d1_dual.py" in result.pytest_targets
+    assert "tests/unit/test_migrate_to_current_lfs_bootstrap.py" in result.pytest_targets
+
+
+def test_github_path_filter_uses_whole_path_globs_and_ordered_negatives():
+    """Mirror the GitHub path-filter behavior the admission boundary needs."""
+    nested_workflow = ".github/workflows/nested/WeeklyDedup.yml"
+
+    assert _github_path_filter_admits(nested_workflow, (".github/*",)) is False
+    assert _github_path_filter_admits(nested_workflow, (".github/**",)) is True
+    assert _github_path_filter_admits("docs/handbook/en/ops/page.md", ("**", "!docs/**")) is False
+    assert _github_path_filter_admits(
+        "docs/handbook/en/ops/page.md",
+        ("**", "!docs/**", "docs/handbook/**"),
+    ) is True
+
+
+def test_workflow_definition_is_admitted_and_forces_full_regressions():
+    """A workflow-only change must start CI and run the conservative suite."""
+    changed_path = ".github/workflows/WeeklyDedup.yml"
+
+    assert _workflow_admits(changed_path, "push")
+    assert _workflow_admits(changed_path, "pull_request")
+
+    result = select(changed_path)
+    assert result.run_full_python is True
+    assert result.pytest_targets == []
+
+
+def test_composite_action_is_admitted_and_forces_full_regressions():
+    """A composite-action-only change must start CI and run the full suite."""
+    changed_path = ".github/actions/ensure-python/action.yml"
+
+    assert _workflow_admits(changed_path, "push")
+    assert _workflow_admits(changed_path, "pull_request")
+
+    result = select(changed_path)
+    assert result.run_full_python is True
+    assert result.pytest_targets == []
+
+
+def test_gitattributes_is_admitted_and_routes_to_its_contract_guard():
+    """An attributes-only change must reach the guard that pins merge rules."""
+    changed_path = ".gitattributes"
+
+    assert _workflow_admits(changed_path, "push")
+    assert _workflow_admits(changed_path, "pull_request")
+
+    result = select(changed_path)
+    assert result.run_full_python is False
+    assert result.pytest_targets == [
+        "tests/unit/test_gitattributes_union_merge.py",
+        "tests/unit/test_query_contract_golden.py",
+    ]
 
 
 def test_ingestion_change_selects_ingestion_tests_without_full_run():
@@ -148,11 +272,46 @@ def test_changed_test_file_selects_only_that_file():
     ]
 
 
+def test_native_utf8_prefix_test_change_builds_rust_wheel():
+    result = select("tests/unit/test_rust_utf8_prefix_safety.py")
+
+    assert result.run_full_python is False
+    assert "tests/unit/test_rust_utf8_prefix_safety.py" in result.pytest_targets
+    assert result.build_rust_wheel is True
+
+
+def test_native_property_corpus_is_owned_by_dedicated_workflow():
+    result = select("tests/native/test_native_parser_property_corpus.py")
+
+    assert result.run_full_python is False
+    assert "tests/native/test_native_parser_property_corpus.py" not in result.pytest_targets
+    assert all(
+        "/native/" not in select_tests.relpath(path, REPO_ROOT)
+        for path in select_tests.iter_test_files(REPO_ROOT)
+    )
+
+
+def test_native_property_runner_change_selects_its_unit_contract():
+    result = select("scripts/ci/run_native_parser_property_corpus.py")
+
+    assert result.run_full_python is False
+    assert "tests/unit/test_native_parser_corpus_runner.py" in result.pytest_targets
+
+
+def test_parser_fixture_change_selects_native_corpus_contract():
+    """Fixture-only corpus edits need the static native workflow contract too."""
+    result = select("tests/fixtures/parser/detail_actor_edge_cases.html")
+
+    assert result.run_full_python is False
+    assert result.run_selected_python is True
+    assert "tests/unit/test_native_parser_corpus_runner.py" in result.pytest_targets
+    assert any("parser-fixture-corpus impact rule" in reason for reason in result.reason)
+
+
 def test_query_contract_golden_always_runs_on_selective_builds():
     """ADR-018: the query-builder Contract Golden is force-selected on every
-    selective build, even for an unrelated change — because a SQL-only edit to
-    a covered builder is pruned from impact analysis (string-literal-only), so
-    the guard cannot rely on impact selection to run."""
+    selective build as a low-cost query-builder contract guard, independently
+    of the path-specific tests selected for a change."""
     # An unrelated source change that selects something specific (not full).
     result = select("javdb/pipeline/engine.py")
     assert result.run_full_python is False
@@ -182,25 +341,127 @@ def test_main_push_forces_full_python_guard():
     assert any("push to main" in reason for reason in result.reason)
 
 
-def test_ast_signature_ignores_string_literal_differences():
-    """Docstring, prog= name, error message, SQL — all string Constants are
-    collapsed to the same sentinel so the AST signature is stable across
-    string-only edits."""
-    a = '''
-"""Old docstring."""
+@pytest.mark.parametrize(
+    ("old_docstring", "new_docstring"),
+    [
+        (
+            "\"\"\"old module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+            "\"\"\"new module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+        ),
+        (
+            "\"\"\"module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"old class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+            "\"\"\"module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"new class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+        ),
+        (
+            "\"\"\"module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"old function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+            "\"\"\"module documentation\"\"\"\n\n"
+            "class Example:\n"
+            "    \"\"\"class documentation\"\"\"\n\n"
+            "    def value(self):\n"
+            "        \"\"\"new function documentation\"\"\"\n"
+            "        return \"runtime-value\"\n",
+        ),
+    ],
+)
+def test_docstring_changes_are_classified_without_hiding_runtime_strings(
+    tmp_path, monkeypatch, old_docstring, new_docstring
+):
+    """Only module, class, and function docstrings may skip impact analysis."""
+    path = "javdb/semantic_docstrings.py"
+    source_path = tmp_path / path
+    source_path.parent.mkdir(parents=True)
+    source_path.write_text(new_docstring, encoding="utf-8")
+    monkeypatch.setattr(select_tests.subprocess, "check_output", lambda *args, **kwargs: old_docstring)
 
-def f(x):
-    """Old body docstring."""
-    raise ValueError("old message")
-'''
-    b = '''
-"""New docstring."""
+    assert select_tests.is_docstring_only_change(path, "base", tmp_path) is True
 
-def f(x):
-    """New body docstring."""
-    raise ValueError("new message")
-'''
-    assert select_tests._ast_signature(a) == select_tests._ast_signature(b)
+
+@pytest.mark.parametrize(
+    ("old_source", "new_source"),
+    [
+        (
+            'def accepts(status):\n    return status == "committed"\n',
+            'def accepts(status):\n    return status == "failed"\n',
+        ),
+        (
+            'QUERY = "SELECT Id FROM ReportSessions"\n',
+            'QUERY = "DELETE FROM ReportSessions"\n',
+        ),
+        (
+            'PATTERN = r"^JAV\\d+$"\n',
+            'PATTERN = r"^ABC\\d+$"\n',
+        ),
+        (
+            'CONFIG_KEY = "JAVDB_HISTORY_WRITE_MODE"\n',
+            'CONFIG_KEY = "JAVDB_STORAGE_BACKEND"\n',
+        ),
+    ],
+    ids=("status-comparison", "sql", "regex", "config-key"),
+)
+def test_semantic_string_change_selects_importing_and_domain_tests(
+    tmp_path, monkeypatch, old_source, new_source
+):
+    """Changing a runtime literal must reach reverse dependencies and domain rules."""
+    path = "javdb/storage/repos/semantic_strings.py"
+    source_path = tmp_path / path
+    source_path.parent.mkdir(parents=True)
+    source_path.write_text(new_source, encoding="utf-8")
+
+    importing_test = tmp_path / "tests/unit/test_semantic_strings.py"
+    importing_test.parent.mkdir(parents=True)
+    importing_test.write_text(
+        "import javdb.storage.repos.semantic_strings\n\n"
+        "def test_value_is_importable():\n"
+        "    assert javdb.storage.repos.semantic_strings\n",
+        encoding="utf-8",
+    )
+    for name in (
+        "test_cleanup_stale_in_progress.py",
+        "test_d1_dual.py",
+        "test_db.py",
+        "test_db_write_kill_switch.py",
+        "test_reconcile_d1_drift.py",
+    ):
+        (tmp_path / "tests/unit" / name).write_text("def test_guard():\n    pass\n", encoding="utf-8")
+    for index in range(8):
+        (tmp_path / "tests/unit" / f"test_noise_{index}.py").write_text(
+            "def test_noise():\n    pass\n", encoding="utf-8"
+        )
+
+    monkeypatch.setattr(select_tests.subprocess, "check_output", lambda *args, **kwargs: old_source)
+    result = select_tests.select_for_changed_files([path], repo_root=tmp_path, base="base")
+
+    assert result.docstring_only_files == []
+    assert result.run_full_python is False
+    assert "tests/unit/test_semantic_strings.py" in result.pytest_targets
+    assert "tests/unit/test_db.py" in result.pytest_targets
+    assert any("javdb.storage.repos.semantic_strings impacts 1 test file(s)" in reason for reason in result.reason)
+    assert any("db-d1-rollback impact rule added 5 test file(s)" in reason for reason in result.reason)
 
 
 def test_ast_signature_detects_real_code_change():
@@ -244,7 +505,7 @@ def test_docstring_only_changes_skip_impact_analysis(monkeypatch):
         "filtered files still surface in changed_files for visibility"
     )
     assert any(
-        "docstring/string-literal-only" in reason for reason in result.reason
+        "docstring-only" in reason for reason in result.reason
     )
 
 

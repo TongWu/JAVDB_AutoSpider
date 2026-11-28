@@ -22,7 +22,7 @@ router = APIRouter(prefix="/api")
 
 
 @router.post("/tasks/daily", response_model=TriggerTaskResponse)
-async def trigger_daily(
+def trigger_daily(
     payload: DailyTaskPayload,
     current=Depends(require_role("admin")),
 ):
@@ -30,7 +30,7 @@ async def trigger_daily(
 
 
 @router.post("/tasks/adhoc", response_model=TriggerTaskResponse)
-async def trigger_adhoc(
+def trigger_adhoc(
     payload: AdhocTaskPayload,
     current=Depends(require_role("admin")),
 ):
@@ -62,7 +62,7 @@ async def get_task_stream(
 
 
 @router.post("/jobs/spider", response_model=SpiderJobSubmitResponse)
-async def api_submit_spider_job(
+def api_submit_spider_job(
     payload: SpiderJobPayload,
     _: dict = Depends(require_role("admin")),
 ):

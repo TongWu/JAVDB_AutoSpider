@@ -1166,6 +1166,59 @@ class TestRunMigration:
             == "migrations.drop_table_unsupported"
         )
 
+    def test_real_event_summary_idempotency_migration_applies_to_reports(
+        self, admin_client, monkeypatch
+    ):
+        """PR #310 review: the BFR-047 migration shipped without a wrangler
+        header, so the runner refused it as target_db_unresolved and D1 never
+        got the ledger the upgraded consumer writes. It must route to
+        javdb-reports and survive the runner's statement splitter intact."""
+        import apps.api.routers.migrations as migrations_module
+
+        d1_dir = Path(__file__).resolve().parents[2] / "javdb/migrations/d1"
+        # The TestClient runs this sync endpoint on a worker thread.
+        reports = sqlite3.connect(":memory:", check_same_thread=False)
+        reports.executescript((d1_dir / "2026_05_29_add_pipeline_event.sql").read_text())
+        reports.executescript(
+            "INSERT INTO PipelineEvent (session_id, event_type, entity_type, created_at) "
+            "VALUES ('S1', 'RunStarted', 'session', 't'), "
+            "('S1', 'SessionCommitted', 'session', 't');"
+            "INSERT INTO EventConsumerCursor (consumer, last_seq) "
+            "VALUES ('run_event_summary', 1);"
+        )
+
+        class _Conn:
+            def batch_execute(self, statements):
+                with reports:
+                    return [reports.execute(sql, params) for sql, params in statements]
+
+        monkeypatch.setattr(migrations_module, "_read_applied_migrations", lambda: {})
+        monkeypatch.setattr(
+            migrations_module, "_claim_migration", lambda mid, at: "claimed"
+        )
+        monkeypatch.setattr(
+            "javdb.storage.d1_client.make_d1_connection",
+            lambda logical: _FakeD1(logical, _Conn()),
+        )
+        monkeypatch.setattr("javdb.infra.config.storage_backend", lambda: "d1")
+
+        resp = admin_client.post(
+            "/api/migrations/2026_09_21_add_run_event_summary_idempotency/run",
+            json={"dry_run": False, "acknowledge_unrecorded": True},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["statements"] == 4
+        assert _FakeD1.last_logical == "reports"
+        # The cursor-bounded backfill ran: only the consumed prefix is seeded.
+        assert reports.execute(
+            "SELECT consumer, generation, event_seq FROM RunEventSummaryAppliedEvent"
+        ).fetchall() == [("run_event_summary", 0, 1)]
+        # Scoped summary rebuilds aggregate one page's sessions through this index.
+        assert [row[2] for row in reports.execute(
+            "PRAGMA index_info(idx_run_event_summary_applied_session)"
+        )] == ["consumer", "generation", "session_id", "event_type"]
+        reports.close()
+
     def test_short_batch_result_is_not_reported_as_applied(
         self, admin_client, migrations_dir, monkeypatch
     ):
@@ -1612,3 +1665,87 @@ class TestStatementSplitting:
 
         with pytest.raises(ValueError, match="unterminated"):
             _statements("INSERT INTO T VALUES ('oops;")
+
+    def test_config_snapshots_trigger_is_one_executable_statement(self):
+        """The runner must not send a trigger body as incomplete D1 SQL."""
+        from apps.api.routers.migrations import _statements
+
+        sql = Path(
+            "javdb/migrations/d1/2026_09_22_add_config_snapshots.sql"
+        ).read_text()
+
+        statements = _statements(sql)
+
+        assert len(statements) == 3
+        assert statements[-1].startswith("CREATE TRIGGER")
+        assert statements[-1].endswith("END")
+        connection = sqlite3.connect(":memory:")
+        try:
+            for statement in statements:
+                connection.execute(statement)
+        finally:
+            connection.close()
+
+
+class TestShippedMigrationContracts:
+    def test_config_snapshots_migration_resolves_operations_target(self):
+        """Removing its Wrangler header must make the admin runner refuse it."""
+        from apps.api.routers.migrations import _target_logical_db
+
+        sql = Path(
+            "javdb/migrations/d1/2026_09_22_add_config_snapshots.sql"
+        ).read_text()
+
+        assert _target_logical_db(sql) == "operations"
+
+    def test_admin_runner_applies_config_snapshots_to_operations(
+        self, admin_client, monkeypatch
+    ):
+        """A trigger-bearing shipped migration must reach D1 as three whole statements."""
+        import apps.api.routers.migrations as migrations_module
+
+        # FastAPI executes this ordinary ``def`` endpoint in a worker thread.
+        connection = sqlite3.connect(":memory:", check_same_thread=False)
+        monkeypatch.setattr(migrations_module, "_read_applied_migrations", lambda: {})
+        monkeypatch.setattr(
+            migrations_module, "_claim_migration", lambda migration_id, applied_at: "claimed"
+        )
+        monkeypatch.setattr("javdb.infra.config.storage_backend", lambda: "d1")
+        monkeypatch.setattr(
+            "javdb.storage.d1_client.make_d1_connection",
+            lambda logical: _FakeD1(logical, connection),
+        )
+
+        try:
+            response = admin_client.post(
+                "/api/migrations/2026_09_22_add_config_snapshots/run",
+                json={"dry_run": False, "acknowledge_unrecorded": True},
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["statements"] == 3
+            assert _FakeD1.last_logical == "operations"
+            connection.execute(
+                "INSERT INTO ConfigSnapshots "
+                "(job_id, consumer, captured_at, expires_at, status, snapshot_json, digest) "
+                "VALUES ('job', 'api_process', 'now', 1, 'captured', '{}', 'digest')"
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                connection.execute("UPDATE ConfigSnapshots SET digest = 'changed'")
+        finally:
+            connection.close()
+
+
+class TestShippedMigrationHeaders:
+    """The runner resolves a target only from the `wrangler d1 execute
+    javdb-<db>` header and refuses a file without one, so every shipped
+    migration must name exactly one database."""
+
+    @pytest.mark.parametrize(
+        "path",
+        sorted((Path(__file__).resolve().parents[2] / "javdb/migrations/d1").glob("*.sql")),
+        ids=lambda p: p.stem,
+    )
+    def test_shipped_migration_names_exactly_one_target_db(self, path):
+        from apps.api.routers.migrations import _target_logical_db
+
+        assert _target_logical_db(path.read_text()) is not None

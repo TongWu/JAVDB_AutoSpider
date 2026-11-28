@@ -222,6 +222,12 @@ class EngineTask:
     (the session cookie lives on that worker alone).  It excludes the task
     from speculative execution — every other proxy would just hit the login
     wall.  Set by ``ParallelFetchBackend.submit(login_only=True)``.
+
+    ``login_exhausted`` is set by the login coordinator when its login state
+    machine gave up on this task (budget spent, every proxy failed, or the
+    P2-C cooldown is active with no peer logging in).  It is sticky: a later
+    failure of this task is attributed to the failed login.  The parallel
+    ad-hoc index path aborts the run on it (BFR-052).
     """
 
     url: str
@@ -232,6 +238,7 @@ class EngineTask:
     priority: int = 0
     login_verified_after_refresh: bool = False
     login_only: bool = False
+    login_exhausted: bool = False
     _deadline: Optional[float] = field(default=None, repr=False, compare=False)
     _speculative: bool = field(default=False, repr=False, compare=False)
 
@@ -272,6 +279,10 @@ class EngineResult:
 
         if self._ack_callback is not None:
             self._ack_callback(outcome_status, runtime_state_changed)
+
+
+class AllProxiesBannedError(RuntimeError):
+    """Every proxy in ``PROXY_POOL`` is already banned, so no worker can start."""
 
 
 class LoginRequired(Exception):
@@ -426,7 +437,9 @@ class WorkerContext:
 
         if worker._should_prefer_bypass():
             html = worker._fetch_html(url, True)
-            if html:
+            # The bypass service cannot carry our cookie, so its login wall says
+            # nothing about the logged-in worker's session: retry direct (BFR-053).
+            if html and not (is_login_page(html) and worker._holds_login_session()):
                 if is_login_page(html):
                     raise LoginRequired()
                 self._last_used_cf = True
@@ -482,6 +495,8 @@ class WorkerContext:
         html = worker._fetch_html(url, True)
         if html:
             if is_login_page(html):
+                if worker._holds_login_session():
+                    return None  # bypass carries no cookie; not a stale session
                 raise LoginRequired()
             worker._mark_cf_bypass()
             self._last_used_cf = True
@@ -760,12 +775,17 @@ class _EngineWorker(threading.Thread):
     def _fetch_html(self, url: str, use_cf: bool) -> Optional[str]:
         return self._handler.get_page(
             url,
-            use_cookie=self.use_cookie,
+            use_cookie=self.use_cookie or self._holds_login_session(),
             use_proxy=True,
             module_name='spider',
             max_retries=1,
             use_cf_bypass=use_cf,
         )
+
+    def _holds_login_session(self) -> bool:
+        # The logged-in worker must send its cookie explicitly: one adopted from
+        # the DO never passed through this worker's cookie jar (BFR-053).
+        return self._coordinator.logged_in_worker_id == self.worker_id
 
     def _should_shortcircuit_cf(self) -> bool:
         if self._runtime is not None:
@@ -1545,7 +1565,7 @@ class ParallelFetchBackend(FetchBackend):
                 active_configs.append(cfg)
 
         if not active_configs:
-            raise RuntimeError(
+            raise AllProxiesBannedError(
                 "FetchEngine: all proxies are banned, cannot start"
             )
 

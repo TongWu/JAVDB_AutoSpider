@@ -70,7 +70,12 @@ gates to be queued.
 rule drops the movie immediately. Remaining **include/attribute** rules are AND-ed
 (e.g. a tag-include set requires at least one matching tag; a gender rule requires
 the configured condition). The content filter is AND-ed with the existing rating
-filter — neither weakens the other.
+filter — neither weakens the other. Missing data never drops a movie
+(BFR-052): a tag `include` / `regex_include` rule on a page with no parsed tags or
+actors, or a `require_lead` rule whose lead gender cannot be read, is treated as
+satisfied — except on a page that explicitly lists no actors (`no_actor_listing`),
+which still drops. The spider fails the run when at least 10 parsed detail pages
+all lacked such data, since that is a parser regression, not a strict rule.
 
 **D5. Phase 1 dimensions come from the existing parse.** From `MovieDetail`
 (`actors` with name/href/**gender**, `tags`): **actor blacklist** (exclude by

@@ -57,7 +57,9 @@ def harness(monkeypatch):
     monkeypatch.setattr(cs, "write_github_output", lambda *a, **k: None)
     monkeypatch.setattr(
         cs, "read_session_pre_state",
-        lambda sid: SimpleNamespace(write_mode="pending", status="in_progress"),
+        lambda sid: SimpleNamespace(
+            write_mode="pending", status="in_progress", read_failed=False,
+        ),
     )
 
     class _Repo:
@@ -73,7 +75,7 @@ def harness(monkeypatch):
 
     monkeypatch.setattr(cs, "HistoryRepo", lambda *a, **k: _Repo())
 
-    def _transition(sid, status):
+    def _transition(sid, status, **_kwargs):
         if state.transition_raises:
             raise RuntimeError("transition boom")
         return 1
@@ -177,3 +179,29 @@ def test_site_drift_gate_fails_open_on_sentinel_error(harness, monkeypatch):
 
     assert rc == 0
     assert _emitted_types(harness.emit) == ["SessionCommitted"]
+
+
+@pytest.mark.parametrize("hook", ["retry_failed_unstages", "retry_failed_queued"])
+def test_failed_handoff_retry_blocks_drain(harness, monkeypatch, hook):
+    """BFR-052: a failed retry of an uploader hand-off (a rejected magnet it
+    could not unstage, #12, or an AcquisitionOutcome 'queued' row it could not
+    write) must never let the session drain; the commit step fails instead."""
+    def _boom(sid):
+        raise RuntimeError("D1 down")
+
+    monkeypatch.setattr(cs, hook, _boom)
+    drained: list = []
+
+    class _Repo:
+        def pending_session_stats(self, sid):
+            return {"pending_residual_count": 0}
+
+        def commit_session(self, sid):
+            drained.append(sid)
+            return {"residual_cleanup": False, "pending_deleted": 0}
+
+    monkeypatch.setattr(cs, "HistoryRepo", lambda *a, **k: _Repo())
+    rc = cs.main(["--session-id", "S1", "--no-claim-commit"])
+    assert rc == 1
+    assert drained == []
+    assert _emitted_types(harness.emit) == ["SessionFailed"]

@@ -105,7 +105,7 @@ on:
         default: true
         type: boolean
       align_execute_delete:
-        description: 'Alignment: run rclone purge on purge-plan CSV (destructive)'
+        description: 'Alignment: schedule purge of rows whose upgrade qB accepted; daily dedup executor purges once the upgrade completes (destructive; requires align_enqueue_qb)'
         required: false
         default: false
         type: boolean
@@ -388,6 +388,7 @@ jobs:
           VAR_JAVDB_USERNAME: ${{ secrets.JAVDB_USERNAME }}
           VAR_GPT_API_URL: ${{ secrets.GPT_API_URL }}
           VAR_GPT_API_KEY: ${{ secrets.GPT_API_KEY }}
+          VAR_CAPTCHA_MODEL: ${{ vars.CAPTCHA_MODEL || 'qwen-vl-ocr' }}
           VAR_MOVIE_SLEEP: ${{ vars.MOVIE_SLEEP }}
           VAR_LOG_LEVEL: ${{ vars.LOG_LEVEL || 'INFO' }}
           VAR_SPIDER_LOG_FILE: ${{ vars.SPIDER_LOG_FILE || 'logs/spider.log' }}

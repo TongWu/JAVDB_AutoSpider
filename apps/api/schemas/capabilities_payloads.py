@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 from pydantic import BaseModel, Field
+from apps.api.schemas.config_snapshots import RemoteJobReceipt
 
 
 class GhActions(BaseModel):
@@ -64,9 +65,10 @@ class OnboardingTestPayload(BaseModel):
     component: Literal["javdb", "qb", "proxy", "smtp"]
 
 
-class OnboardingTestResponse(BaseModel):
+class OnboardingTestResponse(RemoteJobReceipt):
     component: str
-    ok: bool
+    status: Literal["dispatched", "unavailable"] | None = None
+    ok: bool | None = None
     message: str
     details: dict | None = None
 
@@ -103,7 +105,7 @@ class SessionRollbackPayload(BaseModel):
     include_pending: bool = True
 
 
-class SessionRollbackResponse(BaseModel):
+class SessionRollbackResponse(RemoteJobReceipt):
     session_id: str
     dry_run: bool
     actions: list[dict]
@@ -124,3 +126,12 @@ class SessionCommitResponse(BaseModel):
     session_id: str
     new_state: str
     pending_dropped: int = 0
+
+
+class SessionCommitFailureDetail(BaseModel):
+    code: Literal["commit.failed"]
+    message: str
+
+
+class SessionCommitFailedResponse(BaseModel):
+    error: SessionCommitFailureDetail

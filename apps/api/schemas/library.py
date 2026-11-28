@@ -13,6 +13,7 @@ class AcquisitionSummary(BaseModel):
     completed: int
     stalled: int
     failed: int
+    offloaded: int
     total: int
 
 

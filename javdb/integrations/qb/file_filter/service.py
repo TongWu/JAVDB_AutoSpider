@@ -23,6 +23,7 @@ from javdb.infra.config import cfg
 
 from javdb.integrations.qb.file_filter.options import QbFileFilterOptions
 from javdb.integrations.qb.file_filter.result import QbFileFilterResult
+from javdb.ops.reconcile.service import apply_cleanup_completed as _apply_cleanup_completed
 
 QB_HOST = cfg('QB_HOST', 'your_qbittorrent_ip')
 QB_PORT = cfg('QB_PORT', 'your_qbittorrent_port')
@@ -257,7 +258,8 @@ def get_recent_torrents(session, days=2, category=None, categories=None, use_pro
         use_proxy: Whether to use proxy
 
     Returns:
-        list: List of torrent info dictionaries
+        list | None: torrent info dicts (``[]`` when nothing is recent), or
+        None when the torrent list could not be read (HTTP or transport error)
     """
     info_url = f'{QB_BASE_URL}/api/v2/torrents/info'
     proxies = get_proxies_dict('qbittorrent', use_proxy)
@@ -298,11 +300,11 @@ def get_recent_torrents(session, days=2, category=None, categories=None, use_pro
             return recent_torrents
         else:
             logger.warning(f"Failed to get torrent list: {response.status_code}")
-            return []
+            return None
 
     except requests.RequestException as e:
         logger.error(f"Error getting torrent list: {e}")
-        return []
+        return None
 
 
 def get_torrent_files(session, torrent_hash, use_proxy=False):
@@ -545,6 +547,7 @@ def filter_small_files(
 
         # Find files to filter (smaller than threshold)
         files_to_filter = []
+        torrent_kept = 0
         for idx, file_info in enumerate(files):
             file_size = file_info.get('size', 0)
             file_name = file_info.get('name', f'file_{idx}')
@@ -561,6 +564,14 @@ def filter_small_files(
                 })
             elif current_priority > 0:
                 stats['files_kept'] += 1
+                torrent_kept += 1
+
+        if files_to_filter and torrent_kept == 0:
+            # Deselecting everything would leave nothing to download (e.g. split
+            # RAR parts), so qB would "complete" an empty torrent.
+            logger.warning(f"  Every wanted file in {torrent_name} is below {min_size_mb} MB; "
+                           f"leaving it untouched so it still downloads")
+            continue
 
         if files_to_filter:
             filtered_size = sum(f['size'] for f in files_to_filter)
@@ -707,6 +718,8 @@ def run_file_filter_api(
             categories=categories,
             use_proxy=use_proxy,
         )
+        if torrents is None:
+            raise RuntimeError("Failed to read the qBittorrent torrent list")
 
         if not torrents:
             return {
@@ -814,12 +827,18 @@ def run_file_filter_cli(options: QbFileFilterOptions) -> QbFileFilterResult:
                 f"Running completed-torrent cleanup for categories {cleanup_categories} "
                 f"(remove torrent entry, keep files on disk)..."
             )
-            cleanup_completed_torrents(
+            cleanup_stats = cleanup_completed_torrents(
                 session,
                 cleanup_categories,
                 dry_run=options.dry_run,
                 use_proxy=proxy_override,
             )
+            if not options.dry_run:
+                try:
+                    _apply_cleanup_completed(cleanup_stats)
+                except Exception:
+                    logger.warning("Failed to record completed torrents in AcquisitionOutcome",
+                                   exc_info=True)
 
         # Get recent torrents
         torrents = get_recent_torrents(
@@ -829,6 +848,9 @@ def run_file_filter_cli(options: QbFileFilterOptions) -> QbFileFilterResult:
             categories=categories_list,
             use_proxy=proxy_override
         )
+        if torrents is None:
+            logger.error("Could not read the qBittorrent torrent list; nothing was filtered.")
+            return QbFileFilterResult(errors=1)
 
         if not torrents:
             logger.info("No recent torrents found to process.")

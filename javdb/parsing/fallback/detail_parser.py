@@ -221,7 +221,9 @@ def _parse_magnets(soup: BeautifulSoup) -> tuple:
         return [], False
 
     magnets = []
-    for item in magnets_content.find_all('div', class_=re.compile(r'item columns is-desktop')):
+    # Match the 'item' class token: the 2026-11 redesign dropped
+    # 'columns is-desktop' (now <div class="item " data-files=...>).
+    for item in magnets_content.find_all('div', class_='item'):
         magnet_name_div = item.find('div', class_='magnet-name')
         if not magnet_name_div:
             continue
@@ -231,6 +233,9 @@ def _parse_magnets(soup: BeautifulSoup) -> tuple:
             continue
 
         magnet_href = magnet_a.get('href', '')
+        if not magnet_href.startswith('magnet:'):
+            # The list also carries ed2k:// rows (2026-11); qBittorrent can't add them.
+            continue
         name_span = magnet_a.find('span', class_='name')
         name = name_span.get_text(strip=True) if name_span else ''
 
@@ -246,6 +251,8 @@ def _parse_magnets(soup: BeautifulSoup) -> tuple:
             fc_match = re.search(r'(\d+)\s*(?:個文件|files?)', meta_text)
             if fc_match:
                 file_count = int(fc_match.group(1))
+        if not file_count and str(item.get('data-files', '')).isdigit():
+            file_count = int(item['data-files'])  # redesign moved the count here
 
         # Timestamp
         timestamp = ''

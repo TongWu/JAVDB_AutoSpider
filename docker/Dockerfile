@@ -66,8 +66,8 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 # non-root).  Use ``docker exec -u spider ...`` for interactive debugging.
 RUN useradd -m -u 10001 -s /bin/bash spider
 
-# Create necessary directories (will be mounted from host)
-RUN mkdir -p /app/logs /app/"Ad Hoc" /app/"Daily Report" \
+# Create necessary directories (the reports root is normally bind-mounted)
+RUN mkdir -p /app/logs /app/reports \
     && chown -R spider:spider /app \
     && touch /var/log/cron.log \
     && chmod 0622 /var/log/cron.log

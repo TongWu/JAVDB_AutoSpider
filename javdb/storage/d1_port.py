@@ -37,7 +37,7 @@ from javdb.storage.d1_client import (
     _matches_keyword,
     _params_for_d1_json,
 )
-from javdb.storage.d1_circuit_breaker import aggregate_metrics, get_circuit_breaker
+from javdb.storage.d1_circuit_breaker import aggregate_metrics, get_circuit_breaker, observe_circuit_breaker
 from javdb.storage.d1_recovery import (
     RecoveryEvent,
     append_event,
@@ -59,6 +59,8 @@ class D1PortConfig:
     max_retries: int
     retry_base_sec: float
     retry_max_sleep_sec: float
+    breaker_fail_fast: bool = False
+    breaker_observe_only: bool = False
 
 
 def d1_summary_path(reports_dir: str | None = None) -> Path:
@@ -231,6 +233,7 @@ class D1AccessPort:
         statements: Sequence[tuple[str, Sequence[Any]]],
         *,
         policy=None,
+        atomic: bool = False,
     ) -> list[D1Cursor]:
         body_statements = [
             {"sql": sql, "params": _params_for_d1_json(params)}
@@ -240,7 +243,12 @@ class D1AccessPort:
             return []
 
         cursors: list[D1Cursor] = []
-        for chunk in self._split(body_statements, self._config.batch_limit):
+        # An atomic caller requires one request, including when the general
+        # throughput limit is smaller than this transaction. Never split it.
+        chunks = [body_statements] if atomic else self._split(
+            body_statements, self._config.batch_limit,
+        )
+        for chunk in chunks:
             cursors.extend(self._post_with_retry({"batch": chunk}))
             self._record_batch_metrics(len(chunk))
         if any(self._is_schema_mutation(sql) for sql, _params in statements):
@@ -410,25 +418,32 @@ class D1AccessPort:
                 logger.warning("Failed to close D1 port session", exc_info=True)
 
     def _post_with_retry(self, body: dict[str, Any]) -> list[D1Cursor]:
-        breaker = get_circuit_breaker(self._url)  # one breaker per D1 database
+        breaker = None if self._config.breaker_observe_only else get_circuit_breaker(self._url)
         last_exc: D1TransientError | None = None
         attempts = max(1, self._config.max_retries)
         for attempt in range(attempts):
             # Pause here if the breaker is OPEN; raise D1CircuitOpenError if the
             # outage outlasts the bounded max-open window (ADR-056 D4).
-            breaker.acquire(self._probe_d1)
+            if breaker is None:
+                observe_circuit_breaker(self._url)
+            else:
+                breaker.acquire(self._probe_d1, wait=not self._config.breaker_fail_fast)
             try:
                 result = self._post(body)
-                breaker.record_success()
+                if breaker is not None:
+                    breaker.record_success()
                 if attempt > 0:
                     self._summary["retry_successes"] += 1
+                    for cursor in result:
+                        cursor.response_retried = True
                 return result
             except D1PermanentError:
                 self._summary["permanent_errors"] += 1
                 raise
             except D1TransientError as exc:
                 self._summary["transient_errors"] += 1
-                breaker.record_failure()
+                if breaker is not None:
+                    breaker.record_failure()
                 last_exc = exc
                 if attempt >= attempts - 1:
                     break

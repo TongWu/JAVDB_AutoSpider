@@ -660,12 +660,12 @@ class ProxyCoordinatorClient(BaseDOClient):
         snap = self.get_proxy_health(proxy_id)
         return snap.score if snap is not None else None
 
-    def health_check(self) -> bool:
-        """Return ``True`` if ``GET /health`` returns 200, else ``False``.
+    def _probe_health(self) -> bool:
+        """One ``GET /health`` attempt: ``True`` iff it returns 200.
 
-        Used at startup to log a clear ERROR when the coordinator URL is
-        misconfigured, before any request takes the cost of a fail-open.
-        Never raises.
+        Used at startup (via the retrying :meth:`health_check`) to log a
+        clear ERROR when the coordinator URL is misconfigured, before any
+        request takes the cost of a fail-open. Never raises.
         """
         try:
             resp = self._session.get(f"{self._base_url}/health", timeout=self._timeout)

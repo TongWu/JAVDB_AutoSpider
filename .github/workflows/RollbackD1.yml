@@ -1,7 +1,7 @@
 name: Rollback D1 Session
 
 # Manual D1 / SQLite rollback for an in-progress (or failed) workflow run.
-# See docs/D1_ROLLBACK.md for the X3 hybrid strategy and SOP.
+# See docs/handbook/en/ops/d1-rollback.md for the dispatch rules and SOP.
 #
 # Defaults to --dry-run so an operator can inspect the planned changes before
 # committing. Flip `dry_run=false` once the diff looks correct.
@@ -18,12 +18,12 @@ on:
         default: ''
         type: string
       run_id:
-        description: 'GitHub run id of the failed pipeline (for audit trail).'
+        description: 'GitHub run id of the failed pipeline; primary lookup key for its sessions.'
         required: false
         default: ''
         type: string
       attempt:
-        description: 'GitHub run attempt of the failed pipeline (for audit trail).'
+        description: 'GitHub run attempt of the failed pipeline; narrows the run_id lookup.'
         required: false
         default: ''
         type: string
@@ -76,7 +76,7 @@ on:
         default: ''
         type: string
 
-# Serialize rollback runs so we don't have two operators clobbering audit
+# Serialize rollback runs so we don't have two operators clobbering session
 # state simultaneously.
 concurrency:
   group: rollback-d1
@@ -193,6 +193,7 @@ jobs:
           VAR_JAVDB_USERNAME: ${{ secrets.JAVDB_USERNAME }}
           VAR_GPT_API_URL: ${{ secrets.GPT_API_URL }}
           VAR_GPT_API_KEY: ${{ secrets.GPT_API_KEY }}
+          VAR_CAPTCHA_MODEL: ${{ vars.CAPTCHA_MODEL || 'qwen-vl-ocr' }}
           VAR_MOVIE_SLEEP: ${{ vars.MOVIE_SLEEP }}
           VAR_LOG_LEVEL: ${{ vars.LOG_LEVEL || 'INFO' }}
           VAR_SPIDER_LOG_FILE: ${{ vars.SPIDER_LOG_FILE || 'logs/spider.log' }}

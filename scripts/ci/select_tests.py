@@ -35,6 +35,7 @@ PYTHON_SOURCE_ROOTS = (
 )
 TOP_LEVEL_PYTHON_FILES = ("pipeline.py", "compat.py")
 TEST_ROOTS = ("tests",)
+DEDICATED_TEST_PREFIXES = ("tests/native/",)
 IGNORED_PARTS = {
     ".git",
     ".pytest_cache",
@@ -49,9 +50,8 @@ SOURCE_CHANGE_LIMIT = 20
 SELECTED_TEST_RATIO_LIMIT = 0.50
 
 FORCE_FULL_GLOBS = (
-    ".github/actions/install-rust-wheel/**",
-    ".github/actions/setup-python-env/**",
-    ".github/workflows/unit-tests.yml",
+    ".github/actions/**",
+    ".github/workflows/**",
     "compat.py",
     "html/**",
     "pytest.ini",
@@ -62,13 +62,10 @@ FORCE_FULL_GLOBS = (
 )
 
 # Contract guards that must run on every selective build, regardless of impact
-# analysis — their whole purpose is to catch drift the selector would otherwise
-# skip. The ADR-018 query-builder golden is the motivating case: a SQL-only edit
-# to a covered builder (history/sessions filter builders) is classified
-# "string-literal-only" and pruned from impact analysis (see
-# `is_docstring_only_change`) — which is exactly the drift the golden guards. So
-# it cannot rely on impact selection and is force-selected here. (Cheap: a
-# sub-second, DB-free string comparison.) In full-python runs it runs anyway.
+# analysis. The ADR-018 query-builder golden is a cheap, DB-free contract check
+# for the query-builder surface, so it remains protected independently of the
+# path-specific tests selected for a given change. In full-python runs it runs
+# with the rest of the suite.
 ALWAYS_RUN_TESTS = (
     "tests/unit/test_query_contract_golden.py",
     # .gitattributes is not a Python source, so impact selection cannot see
@@ -95,6 +92,7 @@ RUST_REQUIRED_TEST_FILES = frozenset({
     "tests/unit/test_proxy_pool.py",
     "tests/unit/test_proxy_ban_manager.py",
     "tests/unit/test_sleep_with_coordinator.py",
+    "tests/unit/test_rust_utf8_prefix_safety.py",
     # Asserts the Rust extension is active (parity vs the Rust scan primitives),
     # so it must trigger the wheel build even when only Python rclone files change.
     "tests/unit/test_rclone_scan_parity.py",
@@ -156,10 +154,18 @@ IMPACT_RULES = (
         ),
     ),
     ImpactRule(
+        "parser-fixture-corpus",
+        (
+            "tests/fixtures/parser/**",
+        ),
+        (
+            "tests/unit/test_native_parser_corpus_runner.py",
+        ),
+    ),
+    ImpactRule(
         "db-d1-rollback",
         (
             "apps/cli/db/cleanup_stale_in_progress.py",
-            "apps/cli/db/cleanup_stale_session_audits.py",
             "apps/cli/db/commit_session.py",
             "apps/cli/db/rollback.py",
             "apps/cli/db/sync_d1_to_sqlite.py",
@@ -173,7 +179,6 @@ IMPACT_RULES = (
         ),
         (
             "tests/unit/test_cleanup_stale_in_progress.py",
-            "tests/unit/test_cleanup_stale_session_audits.py",
             "tests/unit/test_d1_dual.py",
             "tests/unit/test_db.py",
             "tests/unit/test_db_write_kill_switch.py",
@@ -355,24 +360,45 @@ class Selection:
         }
 
 
-class _StringConstantStripper(ast.NodeTransformer):
-    """Replace every string Constant in an AST with a stable sentinel.
+class _DocstringStripper(ast.NodeTransformer):
+    """Remove only Python docstrings from an AST.
 
-    Used by :func:`is_docstring_only_change` so two ASTs that differ only
-    in their string literals (docstrings, ``prog=`` names, usage examples,
-    error messages, SQL/URL constants, …) hash to the same signature.
+    Runtime strings such as status values, SQL, regular expressions, URLs,
+    and configuration keys are deliberately preserved: changing one can alter
+    behavior and must participate in impact selection.
     """
 
-    SENTINEL = "__STRIPPED_STR__"
-
-    def visit_Constant(self, node: ast.Constant) -> ast.AST:
-        if isinstance(node.value, str):
-            return ast.Constant(value=self.SENTINEL)
+    @staticmethod
+    def _strip_body_docstring(node: ast.AST) -> ast.AST:
+        body = node.body  # type: ignore[attr-defined]
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            node.body = body[1:]  # type: ignore[attr-defined]
         return node
+
+    def visit_Module(self, node: ast.Module) -> ast.AST:
+        self.generic_visit(node)
+        return self._strip_body_docstring(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        self.generic_visit(node)
+        return self._strip_body_docstring(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        self.generic_visit(node)
+        return self._strip_body_docstring(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        self.generic_visit(node)
+        return self._strip_body_docstring(node)
 
 
 def _ast_signature(source: str) -> str | None:
-    """Return ``ast.dump`` of *source* with all string literals normalised.
+    """Return ``ast.dump`` of *source* with docstrings removed.
 
     Returns ``None`` on parse failure; callers treat that as a real change.
     """
@@ -381,26 +407,24 @@ def _ast_signature(source: str) -> str | None:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return None
-    stripped = _StringConstantStripper().visit(tree)
+    stripped = _DocstringStripper().visit(tree)
     ast.fix_missing_locations(stripped)
     return ast.dump(stripped, include_attributes=False)
 
 
 def is_docstring_only_change(path: str, base: str, repo_root: Path) -> bool:
     """Return True if the diff of *path* between *base* and the working tree
-    only touches string literals (docstrings, ``prog=`` strings, usage
-    examples, error messages, SQL/URL constants).
+    only touches module, class, or function docstrings.
 
     Conservatively returns False when:
 
     * *path* is not a Python source file outside ``tests/``;
     * *path* was newly added or deleted in this diff;
     * either side fails to parse;
-    * the AST differs anywhere outside string Constant values.
+    * the AST differs anywhere outside a docstring expression.
 
-    The intent is to keep "rename in docstrings", "fix --help text", or
-    "translate error message" commits below :data:`SOURCE_CHANGE_LIMIT`
-    so they don't trigger a full test run.
+    The intent is to keep documentation-only commits below
+    :data:`SOURCE_CHANGE_LIMIT` so they don't trigger a full test run.
     """
 
     if not path.endswith(".py") or path.startswith("tests/"):
@@ -456,7 +480,12 @@ def is_zero_sha(value: str | None) -> bool:
 
 def is_test_file(path: str) -> bool:
     name = Path(path).name
-    return path.startswith("tests/") and name.startswith("test_") and name.endswith(".py")
+    return (
+        path.startswith("tests/")
+        and not path.startswith(DEDICATED_TEST_PREFIXES)
+        and name.startswith("test_")
+        and name.endswith(".py")
+    )
 
 
 def iter_python_files(repo_root: Path) -> list[Path]:
@@ -464,7 +493,12 @@ def iter_python_files(repo_root: Path) -> list[Path]:
     for root in PYTHON_SOURCE_ROOTS + TEST_ROOTS:
         base = repo_root / root
         if base.exists():
-            files.extend(path for path in base.rglob("*.py") if not is_ignored(path.relative_to(repo_root)))
+            files.extend(
+                path
+                for path in base.rglob("*.py")
+                if not is_ignored(path.relative_to(repo_root))
+                and not relpath(path, repo_root).startswith(DEDICATED_TEST_PREFIXES)
+            )
     for file_name in TOP_LEVEL_PYTHON_FILES:
         path = repo_root / file_name
         if path.exists():
@@ -476,7 +510,12 @@ def iter_test_files(repo_root: Path) -> list[Path]:
     tests_root = repo_root / "tests"
     if not tests_root.exists():
         return []
-    return sorted(path for path in tests_root.rglob("test_*.py") if not is_ignored(path.relative_to(repo_root)))
+    return sorted(
+        path
+        for path in tests_root.rglob("test_*.py")
+        if not is_ignored(path.relative_to(repo_root))
+        and not relpath(path, repo_root).startswith(DEDICATED_TEST_PREFIXES)
+    )
 
 
 def module_name_for_path(path: Path, repo_root: Path) -> str:
@@ -645,9 +684,9 @@ def select_for_changed_files(
 ) -> Selection:
     changed_all = sorted({normalize_changed_file(path) for path in changed_files if normalize_changed_file(path)})
 
-    # When a git base is available, classify "docstring/string-literal-only"
-    # Python source changes and exclude them from the impact analysis. They
-    # still surface in `changed_files` for reporting.
+    # When a git base is available, classify docstring-only Python source
+    # changes and exclude them from impact analysis. They still surface in
+    # `changed_files` for reporting.
     docstring_only: list[str] = []
     if base:
         for path in changed_all:
@@ -666,7 +705,7 @@ def select_for_changed_files(
         sample = ", ".join(docstring_only[:3])
         suffix = f" (+{len(docstring_only) - 3} more)" if len(docstring_only) > 3 else ""
         reason.append(
-            f"{len(docstring_only)} file(s) classified as docstring/string-literal-only "
+            f"{len(docstring_only)} file(s) classified as docstring-only "
             f"and excluded from impact analysis: {sample}{suffix}"
         )
 
@@ -750,10 +789,9 @@ def select_for_changed_files(
                 selected_tests.update(tests)
                 reason.append(f"{rule.name} impact rule added {len(tests)} test file(s)")
 
-    # Force-select contract guards (ADR-018): they must run even when impact
-    # analysis would skip them (e.g. a SQL-only builder edit pruned as a
-    # string-literal-only change). Only matters in selective mode — a
-    # run_full_python build clears selected_targets and runs everything anyway.
+    # Force-select low-cost contract guards (ADR-018) on every selective run.
+    # A full-Python run clears selected_targets and runs these tests with the
+    # rest of the suite instead.
     for path in ALWAYS_RUN_TESTS:
         if path not in selected_tests and (repo_root / path).exists():
             selected_tests.add(path)

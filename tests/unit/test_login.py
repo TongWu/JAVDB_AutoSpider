@@ -67,13 +67,38 @@ class TestCaptchaConfigDefaults:
         assert login_mod.LOGIN_MAX_RETRIES >= 8
 
 
+class TestCaptchaThinkingParam:
+    """Qwen3.x think by default; only qwen3* models get the opt-out param."""
+
+    def _payload(self, monkeypatch, model):
+        monkeypatch.setattr(login_mod, "GPT_API_AVAILABLE", True)
+        monkeypatch.setattr(login_mod, "CAPTCHA_MODEL", model)
+        sent = {}
+
+        def fake_post(url, headers, data, timeout, proxies):
+            import json as _json
+            sent.update(_json.loads(data))
+            return MagicMock(status_code=500, text="")
+
+        monkeypatch.setattr(login_mod.requests, "post", fake_post)
+        login_mod.solve_captcha_with_ai(b"\x89PNG....")
+        return sent
+
+    def test_qwen_model_disables_thinking(self, monkeypatch):
+        assert self._payload(monkeypatch, "qwen3.5-flash")["enable_thinking"] is False
+
+    @pytest.mark.parametrize("model", ["gpt-4o", "qwen-vl-ocr"])
+    def test_other_models_do_not_get_the_param(self, monkeypatch, model):
+        assert "enable_thinking" not in self._payload(monkeypatch, model)
+
+
 class TestLoginWithRetryDefault:
     """login_with_retry(max_retries=None) falls back to LOGIN_MAX_RETRIES."""
 
     def test_none_uses_config_default(self, monkeypatch):
         calls = {"n": 0}
 
-        def fake_login(u, p, proxies=None):
+        def fake_login(u, p, proxies=None, **_):
             calls["n"] += 1
             return False, None, "captcha error"
 
@@ -88,7 +113,7 @@ class TestLoginWithRetryDefault:
     def test_explicit_overrides_default(self, monkeypatch):
         calls = {"n": 0}
 
-        def fake_login(u, p, proxies=None):
+        def fake_login(u, p, proxies=None, **_):
             calls["n"] += 1
             return False, None, "captcha error"
 
@@ -98,6 +123,103 @@ class TestLoginWithRetryDefault:
 
         login_mod.login_with_retry("u", "p", max_retries=3)
         assert calls["n"] == 3
+
+
+# Trimmed from JavDB's 2026-11 /login auth panel: the captcha <img> has no
+# src (JS fills it from data-auth-captcha-url-value) and the form posts JSON
+# to /auth/signin.
+AUTH_PANEL_HTML = '''
+<div class="auth-panel is-page" data-controller="auth"
+  data-auth-captcha-url-value="/rucaptcha/">
+  <form class="auth-view" method="post" action="/auth/signin" data-auth-view="signin">
+    <input class="input" name="_rucaptcha" type="text" maxlength="5" />
+    <img class="auth-captcha-image" alt="圖形驗證碼" data-auth-target="captchaImage">
+  </form>
+</div>
+'''
+
+
+class _JsonResponse:
+    def __init__(self, payload, status_code=422, content_type='application/json; charset=utf-8'):
+        self._payload = payload
+        self.status_code = status_code
+        self.headers = {'content-type': content_type}
+
+    def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+class TestAuthPanelParsing:
+    """find_captcha_url / find_signin_action against the 2026-11 login page."""
+
+    @pytest.fixture(autouse=True)
+    def _base_url(self, monkeypatch):
+        monkeypatch.setattr(login_mod, "BASE_URL", "https://javdb.com")
+
+    def test_captcha_url_built_from_data_attribute_when_img_has_no_src(self):
+        url = login_mod.find_captcha_url(BeautifulSoup(AUTH_PANEL_HTML, 'html.parser'))
+        assert re.fullmatch(r"https://javdb\.com/rucaptcha/\?t=\d{13}", url)
+
+    def test_captcha_url_prefers_explicit_src(self):
+        html = AUTH_PANEL_HTML.replace('data-auth-target="captchaImage"',
+                                       'src="/rucaptcha/?t=1"')
+        url = login_mod.find_captcha_url(BeautifulSoup(html, 'html.parser'))
+        assert url == "https://javdb.com/rucaptcha/?t=1"
+
+    def test_no_captcha_input_means_no_captcha(self):
+        assert login_mod.find_captcha_url(BeautifulSoup('<form></form>', 'html.parser')) is None
+
+    def test_signin_action_read_from_form(self):
+        html = AUTH_PANEL_HTML.replace('/auth/signin', '/auth/v2/signin')
+        assert login_mod.find_signin_action(BeautifulSoup(html, 'html.parser')) == '/auth/v2/signin'
+
+    def test_signin_action_falls_back(self):
+        assert login_mod.find_signin_action(BeautifulSoup('<div></div>', 'html.parser')) == '/auth/signin'
+
+
+class TestParseSigninResponse:
+    """parse_signin_response maps the /auth/signin JSON reply."""
+
+    def test_ok_true_is_success(self):
+        assert login_mod.parse_signin_response(
+            _JsonResponse({"ok": True, "redirect_to": "/"}, status_code=200)) == (True, "Login successful")
+
+    def test_captcha_error_is_retryable(self):
+        ok, msg = login_mod.parse_signin_response(
+            _JsonResponse({"ok": False, "errors": {"captcha": "驗證碼錯誤，請重新輸入"}}))
+        assert ok is False
+        # login_with_retry keys its captcha retry on this keyword.
+        assert 'captcha' in msg.lower()
+
+    def test_credential_error_is_not_a_captcha_error(self):
+        ok, msg = login_mod.parse_signin_response(
+            _JsonResponse({"ok": False, "errors": {"base": "錯誤的用戶名或密碼"}}))
+        assert ok is False
+        assert 'captcha' not in msg.lower()
+        assert "錯誤的用戶名或密碼" in msg
+
+    def test_html_body_returns_none(self):
+        assert login_mod.parse_signin_response(
+            _JsonResponse(ValueError("not json"), status_code=200, content_type='text/html')) is None
+
+    def test_json_body_parsed_despite_wrong_content_type(self):
+        assert login_mod.parse_signin_response(
+            _JsonResponse({"ok": True}, status_code=200, content_type='text/html')) == (True, "Login successful")
+
+    def test_ok_true_on_non_2xx_is_not_success(self):
+        assert login_mod.parse_signin_response(_JsonResponse({"ok": True}, status_code=500)) is None
+
+    @pytest.mark.parametrize("errors", [["invalid"], "captcha expired"])
+    def test_non_dict_errors_returns_none(self, errors):
+        assert login_mod.parse_signin_response(_JsonResponse({"ok": False, "errors": errors})) is None
+
+    def test_json_without_ok_flag_returns_none(self):
+        assert login_mod.parse_signin_response(_JsonResponse({"message": "x"})) is None
+
+    def test_invalid_json_returns_none(self):
+        assert login_mod.parse_signin_response(_JsonResponse(ValueError("bad"))) is None
 
 
 class TestExtractCsrfToken:

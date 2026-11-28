@@ -36,8 +36,11 @@ So `https://javdb.com/?page=1` is requested as
 
 > **Not request mirroring.** Upstream CloudflareBypassForScraping v2 also offers
 > a request-mirroring mode — gated on an `x-hostname` header — plus a
-> `/cookies?url=` endpoint. This repo uses `/html?url=` only, and never sends
-> `x-hostname`. Setting that header would switch the service into mirroring mode
+> `/cookies?url=` endpoint. This repo fetches pages through `/html?url=` and never sends
+> `x-hostname`. The login uses `/cookies?url=` in one place: when Cloudflare
+> challenges the signin POST, it takes `cf_clearance` and the service's User-Agent
+> from the proxy's bypass service and retries the login once.
+> Setting `x-hostname` would switch the service into mirroring mode
 > and make it forward the literal path `/html?url=...` to the target host.
 
 ### Network Topology
@@ -66,18 +69,67 @@ When using proxy pool, the CF bypass URL automatically adjusts to the current pr
 
 ### 1. Install CloudflareBypassForScraping
 
+Run the Docker image pinned by digest. This is what this project's x86 hosts run
+(upstream commit `bcdf2fc`, pre-v3.0, browser Chrome 146). The digest is a
+`linux/amd64` image only:
+
+```bash
+docker pull ghcr.io/sarperavci/cloudflarebypassforscraping@sha256:0e679c1c0f6ac3209d233c2b7e99737f39a137987171b5bf30b15ef53a01ce33
+```
+
+> **Pin the version.** Run the service from an image digest, never `:latest`.
+> Upstream's v3.0 (2026-10-25) changed the engine and its defaults, and
+> `:latest` now points to it.
+>
+> The spider's TLS impersonation and browser headers
+> (`curl_cffi_impersonate` and `BROWSER_HEADERS` in `javdb/infra/request.py`)
+> match the service's browser, currently Chrome 146 on Windows. A
+> `cf_clearance` minted by the service is only honoured with the same
+> User-Agent and fingerprint, so update both sides together.
+
+Upstream publishes no `linux/arm64` image of this version. On an ARM64 host,
+build the image yourself from the pinned commit and use the `cfbypass:bcdf2fc`
+tag in place of the digest:
+
 ```bash
 git clone https://github.com/sarperavci/CloudflareBypassForScraping.git
 cd CloudflareBypassForScraping
-pip install -r requirements.txt
+git checkout bcdf2fc06ccc7b05e6ae27e29d8ff18e34e4dac3
+# cloakbrowser 0.7.0+ needs a license key at every launch; 0.6.5 fetches Chrome 146 without one
+sed -i 's/^cloakbrowser$/cloakbrowser==0.6.5/' server_requirements.txt
+docker build -t cfbypass:bcdf2fc .
 ```
+
+The other dependencies stay unpinned, so before relying on the image, check that
+the `user_agent` returned by `/cookies?url=` still names Chrome 146.
+
+A source install (`git checkout bcdf2fc06ccc7b05e6ae27e29d8ff18e34e4dac3`, then
+`pip install -r server_requirements.txt`) is not reproducible. That file leaves
+every dependency unpinned, including `cloakbrowser`, which ships the browser, so
+a fresh install pulls a different Chrome. It also needs Python 3.12+ and Xvfb.
+Prefer the image.
 
 ### 2. Start the Service
 
 ```bash
-python app.py              # Default port 8000
-python app.py --port 8000  # Explicit port
+docker run -d --name cfbypass --restart unless-stopped \
+  -p 127.0.0.1:8000:8000 \
+  --entrypoint sh ghcr.io/sarperavci/cloudflarebypassforscraping@sha256:0e679c1c0f6ac3209d233c2b7e99737f39a137987171b5bf30b15ef53a01ce33 \
+  -c 'rm -f /tmp/.X99-lock /tmp/.X11-unix/X99; exec /app/docker-entrypoint.sh'
 ```
+
+The `rm` clears a stale Xvfb lock that a container restarted in place can keep;
+without it the service answers every request with HTTP 500 (see
+[Troubleshooting](#troubleshooting)). Bind to `127.0.0.1` with
+`CF_BYPASS_VIA_PROXY=True`; publish `8000:8000` on the public interface only
+with `CF_BYPASS_VIA_PROXY=False`.
+
+The service has no authentication: anyone who reaches the port can use it, and
+`POST /cache/clear` forces it to solve every challenge again. When you publish
+the port, allow only the spider runners' egress IPs in the firewall or security
+group. If you cannot, use `CF_BYPASS_VIA_PROXY=True` with the loopback binding
+instead (see
+[Keeping the bypass service off the public internet](#keeping-the-bypass-service-off-the-public-internet-cf_bypass_via_proxy)).
 
 ### 3. Configure Spider
 
@@ -188,13 +240,19 @@ bypass service to `127.0.0.1` only and remove it from the public internet.
 
 **Requirement:** the proxy software must allow forwarding to `127.0.0.1`.
 Clash/mihomo permit this by default. Squid blocks loopback via its built-in
-`http_access deny to_localhost` rule — add `http_access allow to_localhost`
-above that deny line (or remove the deny) so the proxy can reach the bypass
-service:
+`http_access deny to_localhost` rule — keep that deny and add the scoped allow
+rule below above it, so the proxy can reach the bypass service and nothing else
+on loopback. The bypass service is then exactly as private as the proxy: anyone
+allowed to use the proxy can reach it, so keep the proxy itself restricted to
+the runners (source-IP ACL or proxy authentication):
 
 ```squid
-# squid.conf — allow forwarding to the loopback-bound bypass service
-http_access allow to_localhost
+# squid.conf — above "http_access deny to_localhost". Squid stops at the first
+# match, so the source and port conditions must sit in this same allow rule.
+acl runners src 203.0.113.0/24    # the runners' egress IPs
+acl cf_bypass_port port 8000      # CF_BYPASS_SERVICE_PORT (or this proxy's CF_BYPASS_PORT_MAP entry)
+acl cf_bypass_dst dst 127.0.0.1/32 # the bypass service only, not all of 127.0.0.0/8
+http_access allow runners cf_bypass_dst cf_bypass_port
 ```
 
 ### Per-proxy port overrides (`CF_BYPASS_PORT_MAP`)
@@ -308,3 +366,8 @@ curl -x http://proxy_ip:7890 "http://127.0.0.1:8000/html?url=https%3A%2F%2Fjavdb
 
 - Or run `python3 -m apps.cli.ops.cf_bypass_probe --proxy <name> --verbose`,
   which resolves the topology and the per-proxy port itself
+
+**Bypass returns `{"detail":"Failed to bypass Cloudflare protection"}` (HTTP 500) on every request:**
+- If the service log says `Missing X server or $DISPLAY`, the image's virtual display (Xvfb) did not start. A container restarted in place can keep a stale display lock file that blocks Xvfb.
+- Recreate the container, or delete the stale lock before the entrypoint runs.
+- Leftover browser-driver processes from earlier failures are cleared by the recreate.

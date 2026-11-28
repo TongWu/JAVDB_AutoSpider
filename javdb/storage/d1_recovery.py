@@ -9,13 +9,27 @@ from __future__ import annotations
 import json
 import os
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from javdb.infra.logging import get_logger
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
 
 from javdb.storage.d1_client import D1PermanentError, D1TransientError
+
+try:  # POSIX advisory file locks.
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - exercised by Windows import control.
+    _fcntl = None
+
+try:  # Windows byte-range file locks.
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - exercised by POSIX hosts.
+    _msvcrt = None
+
+# Windows cannot open a directory to fsync a created or replaced name.
+_DIRECTORY_FSYNC_SUPPORTED = os.name != "nt"
 
 logger = get_logger(__name__)
 
@@ -27,6 +41,64 @@ RECOVERY_STATES = frozenset(
 PENDING_STATES = frozenset({"queued", "attempting"})
 BLOCKING_STATES = frozenset({"dead_lettered"})
 COMPACTED_STATES = frozenset({"replayed", "abandoned"})
+
+
+@contextmanager
+def _outbox_lock(path: PathLike, *, blocking: bool = True) -> Iterator[None]:
+    """Serialize appends and compaction for one outbox across processes.
+
+    The sidecar is intentionally not the JSONL itself: compaction replaces the
+    active pathname, whereas this lock must remain attached to a stable inode.
+    """
+    outbox = Path(path)
+    outbox.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = outbox.with_name(f"{outbox.name}.lock")
+    with lock_path.open("a+b") as lock_file:
+        if _fcntl is not None:
+            flags = _fcntl.LOCK_EX | (_fcntl.LOCK_NB if not blocking else 0)
+            _fcntl.flock(lock_file.fileno(), flags)
+
+            def release() -> None:
+                _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_UN)
+
+        elif _msvcrt is not None:
+            lock_file.seek(0, os.SEEK_END)
+            if lock_file.tell() == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            mode = _msvcrt.LK_LOCK if blocking else _msvcrt.LK_NBLCK
+            _msvcrt.locking(lock_file.fileno(), mode, 1)
+
+            def release() -> None:
+                lock_file.seek(0)
+                _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_UNLCK, 1)
+
+        else:
+            raise RuntimeError(
+                "No interprocess lock backend is available; refusing recovery journal write."
+            )
+        try:
+            yield
+        finally:
+            release()
+
+
+def _flush_and_sync(file_handle: Any) -> None:
+    """Make a completed journal write durable before its caller returns."""
+    file_handle.flush()
+    os.fsync(file_handle.fileno())
+
+
+def _sync_directory(path: Path) -> None:
+    """Persist a created/replaced journal name on supported POSIX filesystems."""
+    if not _DIRECTORY_FSYNC_SUPPORTED:
+        return
+    directory_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def _utc_now_iso() -> str:
@@ -231,11 +303,18 @@ class RecoveryEvent:
 
 
 def append_event(path: PathLike, event: RecoveryEvent) -> None:
-    """Append *event* to the JSONL recovery outbox, creating parents."""
+    """Durably append *event* to the JSONL recovery outbox.
+
+    Returning normally acknowledges the append only after it is flushed and
+    synchronized while holding the outbox's cross-process compaction lock.
+    """
     outbox = Path(path)
     outbox.parent.mkdir(parents=True, exist_ok=True)
-    with outbox.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(event.to_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+    with _outbox_lock(outbox):
+        with outbox.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event.to_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+            _flush_and_sync(fh)
+        _sync_directory(outbox.parent)
 
 
 def _iter_events(path: PathLike) -> Iterable[RecoveryEvent]:
@@ -540,38 +619,49 @@ def startup_drain(
 
 
 def compact_replayed(active: PathLike, processed: PathLike) -> Dict[str, int]:
-    """Move replayed/abandoned event histories from active JSONL to processed."""
+    """Move replayed/abandoned histories without racing acknowledged appends.
+
+    The active journal's sidecar lock spans snapshot, processed append, and
+    replacement. An interruption before replacement leaves active work intact;
+    a later compaction can safely reconcile any duplicate processed history.
+    """
     active_path = Path(active)
     processed_path = Path(processed)
-    records = _read_raw_event_lines(active_path)
-    if not records:
-        return {"active": 0, "processed": 0}
+    with _outbox_lock(active_path):
+        records = _read_raw_event_lines(active_path)
+        if not records:
+            return {"active": 0, "processed": 0}
 
-    latest: Dict[str, RecoveryEvent] = {}
-    for _, event in records:
-        if event is not None:
-            latest[event.idempotency_key] = event
+        latest: Dict[str, RecoveryEvent] = {}
+        for _, event in records:
+            if event is not None:
+                latest[event.idempotency_key] = event
 
-    compacted_keys = {
-        key for key, event in latest.items() if event.state in COMPACTED_STATES
-    }
-    active_lines: List[str] = []
-    processed_lines: List[str] = []
-    for raw_line, event in records:
-        if event is not None and event.idempotency_key in compacted_keys:
-            processed_lines.append(raw_line)
-        else:
-            active_lines.append(raw_line)
+        compacted_keys = {
+            key for key, event in latest.items() if event.state in COMPACTED_STATES
+        }
+        active_lines: List[str] = []
+        processed_lines: List[str] = []
+        for raw_line, event in records:
+            if event is not None and event.idempotency_key in compacted_keys:
+                processed_lines.append(raw_line)
+            else:
+                active_lines.append(raw_line)
 
-    active_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = active_path.with_name(f"{active_path.name}.tmp")
-    temp_path.write_text("".join(active_lines), encoding="utf-8")
+        active_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = active_path.with_name(f"{active_path.name}.tmp")
+        with temp_path.open("w", encoding="utf-8") as fh:
+            fh.writelines(active_lines)
+            _flush_and_sync(fh)
 
-    if processed_lines:
-        processed_path.parent.mkdir(parents=True, exist_ok=True)
-        with processed_path.open("a", encoding="utf-8") as fh:
-            fh.writelines(processed_lines)
+        if processed_lines:
+            processed_path.parent.mkdir(parents=True, exist_ok=True)
+            with processed_path.open("a", encoding="utf-8") as fh:
+                fh.writelines(processed_lines)
+                _flush_and_sync(fh)
+            _sync_directory(processed_path.parent)
 
-    temp_path.replace(active_path)
+        temp_path.replace(active_path)
+        _sync_directory(active_path.parent)
 
-    return {"active": len(active_lines), "processed": len(processed_lines)}
+        return {"active": len(active_lines), "processed": len(processed_lines)}

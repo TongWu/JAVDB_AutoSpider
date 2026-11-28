@@ -124,3 +124,35 @@ def test_forced_rebase_success_is_annotated(workflow_name):
         "concurrent run's conflicting hunks — it must emit a ::warning:: "
         "annotation, not just a success banner (the 2026-07-26 silent loss)"
     )
+
+
+def _union_merge_stems() -> list[str]:
+    """Literal path prefix (up to the first glob char) of each merge=union entry."""
+    stems = []
+    for line in (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and not parts[0].startswith("#") and "merge=union" in parts[1:]:
+            stems.append(parts[0].split("*", 1)[0])
+    assert stems, ".gitattributes declares no merge=union files"
+    return stems
+
+
+@pytest.mark.skipif(
+    not (REPO_ROOT / ".gitattributes").exists(),
+    reason=".gitattributes is stripped from the public mirror",
+)
+@pytest.mark.parametrize("workflow_name", INGESTION_WORKFLOWS)
+def test_forced_rebase_warning_does_not_flag_union_files(workflow_name):
+    # merge=union overrides -X theirs, so union files cannot lose a concurrent
+    # run's lines on this rung; the warning must not send operators to them.
+    warnings = [
+        line
+        for line in _executable_lines(_commit_push_run(workflow_name))
+        if "::warning::Push conflict auto-resolved" in line
+    ]
+    assert len(warnings) == 1, f"{workflow_name}: expected one -X theirs warning"
+    flagged = [stem for stem in _union_merge_stems() if stem in warnings[0]]
+    assert not flagged, (
+        f"{workflow_name}: the -X theirs warning names merge=union paths "
+        f"{flagged}, which keep both runs' lines; list only non-union files"
+    )

@@ -206,18 +206,24 @@ class TestReleaseAndInvalidate:
         client.invalidate.assert_called_once_with(7)
         assert state_mod.current_login_state_version == 8
 
-    def test_invalidate_resyncs_version_when_stale(self):
+    def test_invalidate_no_op_keeps_local_version_so_peer_cookie_is_adopted(self):
+        """A no-op invalidate (a peer published version 12) must not mark
+        version 12 as ours: the cookie was never injected, so the peer
+        cookie must still read as unadopted."""
         client = MagicMock()
         client.invalidate.return_value = InvalidateResult(
             invalidated=False, current_version=12, server_time_ms=0,
+        )
+        client.get_state.return_value = LoginStateGetResult(
+            proxy_name="P1", cookie="peer-cookie", version=12,
+            last_verified_at=1, has_active_lease=False, server_time_ms=0,
         )
         state_mod.global_login_state_client = client
         state_mod.current_login_state_version = 7
         coord = LoginCoordinator(all_workers=[])
         coord._invalidate_do_state_if_owned()
-        # Even when the lock fails, we re-sync to the server's view so the
-        # next invalidate call uses the right token.
-        assert state_mod.current_login_state_version == 12
+        assert state_mod.current_login_state_version == 7
+        assert coord._peer_cookie_published(client) is True
 
     def test_invalidate_no_op_without_version(self):
         client = MagicMock()
@@ -521,6 +527,87 @@ class TestPollerDispatch:
         assert login_queue.empty()
 
 
+    def _park_behind_peer(self, coord, worker, client, login_queue, task):
+        """Park *task* behind a peer's lease (acquire returns acquired=False)."""
+        client.acquire_lease.return_value = AcquireLeaseResult(
+            acquired=False, holder_id="winner", target_proxy_name="P1",
+            lease_expires_at=10_000, server_time_ms=5_000,
+        )
+        state_mod.global_login_state_client = client
+        with patch.object(coord, "_login_and_verify"):
+            _, _, parked = coord._login_and_verify_with_lease(
+                worker, task, login_queue,
+            )
+        assert parked is True
+
+    def test_poller_redispatches_when_lease_free_without_new_version(self):
+        """BFR-052: the peer's login failed (lease released, nothing
+        published) → parked tasks go back through the login flow instead
+        of waiting forever."""
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        client = MagicMock()
+        client.get_state.return_value = LoginStateGetResult(
+            proxy_name=None, cookie=None, version=0,
+            last_verified_at=0, has_active_lease=False, server_time_ms=0,
+        )
+        login_queue: queue.Queue = queue.Queue()
+        task = _make_task()
+
+        with patch.object(lc_mod, "_POLL_INTERVAL_SEC", 0.02):
+            self._park_behind_peer(coord, worker, client, login_queue, task)
+            ok = self._wait_until(lambda: not login_queue.empty(), timeout=2.0)
+            assert ok, "poller left the task parked with the lease free"
+
+        assert login_queue.get_nowait() is task
+        assert task.failed_proxies == set()
+        assert len(coord._pending_login_tasks) == 0
+
+    def test_poller_keeps_task_parked_while_peer_holds_lease(self):
+        """A peer still logging in (active lease, within one TTL) → wait."""
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        client = MagicMock()
+        client.get_state.return_value = LoginStateGetResult(
+            proxy_name=None, cookie=None, version=0,
+            last_verified_at=0, has_active_lease=True, server_time_ms=0,
+        )
+        login_queue: queue.Queue = queue.Queue()
+        task = _make_task()
+
+        with patch.object(lc_mod, "_POLL_INTERVAL_SEC", 0.02):
+            self._park_behind_peer(coord, worker, client, login_queue, task)
+            assert self._wait_until(
+                lambda: client.get_state.call_count >= 5, timeout=2.0,
+            )
+
+        assert login_queue.empty()
+        assert len(coord._pending_login_tasks) == 1
+
+    def test_poller_redispatches_after_lease_ttl_without_progress(self):
+        """A crashed holder whose lease the DO still reports as active must
+        not strand parked tasks: after one lease TTL of polls with no new
+        version they are re-dispatched and ``acquire_lease`` decides."""
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        client = MagicMock()
+        client.get_state.return_value = LoginStateGetResult(
+            proxy_name=None, cookie=None, version=0,
+            last_verified_at=0, has_active_lease=True, server_time_ms=0,
+        )
+        login_queue: queue.Queue = queue.Queue()
+        task = _make_task()
+
+        with patch.object(lc_mod, "_POLL_INTERVAL_SEC", 0.02), \
+                patch.object(lc_mod, "_POLL_STALE_LEASE_TICKS", 3):
+            self._park_behind_peer(coord, worker, client, login_queue, task)
+            ok = self._wait_until(lambda: not login_queue.empty(), timeout=2.0)
+            assert ok, "poller never released a task stuck behind a stale lease"
+
+        assert login_queue.get_nowait() is task
+        assert client.get_state.call_count >= 3
+
+
 # ── End-to-end fail-open ─────────────────────────────────────────────────────
 
 
@@ -581,7 +668,10 @@ class TestHandleLoginRequiredFailOpenWithoutDO:
         assert len(coord._pending_login_tasks) == 0
         assert coord._poll_thread is None
         # The legacy login path was driven exactly once.
-        mock_lv.assert_called_once_with(worker)
+        # ADR-063 D8: every login also gets a deadline inside its lease.
+        mock_lv.assert_called_once()
+        assert mock_lv.call_args.args == (worker,)
+        assert isinstance(mock_lv.call_args.kwargs["deadline"], float)
         # Task is on its way to be re-fetched with the new cookie.
         assert login_queue.get_nowait() is task
         assert task.login_verified_after_refresh is True
@@ -614,7 +704,10 @@ class TestHandleLoginRequiredFailOpenWithoutDO:
                 login_queue=login_queue, task_queue=task_queue,
             )
 
-        mock_lv.assert_called_once_with(worker)
+        # ADR-063 D8: every login also gets a deadline inside its lease.
+        mock_lv.assert_called_once()
+        assert mock_lv.call_args.args == (worker,)
+        assert isinstance(mock_lv.call_args.kwargs["deadline"], float)
         assert coord.logged_in_worker_id == worker.worker_id
         assert login_queue.get_nowait() is task
         # version untouched: invalidate helper bailed before calling the (None) client.
@@ -672,6 +765,78 @@ class TestHandleLoginRequiredFailOpenWithoutDO:
         assert state_mod.logged_in_proxy_name == "P1"
 
 
+class TestLoginExhaustedFlag:
+    """BFR-052: ``handle_login_required`` marks a task ``login_exhausted``
+    when the login state machine gives up on it, so the parallel ad-hoc
+    index path can abort the run like the sequential path does."""
+
+    @pytest.fixture(autouse=True)
+    def _limits(self, monkeypatch):
+        monkeypatch.setattr(lc_mod, "LOGIN_ATTEMPTS_PER_PROXY_LIMIT", 5, raising=False)
+        monkeypatch.setattr(
+            lc_mod, "LOGIN_MAX_FAILURES_BEFORE_PROXY_SWITCH", 3, raising=False,
+        )
+
+    def _call(self, coord, worker, task):
+        login_queue: queue.Queue = queue.Queue()
+        task_queue: queue.Queue = queue.Queue()
+        coord.handle_login_required(
+            worker=worker, task=task, video_code="ABC-001",
+            login_queue=login_queue, task_queue=task_queue,
+        )
+        return login_queue, task_queue
+
+    def test_budget_exhausted_sets_flag(self):
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        state_mod.login_total_budget = 1
+        state_mod.login_total_attempts = 1
+        task = _make_task()
+
+        _, task_queue = self._call(coord, worker, task)
+
+        assert task.login_exhausted is True
+        assert task_queue.get_nowait() is task
+
+    def test_nothing_worked_sets_flag(self):
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        task = _make_task()
+
+        with patch.object(coord, "_login_and_verify", return_value=(False, None)), \
+                patch.object(
+                    coord, "_find_and_login_next_worker", return_value=(None, None),
+                ):
+            _, task_queue = self._call(coord, worker, task)
+
+        assert task.login_exhausted is True
+        assert task_queue.get_nowait() is task
+
+    def test_wall_after_verified_login_does_not_set_flag(self):
+        """That branch retries on another proxy; it is not a login give-up."""
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        coord.logged_in_worker_id = worker.worker_id
+        task = _make_task()
+        task.login_verified_after_refresh = True
+
+        _, task_queue = self._call(coord, worker, task)
+
+        assert not getattr(task, "login_exhausted", False)
+        assert task_queue.get_nowait() is task
+
+    def test_successful_login_does_not_set_flag(self):
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        task = _make_task()
+
+        with patch.object(coord, "_login_and_verify", return_value=(True, "c")):
+            login_queue, _ = self._call(coord, worker, task)
+
+        assert not getattr(task, "login_exhausted", False)
+        assert login_queue.get_nowait() is task
+
+
 # ── P2-C: cross-runner login cooldown ───────────────────────────────────
 
 
@@ -681,17 +846,19 @@ class TestP2CLoginCooldown:
     Verifies the three contracts called out in the plan:
 
     1. When ``acquire_lease`` returns a future ``cooldown_until_ms``
-       the lease is released and the task is parked — no local login
-       attempt fires.
+       the lease is released and no local login attempt fires.  With no
+       peer holding the lease the task fails as login-exhausted; behind
+       a peer's lease it is parked (BFR-052).
     2. ``_record_login_attempt`` posts to ``record_attempt`` after every
        login attempt regardless of outcome.
     3. The poller drains parked tasks back to their ``login_queue``
        once the cooldown clock has expired.
     """
 
-    def test_cooldown_response_parks_task_and_releases_lease(self):
-        """Cooldown active → caller parks; lease that the DO granted is
-        released so peer runners aren't blocked needlessly."""
+    def test_cooldown_without_peer_fails_task_and_releases_lease(self):
+        """Cooldown active and the lease was ours (no peer logging in) →
+        the task fails as login-exhausted instead of parking (BFR-052);
+        the lease the DO granted is released so peers aren't blocked."""
         worker = _make_worker(0, "P1")
         coord = LoginCoordinator(all_workers=[worker])
         client = MagicMock()
@@ -730,9 +897,200 @@ class TestP2CLoginCooldown:
         mock_lv.assert_not_called()
         # Cooldown clock was recorded.
         assert coord._cooldown_until_ms == 999_999_999
-        # Task is in the pending queue, not the login queue.
+        # Not parked: failed as login-exhausted and sent back for re-dispatch.
+        assert len(coord._pending_login_tasks) == 0
+        assert coord._poll_thread is None
+        assert task.login_exhausted is True
+        assert "P1" in task.failed_proxies
+        assert login_queue.get_nowait() is task
+
+    def test_cooldown_with_peer_holding_lease_parks_task(self):
+        """Cooldown active but a peer holds the lease → park and wait."""
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        client = MagicMock()
+        client.acquire_lease.return_value = AcquireLeaseResult(
+            acquired=False, holder_id="winner", target_proxy_name="P1",
+            lease_expires_at=99_999, server_time_ms=1_000,
+            cooldown_until_ms=999_999_999, recent_attempt_count=6,
+        )
+        client.get_state.return_value = LoginStateGetResult(
+            proxy_name=None, cookie=None, version=0,
+            last_verified_at=0, has_active_lease=True, server_time_ms=1_000,
+        )
+        state_mod.global_login_state_client = client
+        login_queue: queue.Queue = queue.Queue()
+        task = _make_task()
+
+        with patch.object(coord, "_login_and_verify") as mock_lv:
+            _, _, parked = coord._login_and_verify_with_lease(
+                worker, task, login_queue,
+            )
+
+        assert parked is True
+        mock_lv.assert_not_called()
+        client.release_lease.assert_not_called()
         assert len(coord._pending_login_tasks) == 1
+        assert not getattr(task, "login_exhausted", False)
         assert login_queue.empty()
+
+    def test_cooldown_without_peer_fails_fast_when_state_unreadable(self):
+        """Cooldown active, lease ours, ``get_state`` fails → no peer is
+        logging in and no peer cookie is known, so the task fails fast as
+        login-exhausted instead of parking on an unreadable DO."""
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        client = MagicMock()
+        client.acquire_lease.return_value = AcquireLeaseResult(
+            acquired=True, holder_id="runner-test", target_proxy_name="P1",
+            lease_expires_at=99_999, server_time_ms=1_000,
+            cooldown_until_ms=999_999_999, recent_attempt_count=6,
+        )
+        client.get_state.side_effect = LoginStateUnavailable("boom")
+        state_mod.global_login_state_client = client
+        login_queue: queue.Queue = queue.Queue()
+        task = _make_task()
+
+        with patch.object(coord, "_login_and_verify") as mock_lv:
+            _, _, parked = coord._login_and_verify_with_lease(
+                worker, task, login_queue,
+            )
+
+        assert parked is True
+        mock_lv.assert_not_called()
+        client.release_lease.assert_called_once_with("runner-test")
+        assert len(coord._pending_login_tasks) == 0
+        assert task.login_exhausted is True
+        assert login_queue.get_nowait() is task
+
+    def test_handle_login_required_fails_fast_during_cooldown(self, monkeypatch):
+        """End-to-end: a login wall during a cooldown nobody is working on
+        flags the task as login-exhausted at once, with no login attempt."""
+        monkeypatch.setattr(lc_mod, "LOGIN_ATTEMPTS_PER_PROXY_LIMIT", 5, raising=False)
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        client = MagicMock()
+        client.acquire_lease.return_value = AcquireLeaseResult(
+            acquired=True, holder_id="runner-test", target_proxy_name="P1",
+            lease_expires_at=99_999, server_time_ms=1_000,
+            cooldown_until_ms=999_999_999, recent_attempt_count=6,
+        )
+        state_mod.global_login_state_client = client
+        login_queue: queue.Queue = queue.Queue()
+        task_queue: queue.Queue = queue.Queue()
+        task = _make_task()
+
+        with patch.object(coord, "_login_and_verify") as mock_lv:
+            coord.handle_login_required(
+                worker=worker, task=task, video_code="ABC-001",
+                login_queue=login_queue, task_queue=task_queue,
+            )
+
+        mock_lv.assert_not_called()
+        assert task.login_exhausted is True
+        assert len(coord._pending_login_tasks) == 0
+        assert login_queue.get_nowait() is task
+
+    def test_cooldown_with_unadopted_peer_cookie_parks_and_adopts(self, monkeypatch):
+        """Cooldown active, lease free, but a peer already published a
+        cookie newer than ours → park so the poller adopts it; do not fail."""
+        monkeypatch.setattr(lc_mod, "LOGIN_ATTEMPTS_PER_PROXY_LIMIT", 5, raising=False)
+        worker = _make_worker(0, "P1")
+        coord = LoginCoordinator(all_workers=[worker])
+        client = MagicMock()
+        client.acquire_lease.return_value = AcquireLeaseResult(
+            acquired=True, holder_id="runner-test", target_proxy_name="P1",
+            lease_expires_at=99_999, server_time_ms=1_000,
+            cooldown_until_ms=int(time.time() * 1000) + 600_000,
+            recent_attempt_count=6,
+        )
+        client.get_state.return_value = LoginStateGetResult(
+            proxy_name="P1", cookie="peer-cookie", version=5,
+            last_verified_at=1, has_active_lease=False, server_time_ms=1_000,
+        )
+        state_mod.global_login_state_client = client
+        login_queue: queue.Queue = queue.Queue()
+        task_queue: queue.Queue = queue.Queue()
+        task = _make_task()
+
+        with patch.object(lc_mod, "_POLL_INTERVAL_SEC", 0.02):
+            with patch.object(coord, "_login_and_verify") as mock_lv:
+                coord.handle_login_required(
+                    worker=worker, task=task, video_code="ABC-001",
+                    login_queue=login_queue, task_queue=task_queue,
+                )
+            ok = self._wait_until(
+                lambda: not login_queue.empty(), timeout=2.0,
+            )
+
+        assert ok, "poller did not adopt the peer-published cookie"
+        mock_lv.assert_not_called()
+        assert login_queue.get_nowait() is task
+        assert not getattr(task, "login_exhausted", False)
+        assert task.failed_proxies == set()
+        assert worker._handler.config.javdb_session_cookie == "peer-cookie"
+
+    def test_login_proxy_delegation_skipped_during_cooldown(self, monkeypatch):
+        """With LOGIN_PROXY_NAME set and a cooldown active, a non-LP worker
+        must not bounce the task back to the LP worker (the give-up never
+        raises LP's attempt count); it fails its own proxy instead."""
+        monkeypatch.setattr(lc_mod, "LOGIN_ATTEMPTS_PER_PROXY_LIMIT", 5, raising=False)
+        worker = _make_worker(0, "P1")
+        lp_worker = _make_worker(1, "LP")
+        coord = LoginCoordinator(
+            all_workers=[worker, lp_worker], login_proxy_name="LP",
+        )
+        coord._cooldown_until_ms = int(time.time() * 1000) + 600_000
+        client = MagicMock()
+        client.acquire_lease.return_value = AcquireLeaseResult(
+            acquired=True, holder_id="runner-test", target_proxy_name="P1",
+            lease_expires_at=99_999, server_time_ms=1_000,
+            cooldown_until_ms=coord._cooldown_until_ms, recent_attempt_count=6,
+        )
+        client.get_state.return_value = LoginStateGetResult(
+            proxy_name=None, cookie=None, version=0,
+            last_verified_at=0, has_active_lease=False, server_time_ms=1_000,
+        )
+        state_mod.global_login_state_client = client
+        login_queue: queue.Queue = queue.Queue()
+        task_queue: queue.Queue = queue.Queue()
+        task = _make_task()
+        task.failed_proxies.add("LP")  # LP worker already gave up on it
+
+        with patch.object(coord, "_login_and_verify") as mock_lv:
+            coord.handle_login_required(
+                worker=worker, task=task, video_code="ABC-001",
+                login_queue=login_queue, task_queue=task_queue,
+            )
+
+        mock_lv.assert_not_called()
+        assert task.login_exhausted is True
+        assert task.failed_proxies == {"LP", "P1"}
+
+    def test_exhausted_task_not_routed_to_logged_in_worker_during_cooldown(self):
+        """A task failed as login-exhausted during a cooldown must not be
+        routed back to the logged-in worker (that would drop the logged-in
+        proxy from ``failed_proxies`` and loop until the cooldown ends)."""
+        worker = _make_worker(0, "P1")
+        logged_in = _make_worker(1, "P2")
+        coord = LoginCoordinator(all_workers=[worker, logged_in])
+        coord.logged_in_worker_id = 1
+        coord._cooldown_until_ms = int(time.time() * 1000) + 600_000
+        login_queue: queue.Queue = queue.Queue()
+        task_queue: queue.Queue = queue.Queue()
+        task = _make_task()
+        task.login_exhausted = True
+        task.failed_proxies.add("P2")  # P2's give-up
+
+        coord.handle_login_required(
+            worker=worker, task=task, video_code="ABC-001",
+            login_queue=login_queue, task_queue=task_queue,
+        )
+
+        assert login_queue.empty()
+        assert task_queue.get_nowait() is task
+        assert task.failed_proxies == {"P1", "P2"}
+        assert coord.logged_in_worker_id == 1
 
     def test_no_cooldown_proceeds_normally(self):
         """``cooldown_until_ms == 0`` → caller follows the regular path."""
@@ -882,7 +1240,7 @@ class TestP2CLoginCooldown:
         cooldown_until_ms = int(time.time() * 1000) + 60_000
         # Park one task with cooldown active.
         client.acquire_lease.return_value = AcquireLeaseResult(
-            acquired=True, holder_id="runner-test", target_proxy_name="P1",
+            acquired=False, holder_id="winner", target_proxy_name="P1",
             lease_expires_at=cooldown_until_ms + 99_000,
             server_time_ms=cooldown_until_ms - 1_000,
             cooldown_until_ms=cooldown_until_ms,
@@ -930,7 +1288,7 @@ class TestP2CLoginCooldown:
         client = MagicMock()
         cooldown_until_ms = int(time.time() * 1000) + 60_000
         client.acquire_lease.return_value = AcquireLeaseResult(
-            acquired=True, holder_id="runner-test", target_proxy_name="P1",
+            acquired=False, holder_id="winner", target_proxy_name="P1",
             lease_expires_at=cooldown_until_ms + 99_000,
             server_time_ms=cooldown_until_ms - 1_000,
             cooldown_until_ms=cooldown_until_ms,
@@ -1066,7 +1424,9 @@ class TestFindAndLoginNextWorkerWithLeaseReacquire:
     def _setup(self):
         w1 = _make_worker(0, "HintProxy")
         w2 = _make_worker(1, "ActualProxy")
-        coord = LoginCoordinator(all_workers=[w1, w2])
+        coord = LoginCoordinator(
+            all_workers=[w1, w2], login_proxy_name="ActualProxy",
+        )
         client = MagicMock()
         client.acquire_lease.return_value = AcquireLeaseResult(
             acquired=True, holder_id="runner-test",
@@ -1182,7 +1542,7 @@ class TestFindAndLoginNextWorkerWithLeaseReacquire:
     def test_no_do_configured_skips_reacquire(self):
         w1 = _make_worker(0, "P1")
         w2 = _make_worker(1, "P2")
-        coord = LoginCoordinator(all_workers=[w1, w2])
+        coord = LoginCoordinator(all_workers=[w1, w2], login_proxy_name="P2")
         state_mod.global_login_state_client = None
         task = _make_task()
         login_q = queue.Queue()
@@ -1223,3 +1583,60 @@ class TestFindAndLoginNextWorkerWithLeaseReacquire:
         assert next_wid is None
         assert client.acquire_lease.call_count == 1
         mock_pub.assert_not_called()
+
+
+# ── BFR-053: LOGIN_PROXY_NAME is a hard pin ─────────────────────────────────
+
+
+class TestLoginProxyPin:
+    def _coord(self, pin):
+        workers = [_make_worker(0, "USEast"), _make_worker(1, "France"), _make_worker(2, "Milan")]
+        return LoginCoordinator(all_workers=workers, login_proxy_name=pin), workers
+
+    def test_sweep_only_tries_the_pinned_proxy(self):
+        coord, _ = self._coord("Milan")
+        with patch.object(coord, "_login_and_verify", return_value=(False, None)) as login:
+            assert coord._find_and_login_next_worker(exclude={"USEast"}) == (None, None)
+        assert [c.args[0].proxy_name for c in login.call_args_list] == ["Milan"]
+
+    def test_sweep_without_pin_still_walks_the_pool(self):
+        coord, _ = self._coord(None)
+        with patch.object(coord, "_login_and_verify", return_value=(False, None)) as login:
+            coord._find_and_login_next_worker(exclude={"USEast"})
+        assert [c.args[0].proxy_name for c in login.call_args_list] == ["France", "Milan"]
+
+    def test_unpinned_worker_never_logs_in_when_pin_is_exhausted(self):
+        coord, workers = self._coord("Milan")
+        coord._login_state().login_attempts_per_proxy["Milan"] = lc_mod.LOGIN_ATTEMPTS_PER_PROXY_LIMIT
+        task = _make_task()
+        task_queue: queue.Queue = queue.Queue()
+        with patch.object(coord, "_login_and_verify") as login:
+            coord.handle_login_required(
+                workers[1], task, "ABC-001", queue.Queue(), task_queue,
+            )
+        login.assert_not_called()
+        assert task.login_exhausted is True
+        assert task_queue.get_nowait() is task
+
+    def test_exited_pinned_worker_is_never_chosen_or_treated_as_owner(self):
+        coord, workers = self._coord("Milan")
+        workers[2]._started = threading.Event()
+        workers[2]._started.set()
+        workers[2].is_alive = lambda: False  # Milan hit its task cap and exited
+        with patch.object(coord, "_login_and_verify") as login:
+            assert coord._find_and_login_next_worker(exclude={"USEast"}) == (None, None)
+        login.assert_not_called()
+        assert coord.has_login_owner() is False
+
+    def test_sweep_with_no_candidate_takes_no_lease_and_records_no_failure(self):
+        coord, _ = self._coord("Milan")
+        coord._login_state().login_attempts_per_proxy["Milan"] = lc_mod.LOGIN_ATTEMPTS_PER_PROXY_LIMIT
+        client = MagicMock()
+        state_mod.global_login_state_client = client
+        result = coord._find_and_login_next_worker_with_lease(
+            exclude={"France"}, task=_make_task(), login_queue=queue.Queue(),
+            hint_proxy_name="France",
+        )
+        assert result == (None, False)
+        client.acquire_lease.assert_not_called()
+        client.record_attempt.assert_not_called()

@@ -66,6 +66,8 @@ from javdb.storage.db import (
 from javdb.storage.repos.history_repo import HistoryRepo
 from javdb.storage.repos.session_lifecycle_repo import SessionLifecycleRepo
 from javdb.storage.sessions.lifecycle import transition
+from javdb.storage.sessions.queued_retry import retry_failed_queued
+from javdb.storage.sessions.unstage_retry import retry_failed_unstages
 from javdb.pipeline.events import emit as _emit_event  # ADR-036 event spine
 from javdb.ops.sentinel.service import (  # ADR-035 site-contract gate
     evaluate_session as _sentinel_evaluate,
@@ -449,6 +451,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         # session is a no-op.  Audit-mode sessions skip the call so
         # the legacy upsert + audit log path is unaffected.
         pre = read_session_pre_state(sid)
+        if pre.read_failed:
+            # Unknown WriteMode must not take the no-drain path: flipping a
+            # pending session to 'committed' without draining strands its
+            # Pending*HistoryWrites behind rollback / stale-cleanup shields.
+            logger.error(
+                "Cannot read pre-commit state of session %s; refusing commit",
+                sid,
+            )
+            failed_commits.append(sid)
+            _emit_event("SessionFailed", session_id=str(sid),
+                        entity_type="session", entity_id=str(sid))  # ADR-036
+            continue
         write_mode = pre.write_mode
         sess_status = pre.status
         # ADR-035 site-contract gate: refuse to commit on critical parser drift.
@@ -487,6 +501,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         drained_pending_session = False
         if write_mode == 'pending' and sess_status != 'committed':
             try:
+                # Rejected torrents the uploader could not unstage (BFR-052 #12).
+                retry_failed_unstages(str(sid))
+                # Acquisition 'queued' rows the uploader could not write (BFR-052).
+                retry_failed_queued(str(sid))
                 commit_started_at = time.monotonic()
                 drain = HistoryRepo().commit_session(sid)
                 drained_pending_session = True

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sys
+from contextlib import contextmanager
 from types import ModuleType
 from typing import Any, Dict
 
@@ -25,6 +26,9 @@ project_root = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
 sys.path.insert(0, project_root)
+
+import pytest  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
 
 from apps.api.services import config_service  # noqa: E402
 
@@ -37,15 +41,12 @@ def _setup_writers(monkeypatch, initial_store: Dict[str, Any]):
     """
     captured: Dict[str, Any] = dict(initial_store)
 
-    def _load() -> Dict[str, Any]:
-        return dict(captured)
+    def _mutate(_path, changes: Dict[str, Any], *, resolve=None) -> None:
+        if resolve is not None:
+            changes = resolve(changes)
+        captured.update(changes)
 
-    def _save(values: Dict[str, Any]) -> None:
-        captured.clear()
-        captured.update(values)
-
-    monkeypatch.setattr(config_service, "load_store", _load)
-    monkeypatch.setattr(config_service, "save_store", _save)
+    monkeypatch.setattr(config_service, "_mutate_store", _mutate)
     return captured
 
 
@@ -113,6 +114,148 @@ def test_update_unchanged_sentinel_is_skipped(monkeypatch):
 
     assert "QB_PASSWORD" not in captured
     assert captured.get("QB_URL") == "http://only-me:1"
+
+
+def test_update_unchanged_sentinel_preserves_api_signing_key(monkeypatch):
+    """The universal masked placeholder must not replace API_SECRET_KEY."""
+    monkeypatch.setattr(
+        config_service.importlib, "import_module", lambda _: ModuleType("config")
+    )
+    captured = _setup_writers(
+        monkeypatch, initial_store={"API_SECRET_KEY": "existing-signing-key"}
+    )
+
+    config_service.update_config_payload(
+        {"API_SECRET_KEY": "********"}, username="admin"
+    )
+
+    assert captured["API_SECRET_KEY"] == "existing-signing-key"
+
+
+_SAVED_MEDIA_SERVERS = [{
+    "type": "emby",
+    "instance": "emby-nas",
+    "base_url": "http://emby.example.test:8096",
+    "token": "saved-emby-token",
+    "libraries": ["JAV"],
+}]
+
+
+def test_update_restores_masked_media_server_tokens(monkeypatch):
+    """Saving back a masked MEDIA_SERVERS list keeps each server's saved token."""
+    monkeypatch.setattr(
+        config_service, "load_runtime_config",
+        lambda: {"MEDIA_SERVERS": _SAVED_MEDIA_SERVERS},
+    )
+    captured = _setup_writers(monkeypatch, initial_store={})
+    edited = config_service.mask_config({"MEDIA_SERVERS": _SAVED_MEDIA_SERVERS})["MEDIA_SERVERS"]
+    edited[0]["libraries"] = ["JAV", "Uncensored"]
+
+    config_service.update_config_payload({"MEDIA_SERVERS": edited}, username="admin")
+
+    assert captured["MEDIA_SERVERS"] == [
+        {**_SAVED_MEDIA_SERVERS[0], "libraries": ["JAV", "Uncensored"]}
+    ]
+
+
+def test_update_rejects_masked_media_token_without_saved_server(monkeypatch):
+    monkeypatch.setattr(config_service, "load_runtime_config", lambda: {"MEDIA_SERVERS": []})
+    captured = _setup_writers(monkeypatch, initial_store={})
+    new_server = {**_SAVED_MEDIA_SERVERS[0], "instance": "plex-home", "token": "********"}
+
+    with pytest.raises(HTTPException) as excinfo:
+        config_service.update_config_payload({"MEDIA_SERVERS": [new_server]}, username="admin")
+
+    assert excinfo.value.status_code == 422
+    assert "MEDIA_SERVERS" not in captured
+
+
+def test_update_restores_an_unchanged_masked_media_base_url(monkeypatch):
+    """A base_url whose userinfo was masked saves back with its credentials."""
+    saved = [{**_SAVED_MEDIA_SERVERS[0],
+              "base_url": "http://emby-user:emby-pass@emby.example.test:8096"}]
+    monkeypatch.setattr(config_service, "load_runtime_config", lambda: {"MEDIA_SERVERS": saved})
+    captured = _setup_writers(monkeypatch, initial_store={})
+    edited = config_service.mask_config({"MEDIA_SERVERS": saved})["MEDIA_SERVERS"]
+    assert edited[0]["base_url"] == "http://********@emby.example.test:8096"
+
+    config_service.update_config_payload({"MEDIA_SERVERS": edited}, username="admin")
+
+    assert captured["MEDIA_SERVERS"] == saved
+
+
+@pytest.mark.parametrize("base_url", [
+    # The host changed, so the saved credentials no longer apply.
+    "http://********@other.example.test:8096",
+    # The saved URL has no credentials to restore.
+    "http://********@emby.example.test:8096",
+])
+def test_update_rejects_a_masked_media_base_url_it_cannot_restore(monkeypatch, base_url):
+    monkeypatch.setattr(
+        config_service, "load_runtime_config",
+        lambda: {"MEDIA_SERVERS": [{**_SAVED_MEDIA_SERVERS[0],
+                                    "base_url": "http://emby.example.test:8096"}]},
+    )
+    captured = _setup_writers(monkeypatch, initial_store={})
+    server = {**_SAVED_MEDIA_SERVERS[0], "base_url": base_url}
+
+    with pytest.raises(HTTPException) as excinfo:
+        config_service.update_config_payload({"MEDIA_SERVERS": [server]}, username="admin")
+
+    assert excinfo.value.status_code == 422
+    assert "MEDIA_SERVERS" not in captured
+
+
+@pytest.mark.parametrize("saved, submitted", [
+    # Two submitted servers name the same instance.
+    (_SAVED_MEDIA_SERVERS, [
+        {**_SAVED_MEDIA_SERVERS[0], "token": "********"},
+        {**_SAVED_MEDIA_SERVERS[0], "instance": " emby-nas ", "token": "********"},
+    ]),
+    # The saved list names the instance twice, so its token is ambiguous.
+    ([_SAVED_MEDIA_SERVERS[0], {**_SAVED_MEDIA_SERVERS[0], "token": "other-token"}],
+     [{**_SAVED_MEDIA_SERVERS[0], "token": "********"}]),
+])
+def test_update_rejects_duplicate_media_server_instances(monkeypatch, saved, submitted):
+    monkeypatch.setattr(config_service, "load_runtime_config", lambda: {"MEDIA_SERVERS": saved})
+    captured = _setup_writers(monkeypatch, initial_store={})
+
+    with pytest.raises(HTTPException) as excinfo:
+        config_service.update_config_payload({"MEDIA_SERVERS": submitted}, username="admin")
+
+    assert excinfo.value.status_code == 422
+    assert "MEDIA_SERVERS" not in captured
+
+
+def test_masked_media_token_restores_the_token_saved_under_the_store_lock(
+    monkeypatch, tmp_path,
+):
+    """A token rotated after this request was built but before its store lock
+    is kept, not reverted to the token the editor saw."""
+    monkeypatch.setattr(config_service.context, "STORE_PATH", tmp_path / "api_config_store.json")
+    monkeypatch.setattr(config_service, "FERNET", None)
+    monkeypatch.delenv("SECRETS_ENCRYPTION_KEY", raising=False)
+    config_service.update_config_payload({"MEDIA_SERVERS": _SAVED_MEDIA_SERVERS}, username="admin")
+    edited = config_service.mask_config({"MEDIA_SERVERS": _SAVED_MEDIA_SERVERS})["MEDIA_SERVERS"]
+    edited[0]["libraries"] = ["JAV", "Uncensored"]
+    rotated = [{**_SAVED_MEDIA_SERVERS[0], "token": "rotated-emby-token"}]
+    original_lock = config_service._store_lock
+    interleaved = []
+
+    @contextmanager
+    def rotate_before_first_lock(path):
+        if not interleaved:
+            interleaved.append(True)
+            config_service.update_config_payload({"MEDIA_SERVERS": rotated}, username="other")
+        with original_lock(path):
+            yield
+
+    monkeypatch.setattr(config_service, "_store_lock", rotate_before_first_lock)
+    config_service.update_config_payload({"MEDIA_SERVERS": edited}, username="admin")
+
+    assert config_service.load_store()["MEDIA_SERVERS"] == [
+        {**rotated[0], "libraries": ["JAV", "Uncensored"]}
+    ]
 
 
 def test_set_javdb_cookie_writes_only_cookie(monkeypatch):

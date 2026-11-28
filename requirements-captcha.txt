@@ -1,0 +1,5 @@
+# Local captcha OCR for JavDB login (javdb/spider/auth/captcha_ocr.py).
+# Kept out of requirements.txt: pulls onnxruntime + opencv (~190MB download,
+# ~400MB installed). Only jobs that may log in install it; without it, login
+# falls back to the AI vision solver (GPT_API_URL / CAPTCHA_MODEL).
+ddddocr==1.6.1

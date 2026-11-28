@@ -19,7 +19,8 @@ CREATE TABLE PipelineEvent (
   entity_id TEXT, payload TEXT, created_at TEXT NOT NULL
 );
 CREATE TABLE EventConsumerCursor (
-  consumer TEXT PRIMARY KEY, last_seq INTEGER NOT NULL DEFAULT 0, updated_at TEXT
+  consumer TEXT PRIMARY KEY, last_seq INTEGER NOT NULL DEFAULT 0,
+  generation INTEGER NOT NULL DEFAULT 0, updated_at TEXT
 );
 """
 _SHADOW_DDL = """
@@ -127,7 +128,7 @@ def test_replay_rebuilds_projection(wire):
     assert shadow.get("j" * 40) is not None
 
     # Replay: reset cursor + shadow, rebuild
-    ev.advance_cursor(consumer.name, 0)
+    ev.reset_cursor(consumer.name)
     shadow.reset()
     consumer.run_once(event_repo=ev)
     row = shadow.get("j" * 40)

@@ -1,4 +1,5 @@
 import json
+import os
 import requests
 import logging
 from datetime import datetime
@@ -17,7 +18,7 @@ QB_HOST = cfg('QB_HOST', 'your_qbittorrent_ip')
 QB_PORT = cfg('QB_PORT', 'your_qbittorrent_port')
 QB_USERNAME = cfg('QB_USERNAME', 'your_qbittorrent_username')
 QB_PASSWORD = cfg('QB_PASSWORD', 'your_qbittorrent_password')
-TORRENT_CATEGORY = cfg('TORRENT_CATEGORY', 'JavDB')
+TORRENT_CATEGORY = cfg('TORRENT_CATEGORY', 'Daily Ingestion')
 TORRENT_CATEGORY_ADHOC = cfg('TORRENT_CATEGORY_ADHOC', 'Ad Hoc')
 TORRENT_SAVE_PATH = cfg('TORRENT_SAVE_PATH', '')
 AUTO_START = cfg('AUTO_START', True)
@@ -134,7 +135,7 @@ from javdb.workflow.git_side_effects import GitCommitRequest, commit_workflow_ou
 
 # ``has_git_credentials`` mirrors the legacy "Committing…/Skipping…" log gate;
 # the actual commit + flush is handled by ``commit_workflow_outputs``.
-from javdb.infra.git_helper import has_git_credentials
+from javdb.infra.git_helper import has_git_credentials, mask_sensitive_info
 
 # Import masking utilities
 from javdb.infra.masking import mask_error, mask_username
@@ -373,9 +374,74 @@ def _wrap_session_as_client(session, use_proxy=False):
     )
 
 
-def _record_queued_acquisition(torrent: dict, session_id: str | None) -> None:
-    """Best-effort queued instrumentation after a successful qB add."""
-    _record_acquisition_queued(torrent, session_id)
+def _accept_key(torrent: dict) -> tuple:
+    # Same info-hash with different dn/tracker params is the same torrent to qB.
+    return (torrent['type'], extract_hash_from_magnet(torrent['magnet']) or torrent['magnet'])
+
+
+def _drop_rejected_history(torrent: dict, session_id: str | None) -> bool:
+    """Unstage the history row of a torrent qBittorrent did not accept.
+
+    The spider stages every pick before upload; the session commit would
+    otherwise record a rejected magnet as downloaded (BFR-051). Returns False
+    when the DELETE failed, so the caller hands the row to the commit step.
+    """
+    if not session_id:
+        return True
+    try:
+        from javdb.storage.db import HISTORY_DB_PATH, get_db
+        from javdb.storage.repos.history_repo import HistoryRepo
+        with get_db(HISTORY_DB_PATH) as conn:
+            dropped = HistoryRepo.drop_pending_torrent_write(
+                conn, session_id, torrent['type'], torrent['magnet'])
+        logger.info("Unstaged history for rejected torrent %s (%s row)",
+                    torrent['title'], dropped)
+        return True
+    except Exception:
+        logger.warning("Could not unstage history for rejected torrent %s; "
+                       "the session commit will retry it",
+                       torrent['title'], exc_info=True)
+        return False
+
+
+def _hand_off_failed_unstages(session_id: str | None, pairs: list,
+                              accepted_keys: set = frozenset()) -> str | None:
+    """Persist failed unstages for the commit to retry (BFR-052 #12).
+
+    Also prunes retry entries an earlier run of this session left for
+    torrents this run got into qB. Returns the error reason when the file
+    cannot be written: the run must then go red, or the commit would record
+    rejected magnets as downloaded (or unstage accepted ones).
+    """
+    from javdb.storage.sessions.unstage_retry import record_failed_unstages, retry_file_path
+    if not session_id or not (pairs or os.path.exists(retry_file_path(session_id))):
+        return None
+
+    def _accepted(category: str, magnet: str) -> bool:
+        return _accept_key({'type': category, 'magnet': magnet}) in accepted_keys
+
+    try:
+        path = record_failed_unstages(session_id, pairs, _accepted)
+    except Exception:
+        logger.error("Could not persist %d failed history unstage(s); failing the "
+                     "run so the session is not committed", len(pairs), exc_info=True)
+        return 'history-unstage-handoff-failed'
+    if pairs:
+        logger.warning("Handed %d failed history unstage(s) to the session commit: %s",
+                       len(pairs), path)
+    return None
+
+
+def _record_queued_acquisition(torrent: dict, session_id: str | None) -> bool:
+    """Queued instrumentation after a successful qB add; False if not persisted.
+
+    Skipped when no DB storage is enabled at all (CSV-only mode on the SQLite
+    backend): there is no AcquisitionOutcome table, nor a DB purge gate.
+    """
+    from javdb.infra.config import use_db_storage
+    if not use_db_storage():
+        return True
+    return _record_acquisition_queued(torrent, session_id) is not False
 
 
 def get_existing_torrents(session, use_proxy=False):
@@ -705,11 +771,19 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
 
         logger.info(f"Starting to add {total_torrents} torrents to qBittorrent...")
 
+        # (category, info-hash) qB accepted or already had, and the adds that
+        # failed; a failure is only unstaged once the whole loop shows the
+        # same magnet was never accepted (a retry or a duplicate row may win).
+        accepted_keys: set = set()
+        failed_torrents: list = []
+        queued_unpersisted = 0
+
         for i, torrent in enumerate(torrents, 1):
             # Check if torrent already exists in qBittorrent
             if is_torrent_exists(torrent['magnet'], existing_hashes):
                 logger.info(f"[{i}/{total_torrents}] Skipping (already in qBittorrent): {torrent['title']}")
                 duplicate_count += 1
+                accepted_keys.add(_accept_key(torrent))
                 continue
 
             logger.info(f"[{i}/{total_torrents}] Adding: {torrent['title']}")
@@ -717,6 +791,7 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
             success = add_torrent_to_qbittorrent(session, torrent['magnet'], torrent['title'], mode, use_proxy, category_override)
 
             if success:
+                accepted_keys.add(_accept_key(torrent))
                 if torrent['type'] == 'hacked_subtitle':
                     hacked_subtitle_count += 1
                 elif torrent['type'] == 'hacked_no_subtitle':
@@ -730,7 +805,8 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
                 new_hash = extract_hash_from_magnet(torrent['magnet'])
                 if new_hash:
                     existing_hashes.add(new_hash)
-                _record_queued_acquisition(torrent, options.session_id)
+                if not _record_queued_acquisition(torrent, options.session_id):
+                    queued_unpersisted += 1
                 # ADR-036 Phase 2: emit TorrentQueued after successful qB add.
                 # Best-effort — _emit_event never raises; pipeline is unaffected.
                 _emit_event(
@@ -746,9 +822,26 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
                 )
             else:
                 failed_count += 1
+                failed_torrents.append(torrent)
 
             # Small delay between additions
             time.sleep(DELAY_BETWEEN_ADDITIONS)
+
+        unstaged: set = set()
+        unstage_failed: list = []
+        for torrent in failed_torrents:
+            # Accepted by info-hash, but the DELETE matches the exact URI.
+            uri_key = (torrent['type'], torrent['magnet'])
+            if _accept_key(torrent) not in accepted_keys and uri_key not in unstaged:
+                unstaged.add(uri_key)
+                if not _drop_rejected_history(torrent, options.session_id):
+                    unstage_failed.append(uri_key)
+        unstage_error = _hand_off_failed_unstages(options.session_id, unstage_failed, accepted_keys)
+        if queued_unpersisted and not unstage_error:
+            # The queued row resets a stale completion credential (BFR-052).
+            logger.error("Could not persist or hand off %d acquisition 'queued' row(s); "
+                         "failing the run", queued_unpersisted)
+            unstage_error = 'acquisition-queued-handoff-failed'
 
         # Generate summary
         successfully_added = hacked_subtitle_count + hacked_no_subtitle_count + subtitle_count + no_subtitle_count
@@ -807,7 +900,7 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
             logger.info("Skipping git commit - no credentials provided (commit will be handled by workflow)")
 
         commit_message = f"Auto-commit: Uploader results {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        commit_workflow_outputs(GitCommitRequest(
+        git_result = commit_workflow_outputs(GitCommitRequest(
             files_to_add=['logs/'],
             commit_message=commit_message,
             from_pipeline=from_pipeline,
@@ -816,6 +909,11 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
             git_repo_url=GIT_REPO_URL,
             git_branch=GIT_BRANCH,
         ))
+        if not git_result.committed and git_result.error:
+            logger.warning(
+                "Failed to publish uploader results to Git: %s",
+                mask_sensitive_info(git_result.error),
+            )
 
         result = QbUploaderResult(
             total_torrents=total_torrents,
@@ -829,6 +927,7 @@ def run_uploader(options: QbUploaderOptions) -> QbUploaderResult:
             no_subtitle_count=no_subtitle_count,
             csv_path=csv_filename,
             csv_ok=True,
+            error_reason=unstage_error,
         )
 
         # Log error if all torrent additions failed (when there were attempts);

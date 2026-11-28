@@ -253,6 +253,97 @@ class TestPikpakBridgeLogic:
         assert result.dry_run is True
         assert result.exit_code == 0
 
+    def test_run_bridge_reports_failed_git_publication_without_changing_result(
+        self, monkeypatch, caplog,
+    ):
+        """A Git publication failure is observable but does not change bridge output."""
+        import javdb.integrations.pikpak.bridge.service as pikpak_service
+        from javdb.integrations.pikpak.bridge.options import PikPakBridgeOptions
+        from javdb.workflow.git_side_effects import GitCommitResult
+
+        torrent = {
+            "hash": "a" * 40,
+            "name": "Test torrent",
+            "category": "JavDB",
+            "magnet_uri": "magnet:?xt=urn:btih:" + "a" * 40,
+            "added_on": (datetime.now() - timedelta(days=4)).timestamp(),
+        }
+
+        class FakeQBittorrentClient:
+            def get_torrents_multiple_categories(self, _categories):
+                return [torrent]
+
+        async def fake_process_pikpak_batch(*_args, **_kwargs):
+            return [], [(torrent["magnet_uri"], "remote refused")]
+
+        sensitive_git_error = (
+            "push rejected ghp_" + "b" * 35
+            + " https://bob:url-secret@example.invalid/repo.git password=plain-secret"
+        )
+        git_result = GitCommitResult(
+            committed=False,
+            skipped_reason=None,
+            error=sensitive_git_error,
+        )
+        commit_outputs = MagicMock(return_value=git_result)
+        monkeypatch.setattr(
+            pikpak_service, "initialize_proxy_helper", lambda *_args: None,
+        )
+        monkeypatch.setattr(
+            pikpak_service, "should_proxy_module", lambda *_args, **_kwargs: False,
+        )
+        monkeypatch.setattr(
+            pikpak_service,
+            "QBittorrentClient",
+            lambda *_args: FakeQBittorrentClient(),
+        )
+        monkeypatch.setattr(
+            pikpak_service,
+            "remove_completed_torrents_keep_files",
+            lambda *_args, **_kwargs: {},
+        )
+        monkeypatch.setattr(
+            pikpak_service, "_apply_cleanup_completed", lambda _stats: None,
+        )
+        monkeypatch.setattr(
+            pikpak_service, "process_pikpak_batch", fake_process_pikpak_batch,
+        )
+        monkeypatch.setattr(
+            pikpak_service, "save_to_pikpak_history", lambda *_args, **_kwargs: None,
+        )
+        monkeypatch.setattr(pikpak_service, "commit_workflow_outputs", commit_outputs)
+        monkeypatch.setattr(pikpak_service, "GIT_USERNAME", "user")
+        monkeypatch.setattr(pikpak_service, "GIT_PASSWORD", "token")
+        monkeypatch.setattr(pikpak_service, "GIT_REPO_URL", "https://example.invalid/repo.git")
+
+        result = pikpak_service.run_bridge(
+            PikPakBridgeOptions(days=3, dry_run=False),
+        )
+
+        assert result.total_torrents == 1
+        assert result.filtered_old == 1
+        assert result.successful_count == 0
+        assert result.failed_count == 1
+        assert result.uploaded_count == 0
+        assert result.delete_failed_count == 0
+        assert result.exit_code == 0
+        commit_outputs.assert_called_once()
+        assert (
+            "Failed to publish PikPak bridge results to Git: push rejected"
+        ) in caplog.text
+        assert "ghp_***MASKED***" in caplog.text
+        assert "https:***MASKED***@example.invalid/repo.git" in caplog.text
+        assert "bob" not in caplog.text
+        assert "password:***MASKED***" in caplog.text
+        assert "url-secret" not in caplog.text
+        assert "plain-secret" not in caplog.text
+        assert sensitive_git_error not in caplog.text
+        assert not any(
+            "Successfully committed" in record.message
+            or "Successfully published" in record.message
+            for record in caplog.records
+        )
+
     def test_filter_old_torrents(self):
         """Test filtering old torrents by date."""
         days = 3
@@ -488,7 +579,9 @@ class TestProcessPikpakBatchRouting:
                 )
             )
 
-        assert success == magnets
+        # Submitted entries carry the PikPak task (id, phase) so the bridge can
+        # gate qB deletion on completion.
+        assert success == [(m, 't1', '') for m in magnets]
         assert failed == []
         # path_to_id is cached per path → 2 unique paths, 2 calls.
         assert fake_client.path_to_id.await_count == 2
@@ -526,7 +619,9 @@ class TestProcessPikpakBatchRouting:
                 )
             )
 
-        assert success == magnets
+        # Submitted entries carry the PikPak task (id, phase) so the bridge can
+        # gate qB deletion on completion.
+        assert success == [(m, 't1', '') for m in magnets]
         assert failed == []
         # Folder resolution failed → fall back to account root (parent_id=None).
         fake_client.offline_download.assert_awaited_once()
@@ -564,7 +659,9 @@ class TestProcessPikpakBatchRouting:
                 )
             )
 
-        assert success == magnets
+        # Submitted entries carry the PikPak task (id, phase) so the bridge can
+        # gate qB deletion on completion.
+        assert success == [(m, 't1', '') for m in magnets]
         assert failed == []
         assert fake_client.path_to_id.await_count == 2
         parent_ids = [
@@ -572,6 +669,48 @@ class TestProcessPikpakBatchRouting:
             for call in fake_client.offline_download.await_args_list
         ]
         assert parent_ids == [None, 'id-javdb']
+
+
+class TestProcessPikpakBatchStorageFull:
+    """A full PikPak drive stops the batch instead of failing every magnet."""
+
+    @staticmethod
+    def _run(outcomes):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from javdb.integrations.pikpak.bridge import process_pikpak_batch
+
+        magnets = [f'magnet:?xt=urn:btih:{i}' for i in range(len(outcomes))]
+        fake_client = AsyncMock()
+        fake_client.path_to_id = AsyncMock(return_value=[])
+        fake_client.offline_download = AsyncMock(side_effect=[
+            Exception('Storage space is not enough') if o == 'full' else {'task': {'id': f't{i}'}}
+            for i, o in enumerate(outcomes)
+        ])
+        fake_client.get_quota_info = AsyncMock(return_value={'quota': {
+            'limit': str(10 * 1024**4), 'usage': str(10 * 1024**4), 'usage_in_trash': str(1024**4)}})
+        with patch('javdb.integrations.pikpak.bridge.service.PikPakApi', return_value=fake_client):
+            success, failed = asyncio.run(process_pikpak_batch(
+                magnets, 'user@example.com', 'pw', delay_between_requests=0,
+                root_folder='/Javdb_AutoSpider'))
+        return fake_client, success, failed
+
+    def test_stops_after_three_consecutive_storage_full_errors(self, caplog):
+        client, success, failed = self._run(['ok', 'full', 'full', 'full', 'ok', 'ok'])
+
+        # The last two magnets are never attempted: they stay in qB untouched.
+        assert client.offline_download.await_count == 4
+        assert [m for m, *_ in success] == ['magnet:?xt=urn:btih:0']
+        assert len(failed) == 3
+        client.get_quota_info.assert_awaited_once()
+        assert 'skipping 2 remaining' in caplog.text
+
+    def test_non_consecutive_storage_full_errors_do_not_stop(self):
+        client, success, failed = self._run(['full', 'full', 'ok', 'full', 'full', 'ok'])
+
+        assert client.offline_download.await_count == 6
+        assert len(success) == 2 and len(failed) == 4
+        client.get_quota_info.assert_not_awaited()
 
 
 class TestRemoveCompletedTorrentsKeepFiles:

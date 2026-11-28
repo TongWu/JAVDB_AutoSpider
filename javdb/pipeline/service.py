@@ -272,6 +272,8 @@ def main():
     email_cmd = ['python3', '-u', '-m', 'apps.cli.notify.email']
 
     args = parse_arguments()
+    from javdb.infra.config_snapshot_capture import capture_cli_start
+    capture_cli_start(vars(args))
     runner = SubprocessStepRunner()
     steps = []
     spider_result = None
@@ -420,13 +422,26 @@ def main():
 
         # 3. Run PikPak Bridge
         logger.info("Step 3: Running PikPak Bridge to clean up old torrents...")
-        pikpak_step = runner.run(
-            StepPolicy(name="pikpak_bridge", required=True, timeout_sec=3600),
-            pikpak_cmd + pikpak_args,
-        )
+        # Non-fatal: the bridge works on torrents from 3+ days ago, so its
+        # failure must not roll back today's spider session. The email still
+        # reports it as FAILED: analyze_pipeline_log matches the line below
+        # (keep its wording in sync). ERROR level so LOG_LEVEL=ERROR keeps it.
+        pikpak_policy = StepPolicy(name="pikpak_bridge", required=False, timeout_sec=3600)
+        pikpak_command = pikpak_cmd + pikpak_args
+        try:
+            pikpak_step = runner.run(pikpak_policy, pikpak_command)
+        except Exception as pikpak_error:
+            pikpak_step = _failed_step_from_exception(
+                pikpak_policy, pikpak_command, pikpak_error,
+            )
         steps.append(pikpak_step)
-        _raise_for_required_step(pikpak_step)
-        logger.info("✓ PikPak Bridge completed successfully")
+        if _step_failed(pikpak_step):
+            logger.error(
+                "PikPak Bridge failed (non-fatal): %s",
+                pikpak_step.failure_reason or pikpak_step.status,
+            )
+        else:
+            logger.info("✓ PikPak Bridge completed successfully")
 
         # 3.5 Run Rclone Dedup Executor (if enabled)
         if enable_dedup:

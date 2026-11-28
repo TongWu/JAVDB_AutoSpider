@@ -782,9 +782,8 @@ pub fn should_skip_recent_yesterday_release(
         return Ok(false);
     }
 
-    let cutoff = (Local::now() - chrono::Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
+    // Only a visit today (after yesterday ended) saw all of yesterday's magnets.
+    let cutoff = Local::now().format("%Y-%m-%d").to_string();
     let prefix = visited_str.get(..10).unwrap_or(&visited_str);
 
     Ok(prefix >= cutoff.as_str())

@@ -73,6 +73,37 @@ def test_login_refresh_and_sync_cookie_exist_and_typed(admin_client):
     assert "$ref" in op["responses"]["200"]["content"]["application/json"]["schema"]
 
 
+def test_session_commit_documents_top_level_commit_failed_response(admin_client):
+    schema = admin_client.get("/openapi.json").json()
+    operation = schema["paths"]["/api/sessions/{session_id}/commit"]["post"]
+
+    response = operation["responses"]["500"]
+    assert response["description"] == "Commit Failed"
+    assert response["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/SessionCommitFailedResponse"
+    }
+
+    envelope = schema["components"]["schemas"]["SessionCommitFailedResponse"]
+    assert envelope["required"] == ["error"]
+    assert envelope["properties"]["error"] == {
+        "$ref": "#/components/schemas/SessionCommitFailureDetail"
+    }
+
+    detail = schema["components"]["schemas"]["SessionCommitFailureDetail"]
+    assert detail["required"] == ["code", "message"]
+    assert detail["properties"]["code"]["type"] == "string"
+    assert detail["properties"]["message"]["type"] == "string"
+
+    committed = json.loads(
+        (_REPO_ROOT / "docs" / "api" / "openapi.json").read_text(encoding="utf-8")
+    )
+    assert (
+        committed["paths"]["/api/sessions/{session_id}/commit"]
+        ["post"]["responses"]["500"]
+        == response
+    )
+
+
 # Bearer-token security contract: every operation guarded by the shared JWT
 # dependency (_require_auth / require_role / _require_auth_or_token) must
 # advertise `security: [{"BearerAuth": []}]` so OpenAPI consumers know a token

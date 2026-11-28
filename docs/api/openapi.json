@@ -95,6 +95,10 @@
             "title": "Failed",
             "type": "integer"
           },
+          "offloaded": {
+            "title": "Offloaded",
+            "type": "integer"
+          },
           "queued": {
             "title": "Queued",
             "type": "integer"
@@ -114,6 +118,7 @@
           "completed",
           "stalled",
           "failed",
+          "offloaded",
           "total"
         ],
         "title": "AcquisitionSummary",
@@ -664,6 +669,21 @@
       },
       "CleanupStaleResponse": {
         "properties": {
+          "config_snapshot_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "captured",
+                  "snapshot_unavailable"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Snapshot Status"
+          },
           "details": {
             "items": {
               "additionalProperties": true,
@@ -675,6 +695,17 @@
           "dry_run": {
             "title": "Dry Run",
             "type": "boolean"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
           },
           "sessions_cleaned": {
             "title": "Sessions Cleaned",
@@ -699,10 +730,236 @@
         "title": "CleanupStaleResponse",
         "type": "object"
       },
+      "ConfigConsumer": {
+        "properties": {
+          "consumer": {
+            "enum": [
+              "api_process",
+              "cli_accessor",
+              "launched_job"
+            ],
+            "title": "Consumer",
+            "type": "string"
+          },
+          "digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Digest"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "not_observed_in_this_process",
+                  "capture_failed",
+                  "writes_forbidden",
+                  "observation_failed",
+                  "no_retained_evidence",
+                  "storage_unavailable",
+                  "invalid_evidence"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "snapshot": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConfigSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "observed",
+              "captured",
+              "unobservable",
+              "snapshot_unavailable"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "consumer",
+          "status",
+          "reason",
+          "snapshot",
+          "digest"
+        ],
+        "title": "ConfigConsumer",
+        "type": "object"
+      },
+      "ConfigConsumersResponse": {
+        "properties": {
+          "consumers": {
+            "items": {
+              "$ref": "#/components/schemas/ConfigConsumer"
+            },
+            "title": "Consumers",
+            "type": "array"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "consumers"
+        ],
+        "title": "ConfigConsumersResponse",
+        "type": "object"
+      },
+      "ConfigJobSnapshotsResponse": {
+        "properties": {
+          "consumers": {
+            "items": {
+              "$ref": "#/components/schemas/ConfigConsumer"
+            },
+            "title": "Consumers",
+            "type": "array"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "consumers",
+          "job_id"
+        ],
+        "title": "ConfigJobSnapshotsResponse",
+        "type": "object"
+      },
       "ConfigResponse": {
         "additionalProperties": true,
         "description": "GET /api/config returns the masked runtime config dict verbatim.",
         "title": "ConfigResponse",
+        "type": "object"
+      },
+      "ConfigSnapshot": {
+        "properties": {
+          "captured_at": {
+            "title": "Captured At",
+            "type": "string"
+          },
+          "consumer": {
+            "enum": [
+              "api_process",
+              "cli_accessor",
+              "launched_job"
+            ],
+            "title": "Consumer",
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/ConfigSnapshotField"
+            },
+            "title": "Fields",
+            "type": "array"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          },
+          "unobservable": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unobservable",
+            "type": "array"
+          }
+        },
+        "required": [
+          "consumer",
+          "captured_at",
+          "scope",
+          "unobservable",
+          "fields"
+        ],
+        "title": "ConfigSnapshot",
+        "type": "object"
+      },
+      "ConfigSnapshotField": {
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "present": {
+            "title": "Present",
+            "type": "boolean"
+          },
+          "sensitive": {
+            "title": "Sensitive",
+            "type": "boolean"
+          },
+          "source": {
+            "enum": [
+              "default",
+              "config_module",
+              "override_store",
+              "derived",
+              "launch_options",
+              "environment",
+              "unknown"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "key",
+          "source",
+          "sensitive",
+          "present"
+        ],
+        "title": "ConfigSnapshotField",
         "type": "object"
       },
       "ConsumptionRecentItem": {
@@ -1324,12 +1581,26 @@
       },
       "DispatchResponse": {
         "properties": {
+          "config_snapshot_status": {
+            "enum": [
+              "captured",
+              "snapshot_unavailable"
+            ],
+            "title": "Config Snapshot Status",
+            "type": "string"
+          },
           "dispatched": {
             "title": "Dispatched",
             "type": "boolean"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
           }
         },
         "required": [
+          "job_id",
+          "config_snapshot_status",
           "dispatched"
         ],
         "title": "DispatchResponse",
@@ -3227,6 +3498,21 @@
             "title": "Component",
             "type": "string"
           },
+          "config_snapshot_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "captured",
+                  "snapshot_unavailable"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Snapshot Status"
+          },
           "details": {
             "anyOf": [
               {
@@ -3239,18 +3525,50 @@
             ],
             "title": "Details"
           },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
           "message": {
             "title": "Message",
             "type": "string"
           },
           "ok": {
-            "title": "Ok",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ok"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dispatched",
+                  "unavailable"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
           }
         },
         "required": [
           "component",
-          "ok",
           "message"
         ],
         "title": "OnboardingTestResponse",
@@ -4280,6 +4598,21 @@
       },
       "QbFilterSmallResponse": {
         "properties": {
+          "config_snapshot_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "captured",
+                  "snapshot_unavailable"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Snapshot Status"
+          },
           "details": {
             "items": {
               "additionalProperties": true,
@@ -4295,6 +4628,17 @@
           "filtered_count": {
             "title": "Filtered Count",
             "type": "integer"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
           },
           "torrents_scanned": {
             "title": "Torrents Scanned",
@@ -4506,9 +4850,35 @@
       },
       "RcloneRunResponse": {
         "properties": {
+          "config_snapshot_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "captured",
+                  "snapshot_unavailable"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Snapshot Status"
+          },
           "dry_run": {
             "title": "Dry Run",
             "type": "boolean"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
           },
           "phase_results": {
             "additionalProperties": true,
@@ -4833,6 +5203,37 @@
         "title": "SecretsResponse",
         "type": "object"
       },
+      "SessionCommitFailedResponse": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/SessionCommitFailureDetail"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "SessionCommitFailedResponse",
+        "type": "object"
+      },
+      "SessionCommitFailureDetail": {
+        "properties": {
+          "code": {
+            "const": "commit.failed",
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "SessionCommitFailureDetail",
+        "type": "object"
+      },
       "SessionCommitPayload": {
         "properties": {
           "drop_pending": {
@@ -5029,9 +5430,35 @@
             "title": "Actions",
             "type": "array"
           },
+          "config_snapshot_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "captured",
+                  "snapshot_unavailable"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Snapshot Status"
+          },
           "dry_run": {
             "title": "Dry Run",
             "type": "boolean"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
           },
           "session_id": {
             "title": "Session Id",
@@ -5337,6 +5764,14 @@
             "title": "Cli Args",
             "type": "array"
           },
+          "config_snapshot_status": {
+            "enum": [
+              "captured",
+              "snapshot_unavailable"
+            ],
+            "title": "Config Snapshot Status",
+            "type": "string"
+          },
           "job_id": {
             "title": "Job Id",
             "type": "string"
@@ -5347,6 +5782,7 @@
           }
         },
         "required": [
+          "config_snapshot_status",
           "job_id",
           "status",
           "cli_args"
@@ -6013,6 +6449,14 @@
         "additionalProperties": true,
         "description": "Returned by POST /api/tasks/daily and POST /api/tasks/adhoc.",
         "properties": {
+          "config_snapshot_status": {
+            "enum": [
+              "captured",
+              "snapshot_unavailable"
+            ],
+            "title": "Config Snapshot Status",
+            "type": "string"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -6027,6 +6471,7 @@
           }
         },
         "required": [
+          "config_snapshot_status",
           "job_id",
           "status",
           "created_at"
@@ -6959,6 +7404,145 @@
           }
         ],
         "summary": "Update Config"
+      }
+    },
+    "/api/config/consumers": {
+      "get": {
+        "operationId": "get_config_consumers_api_config_consumers_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigConsumersResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Forbidden"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get Config Consumers"
+      }
+    },
+    "/api/config/job-snapshots/{job_id}": {
+      "get": {
+        "operationId": "get_config_job_snapshots_api_config_job_snapshots__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigJobSnapshotsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "detail"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get Config Job Snapshots"
       }
     },
     "/api/config/meta": {
@@ -15712,6 +16296,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionCommitFailedResponse"
+                }
+              }
+            },
+            "description": "Commit Failed"
           }
         },
         "security": [

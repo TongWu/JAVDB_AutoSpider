@@ -460,7 +460,7 @@ class _BanningBackend(_DynamicBackend):
     def results(self):
         while self._pending:
             page_num = self._pending.popleft()
-            task = SimpleNamespace(meta={'page_num': page_num})
+            task = SimpleNamespace(meta={'page_num': page_num}, login_exhausted=False)
             yield SimpleNamespace(
                 success=False, data=None, task=task,
                 worker_name='w1', error='all_proxies_banned',
@@ -558,3 +558,148 @@ class TestParseAllSummaryReporting:
         # decision nobody took.
         out = self._pages_pair(capsys, page_scan_stop_reason='exhausted')
         assert 'to last page with results (exhausted)' not in out
+
+
+def _tagged_html(*cards) -> str:
+    """An index page whose cards carry exactly the given tag lists."""
+    items = ''.join(
+        '<div class="item"><a href="/v/t%d" class="box">'
+        '<div class="video-title"><strong>TAG-%d</strong> Title</div>'
+        '<div class="meta">2026-08-08</div>'
+        '<div class="tags has-addons">%s</div></a></div>'
+        % (i, i, ''.join('<span class="tag">%s</span>' % t for t in tags))
+        for i, tags in enumerate(cards)
+    )
+    return '<html><body><div class="movie-list h cols-4">' + items + '</div></body></html>'
+
+
+class TestIndexGuardInputs:
+    """BFR-052: both scan paths report what the run_service guard needs."""
+
+    def _install_pages(self, monkeypatch, pages):
+        class _NoSleep:
+            def sleep(self):
+                pass
+
+            def apply_volume_multiplier(self, *args, **kwargs):
+                pass
+
+        monkeypatch.setattr(index_mod, '_sleep_manager', lambda runtime=None: _NoSleep())
+        requested = []
+
+        def fetch(page_url, session, **kwargs):
+            page_num = kwargs['page_num']
+            requested.append(page_num)
+            html = pages.get(page_num)
+            if html is None:
+                return (None, False, False, kwargs['use_proxy'], kwargs['use_cf_bypass'], False)
+            return (html, True, False, kwargs['use_proxy'], kwargs['use_cf_bypass'], False)
+
+        monkeypatch.setattr(index_mod, 'fetch_index_page_with_fallback', fetch)
+        return requested
+
+    def test_sequential_counts_an_unread_page_and_keeps_scanning(self, monkeypatch):
+        monkeypatch.setattr(index_mod, 'PAGE_SCAN_DYNAMIC', False, raising=False)
+        requested = self._install_pages(monkeypatch, {1: _html(5), 3: _html(5)})
+
+        result = _run_sequential(end_page=3)
+
+        assert requested == [1, 2, 3]
+        assert result['unread_pages'] == 1
+        assert result['unread_pages_before_last_valid'] == 1
+
+    def test_sequential_parse_all_separates_a_gap_from_the_trailing_end(self, monkeypatch):
+        # --all: page 2 is a gap (page 3 was read after it); pages 4-6 are the
+        # unreadable run that ends the sweep.
+        self._install_pages(monkeypatch, {1: _html(5), 3: _html(5)})
+
+        result = _run_sequential(end_page=1, parse_all=True)
+
+        assert result['unread_pages'] == 4
+        assert result['unread_pages_before_last_valid'] == 1
+
+    def test_sequential_parse_all_trailing_unread_pages_are_not_a_gap(self, monkeypatch):
+        self._install_pages(monkeypatch, {1: _html(5), 2: _html(5)})
+
+        result = _run_sequential(end_page=1, parse_all=True)
+
+        assert result['unread_pages'] == 3
+        assert result['unread_pages_before_last_valid'] == 0
+
+    def test_sequential_page1_counts(self, monkeypatch):
+        monkeypatch.setattr(index_mod, 'PAGE_SCAN_DYNAMIC', False, raising=False)
+        page1 = _tagged_html(
+            ['含中字磁鏈', '今日新種'],
+            ['含磁鏈', '昨日首種'],
+            ['CnSub DL (renamed)', '今日新種'],  # fresh, no known magnet label
+            ['含磁鏈'],                         # not fresh
+        )
+        self._install_pages(monkeypatch, {1: page1})
+
+        result = _run_sequential(end_page=1)
+
+        assert (result['page1_cards'], result['page1_fresh'], result['page1_fresh_unlabeled']) == (4, 3, 1)
+        assert result['unread_pages'] == 0
+
+    def test_renamed_badge_text_reads_as_zero_fresh(self, monkeypatch):
+        monkeypatch.setattr(index_mod, 'PAGE_SCAN_DYNAMIC', False, raising=False)
+        self._install_pages(monkeypatch, {1: _tagged_html(['含磁鏈', '今日新片'])})
+
+        result = _run_sequential(end_page=1)
+
+        assert (result['page1_cards'], result['page1_fresh']) == (1, 0)
+
+    def test_sequential_unreadable_page1_reads_zero(self, monkeypatch):
+        monkeypatch.setattr(index_mod, 'PAGE_SCAN_DYNAMIC', False, raising=False)
+        self._install_pages(monkeypatch, {2: _html(5)})
+
+        result = _run_sequential(end_page=2)
+
+        assert (result['page1_cards'], result['page1_fresh'], result['unread_pages']) == (0, 0, 1)
+
+    def test_scan_not_starting_at_page1_does_not_measure_it(self, monkeypatch):
+        monkeypatch.setattr(index_mod, 'PAGE_SCAN_DYNAMIC', False, raising=False)
+        self._install_pages(monkeypatch, {2: _html(5)})
+
+        result = _run_sequential(start_page=2, end_page=2)
+
+        assert 'page1_fresh' not in result
+
+    def test_parallel_counts_a_failed_page_and_page1(self, monkeypatch):
+        monkeypatch.setattr(index_mod, 'PAGE_SCAN_DYNAMIC', False, raising=False)
+
+        class _FailingSecondPageBackend(_DynamicBackend):
+            def results(self):
+                for result in super().results():
+                    if result.task.meta['page_num'] == 2:
+                        result = SimpleNamespace(
+                            success=False, data=None, task=result.task,
+                            worker_name='w1', error='all_proxies_banned',
+                        )
+                    yield result
+
+        result = _run_parallel(_FailingSecondPageBackend({}, default_fresh=3), monkeypatch, end_page=3)
+
+        assert result['unread_pages'] == 1
+        assert result['unread_pages_before_last_valid'] == 1
+        assert (result['page1_cards'], result['page1_fresh'], result['page1_fresh_unlabeled']) == (5, 3, 0)
+
+    def test_parallel_fixed_range_end_of_content_is_reported(self, monkeypatch):
+        # With the dynamic scan off the policy is never fed, so the post-loop
+        # must record the stop itself or the daily guard cannot see it.
+        monkeypatch.setattr(index_mod, 'PAGE_SCAN_DYNAMIC', False, raising=False)
+
+        class _EmptySecondPageBackend(_DynamicBackend):
+            def results(self):
+                for result in super().results():
+                    if result.task.meta['page_num'] == 2:
+                        result.data = {
+                            'html': '', 'has_movie_list': False,
+                            'is_valid_empty': True, 'page_result': None, 'fresh': 0,
+                        }
+                    yield result
+
+        result = _run_parallel(_EmptySecondPageBackend({}, default_fresh=5), monkeypatch, end_page=3)
+
+        assert result['page_scan_stop_reason'] == 'end-of-content'
+        assert result['unread_pages'] == 0

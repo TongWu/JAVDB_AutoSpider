@@ -37,6 +37,24 @@ Common issues and their solutions for JAVDB AutoSpider.
 - Expected when every index entry was filtered out (already in history, already in rclone inventory, or a release-date skip). The run reports `parsed 0` and is not a failure.
 - The spider always materialises the CSV it reports downstream, so the uploader sees an empty-but-valid file and exits cleanly with "No torrent links found in CSV file".
 
+**Spider fails with "No magnet extracted from N detail pages"**
+- The run attempted at least 10 detail pages (parsed + failed) and extracted no magnet from any of them. That points to a JavDB markup change or to detail pages being unreachable, not to a quiet day, so the run exits non-zero instead of reporting success (BFR-051, BFR-052).
+- The run result's `failure_reason` is `detail_fetch_failed` when no detail page could be fetched or parsed at all (Cloudflare or login wall on detail pages only, or `div#magnets-content` removed), and `zero_magnets_extracted` when pages parsed but had no magnet.
+- Check the failed movies list in the run summary, then fetch one detail page and compare its magnet list markup with `javdb/parsing/fallback/detail_parser.py` and the Rust parser.
+
+**Spider fails with "All N parsed detail pages lacked the tags / lead gender a content-filter rule needs"**
+- A tag `include` / `regex_include` or `require_lead` rule could not read its data on any of at least 10 parsed pages (`failure_reason` `content_filter_data_missing`). Such pages are kept rather than dropped, but the detail parser has likely stopped reading tags, actors or gender.
+- Compare the tag and actor markup of one detail page with the parsers. A strict rule that drops movies on real data never triggers this.
+
+**Daily spider fails with "Index guard: ..."**
+- A daily run checks its index scan before it fetches any detail page or opens a session, so a failure here stages nothing and a rerun starts clean (BFR-052). Ad-hoc runs (`--url`) and `--href-file` runs are not checked and never get the warning below.
+- `index_pages_unread`: an index page in the daily range could not be read after the full proxy / CF-bypass fallback (or the pool died). Under `--all`, only an unread page followed by a readable one fails the run; unread pages at the end of the sweep still end it. Re-run DailyIngestion the same day, before yesterday-badged movies age out.
+- `index_end_of_content`: a daily page looked like the end of the listing (empty `movie-list`, `empty-message` or "No result"). The homepage never ends inside the scan, so this is markup drift or a block page.
+- `index_page1_not_fresh`: page 1 had no cards, or none carried a today/yesterday badge (`今日新種` / `Today` ...). Page 1 lists the newest magnets, so this is badge, tag or card markup drift, not a quiet day.
+- `index_page1_magnet_labels_missing`: at least 3 fresh page-1 cards, and at least a quarter of them, carry no known magnet label (`含磁鏈` / `DL` / `含中字磁鏈` / `CnSub DL`), most likely a renamed subtitle label.
+- For the last two, run `IndexProbe.yml` and read its `tag_histogram` for the new labels, then update the sets in `javdb/pipeline/index_selection.py`.
+- A page 1 where fewer than half of the cards are fresh only logs `Index guard warning: ...` (also in the step summary and the email); the run stays green.
+
 ## qBittorrent Issues
 
 **Cannot connect to qBittorrent**
@@ -83,6 +101,7 @@ Common issues and their solutions for JAVDB AutoSpider.
 
 **Spider exits with code 2**
 - Exit code 2 indicates a proxy ban was detected during the session.
+- A ban that leaves a daily index page unread now fails earlier, with exit 1 and `Index guard: index_pages_unread` (see Spider Issues).
 - Session-scoped cooldowns apply for that run only.
 - Add more proxies or wait for the next scheduled run.
 

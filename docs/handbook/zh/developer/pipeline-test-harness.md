@@ -279,3 +279,6 @@ from tests.harness import golden_path, load_golden, save_golden
 
 仅覆盖进程内领域逻辑。子进程编排（`step_runner` 进程管理、CLI 参数解析）**不**在
 此处验证——由独立的轻量 smoke 测试覆盖。
+
+物理分库与 D1 请求/故障边界测试请参阅
+[贴近生产存储语义的测试配置](storage-test-profile.md)。

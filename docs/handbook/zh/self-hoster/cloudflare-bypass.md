@@ -33,8 +33,9 @@ GET http://{service_host}:{port}/html?url={urlencoded_target}
 
 > **这不是 request mirroring。** 上游 CloudflareBypassForScraping v2 确实还提供
 > request-mirroring 模式（由 `x-hostname` 请求头启用）以及 `/cookies?url=` 端点。
-> 本仓库只使用 `/html?url=`，并且从不发送 `x-hostname`。设置该请求头会让服务切换到
-> mirroring 模式，把字面路径 `/html?url=...` 转发给目标站点。
+> 本仓库通过 `/html?url=` 抓取页面，并且从不发送 `x-hostname`。只有登录在一处用到 `/cookies?url=`：
+> Cloudflare 质询登录 POST 时，从该代理的 bypass 服务取得 `cf_clearance` 和服务的 User-Agent，再重试一次登录。
+> 设置 `x-hostname` 请求头会让服务切换到 mirroring 模式，把字面路径 `/html?url=...` 转发给目标站点。
 
 ### 网络拓扑
 
@@ -62,18 +63,57 @@ Spider → proxy (proxy_ip:7890) → http://127.0.0.1:8000 → CF Bypass → htt
 
 ### 1. 安装 CloudflareBypassForScraping
 
+运行按 digest 锁定的 Docker 镜像。本项目的 x86 主机跑的就是它（上游提交 `bcdf2fc`，
+早于 v3.0，浏览器为 Chrome 146）。该 digest 只包含 `linux/amd64` 镜像：
+
+```bash
+docker pull ghcr.io/sarperavci/cloudflarebypassforscraping@sha256:0e679c1c0f6ac3209d233c2b7e99737f39a137987171b5bf30b15ef53a01ce33
+```
+
+> **锁定版本。** 用镜像 digest 运行服务，不要用 `:latest`。
+> 上游 2026-10-25 发布的 v3.0 更换了引擎和默认行为，`:latest` 现在指向它。
+>
+> 爬虫的 TLS 伪装和浏览器请求头（`javdb/infra/request.py` 中的
+> `curl_cffi_impersonate` 和 `BROWSER_HEADERS`）与服务所用的浏览器保持一致，
+> 目前是 Windows 上的 Chrome 146。服务签发的 `cf_clearance` 只在 User-Agent
+> 和指纹相同时才被接受，所以升级时两边要一起改。
+
+上游没有发布这个版本的 `linux/arm64` 镜像。在 ARM64 主机上，请从锁定的提交自行构建镜像，
+并用 `cfbypass:bcdf2fc` 标签代替 digest：
+
 ```bash
 git clone https://github.com/sarperavci/CloudflareBypassForScraping.git
 cd CloudflareBypassForScraping
-pip install -r requirements.txt
+git checkout bcdf2fc06ccc7b05e6ae27e29d8ff18e34e4dac3
+# cloakbrowser 0.7.0 起每次启动都需要许可证密钥；0.6.5 无密钥时下载 Chrome 146
+sed -i 's/^cloakbrowser$/cloakbrowser==0.6.5/' server_requirements.txt
+docker build -t cfbypass:bcdf2fc .
 ```
+
+其余依赖仍未锁版本，所以使用前请确认 `/cookies?url=` 返回的 `user_agent` 仍然是 Chrome 146。
+
+从源码安装（`git checkout bcdf2fc06ccc7b05e6ae27e29d8ff18e34e4dac3` 后执行
+`pip install -r server_requirements.txt`）无法复现同一版本：该文件的依赖全都没有锁版本，
+包括自带浏览器的 `cloakbrowser`，全新安装会装上另一个 Chrome。它还需要 Python 3.12+
+和 Xvfb。请优先使用镜像。
 
 ### 2. 启动服务
 
 ```bash
-python app.py              # 默认端口 8000
-python app.py --port 8000  # 显式指定端口
+docker run -d --name cfbypass --restart unless-stopped \
+  -p 127.0.0.1:8000:8000 \
+  --entrypoint sh ghcr.io/sarperavci/cloudflarebypassforscraping@sha256:0e679c1c0f6ac3209d233c2b7e99737f39a137987171b5bf30b15ef53a01ce33 \
+  -c 'rm -f /tmp/.X99-lock /tmp/.X11-unix/X99; exec /app/docker-entrypoint.sh'
 ```
+
+其中的 `rm` 会清掉原地重启过的容器可能残留的 Xvfb 锁文件；不清的话服务会对每个请求返回
+HTTP 500（见[故障排查](#故障排查)）。`CF_BYPASS_VIA_PROXY=True` 时绑定 `127.0.0.1`；
+只有 `CF_BYPASS_VIA_PROXY=False` 时才把 `8000:8000` 发布到公网接口。
+
+该服务没有任何认证：能访问到端口的人都能使用它，并且 `POST /cache/clear` 会迫使它重新解决所有验证。
+发布到公网时，请在防火墙或安全组中只放行爬虫 runner 的出口 IP。做不到的话，请改用
+`CF_BYPASS_VIA_PROXY=True` 并绑定回环地址（见
+[让绕过服务脱离公网](#让绕过服务脱离公网cf_bypass_via_proxy)）。
 
 ### 3. 配置爬虫
 
@@ -174,12 +214,18 @@ CF_BYPASS_VIA_PROXY = True
 服务仅绑定到 `127.0.0.1`，将其从公网移除。
 
 **前提：** proxy 软件必须允许转发到 `127.0.0.1`。Clash/mihomo 默认允许；Squid 默认
-通过内置的 `http_access deny to_localhost` 规则拦截回环——需在该 deny 行之前加上
-`http_access allow to_localhost`（或删除该 deny），proxy 才能访问绕过服务：
+通过内置的 `http_access deny to_localhost` 规则拦截回环——保留该 deny，并在它之前加上
+下面那条受限的 allow 规则，让 proxy 只能访问绕过服务、访问不到回环上的其他服务。
+这样一来，绕过服务的私密程度就等于 proxy 的私密程度：能使用 proxy 的人都能访问它，
+所以 proxy 本身必须只对 runner 开放（来源 IP ACL 或 proxy 认证）：
 
 ```squid
-# squid.conf —— 放行转发到仅绑定回环地址的绕过服务
-http_access allow to_localhost
+# squid.conf —— 放在 "http_access deny to_localhost" 之前。Squid 在第一条匹配处停止，
+# 所以来源和端口条件必须写在同一条 allow 规则里。
+acl runners src 203.0.113.0/24    # runner 的出口 IP
+acl cf_bypass_port port 8000      # CF_BYPASS_SERVICE_PORT（或该 proxy 在 CF_BYPASS_PORT_MAP 中的端口）
+acl cf_bypass_dst dst 127.0.0.1/32 # 只匹配绕过服务，不是整个 127.0.0.0/8
+http_access allow runners cf_bypass_dst cf_bypass_port
 ```
 
 ### 按 proxy 覆盖端口（`CF_BYPASS_PORT_MAP`）
@@ -284,3 +330,8 @@ curl -x http://proxy_ip:7890 "http://127.0.0.1:8000/html?url=https%3A%2F%2Fjavdb
 
 - 也可以运行 `python3 -m apps.cli.ops.cf_bypass_probe --proxy <name> --verbose`，
   它会自行解析拓扑与该 proxy 的端口
+
+**绕过服务对每个请求都返回 `{"detail":"Failed to bypass Cloudflare protection"}`（HTTP 500）：**
+- 如果服务日志显示 `Missing X server or $DISPLAY`，说明镜像的虚拟显示器（Xvfb）没有启动。原地重启过的容器可能残留旧的显示器锁文件，导致 Xvfb 起不来。
+- 重建容器，或者在 entrypoint 运行前删除残留的锁文件。
+- 之前失败遗留的浏览器驱动进程会随容器重建一并清掉。

@@ -424,8 +424,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 logger.error("Cleanup of session %s failed: %s", s.get("session_id"), s.get("error"))
         elif s.get("action") == "skipped":
             logger.warning(
-                "Refusing to clean up audit-mode finalizing session %s — "
-                "WriteMode=%s; manual investigation required.",
+                "Refusing to clean up finalizing session %s with "
+                "non-pending WriteMode=%s; manual investigation required.",
                 s.get("session_id"), s.get("write_mode"),
             )
         elif s.get("action") == "needs_manual_review":

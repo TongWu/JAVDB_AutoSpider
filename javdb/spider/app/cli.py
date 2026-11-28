@@ -35,6 +35,10 @@ def parse_arguments():
                         help='Enable history filter for ad-hoc mode (by default, ad-hoc mode ignores history for reading)')
     parser.add_argument('--url', type=str,
                         help='Custom URL to scrape (add ?page=x for pages)')
+    parser.add_argument('--href-file', type=str,
+                        help='Backfill: process the detail pages listed in this file '
+                             '(one "<href>[<TAB><video_code>]" per line) instead of index '
+                             'pages. Daily rules apply (history, rclone filter, dedup).')
     parser.add_argument(
         '--result-json',
         type=str,
@@ -71,4 +75,7 @@ def parse_arguments():
     parser.add_argument('--redownload-threshold', type=float, default=None,
                         help='Size increase threshold for re-download (default: 0.30 = 30%%)')
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.href_file and args.url:
+        parser.error('--href-file cannot be combined with --url')
+    return args

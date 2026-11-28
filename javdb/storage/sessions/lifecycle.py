@@ -104,6 +104,7 @@ def transition(
     *,
     db_path: Optional[str] = None,
     reason: Optional[str] = None,
+    require_authoritative_write: bool = False,
 ) -> int:
     """Validate, then dispatch to the matching ``_db_reports`` primitive.
 
@@ -113,6 +114,8 @@ def transition(
             ``committed``/``failed``).
         db_path: Database path forwarded to the primitive.
         reason: Optional failure reason (only used for ``-> failed``).
+        require_authoritative_write: Fail and roll back the local status update
+            if its DualConnection records a new authoritative D1 failure.
 
     Returns:
         Number of ReportSessions rows updated by the primitive. An
@@ -128,14 +131,26 @@ def transition(
         # Idempotent no-op: nothing to write.
         return 0
     if to == FINALIZING:
-        return _db_begin_finalize_session(session_id, db_path=db_path)
+        return _db_begin_finalize_session(
+            session_id,
+            db_path=db_path,
+            require_authoritative_write=require_authoritative_write,
+        )
     if to == FAILED:
         return _db_mark_session_failed(session_id, db_path=db_path, reason=reason)
     if to == COMMITTED:
         # finalizing->committed uses the strict primitive;
         # in_progress->committed (staging fast-path) uses the loose one.
         if frm == FINALIZING:
-            return _db_finish_commit_session(session_id, db_path=db_path)
-        return _db_mark_session_committed(session_id, db_path=db_path)
+            return _db_finish_commit_session(
+                session_id,
+                db_path=db_path,
+                require_authoritative_write=require_authoritative_write,
+            )
+        return _db_mark_session_committed(
+            session_id,
+            db_path=db_path,
+            require_authoritative_write=require_authoritative_write,
+        )
     # Unreachable: can_transition already rejected unknown targets.
     raise IllegalTransition(f"unknown target status {to!r}")

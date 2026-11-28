@@ -8,6 +8,8 @@ Architecture decision records, implementation plans, bug fix records, and archit
 
 - [CONTEXT.md](design/CONTEXT.md) — Domain language glossary
 - [architecture/](design/architecture/) — Module mappings and reorganization plans
+- [2026-09-19 audit reservations](design/architecture/2026-09-19-audit-issue-reservations.md) ([中文](design/architecture/2026-09-19-audit-issue-reservations.zh.md)) — 14 defect issues and five improvement proposals with reserved BFR/ADR numbers
+- [ADR-061 consumer configuration evidence](design/ADR-061-Consumer-Config-Job-Snapshots/ADR-061-consumer-config-job-snapshots.md) — accepted design; implementation pending independent review
 - [design/](design/) — Design records organized by ADR/BFR folder, with IMPs co-located inside parent ADR folders
 - [_archive/](design/_archive/) — Completed or superseded ADR/BFR folders
 - [_templates/](design/_templates/) — ADR and BFR templates
@@ -38,7 +40,9 @@ Architecture, API docs, and contribution guides.
 | API Usage Guide | [api-usage-guide.md](handbook/en/developer/api-usage-guide.md) | [api-usage-guide.md](handbook/zh/developer/api-usage-guide.md) |
 | CLI Reference | [cli-reference.md](handbook/en/developer/cli-reference.md) | [cli-reference.md](handbook/zh/developer/cli-reference.md) |
 | History System | [history-system.md](handbook/en/developer/history-system.md) | [history-system.md](handbook/zh/developer/history-system.md) |
+| Native Parser Property Corpus | [native-parser-property-corpus.md](handbook/en/developer/native-parser-property-corpus.md) | [native-parser-property-corpus.md](handbook/zh/developer/native-parser-property-corpus.md) |
 | Pipeline Test Harness | [pipeline-test-harness.md](handbook/en/developer/pipeline-test-harness.md) | [pipeline-test-harness.md](handbook/zh/developer/pipeline-test-harness.md) |
+| Production Storage Test Profile | [storage-test-profile.md](handbook/en/developer/storage-test-profile.md) | [storage-test-profile.md](handbook/zh/developer/storage-test-profile.md) |
 | Publish to Public | [publish-to-public.md](handbook/en/developer/publish-to-public.md) | [publish-to-public.md](handbook/zh/developer/publish-to-public.md) |
 | Smoke Checklist | [smoke-checklist.md](handbook/en/developer/smoke-checklist.md) | [smoke-checklist.md](handbook/zh/developer/smoke-checklist.md) |
 
@@ -49,6 +53,7 @@ Rollback procedures, troubleshooting, and daily maintenance.
 | Guide | English | 中文 |
 |-------|---------|------|
 | D1 Rollback | [d1-rollback.md](handbook/en/ops/d1-rollback.md) | [d1-rollback.md](handbook/zh/ops/d1-rollback.md) |
+| D1 Backup Restore Rehearsal | [d1-rehearsal.md](handbook/en/ops/d1-rehearsal.md) | [d1-rehearsal.md](handbook/zh/ops/d1-rehearsal.md) |
 | Troubleshooting | [troubleshooting.md](handbook/en/ops/troubleshooting.md) | [troubleshooting.md](handbook/zh/ops/troubleshooting.md) |
 | Logging | [logging.md](handbook/en/ops/logging.md) | [logging.md](handbook/zh/ops/logging.md) |
 | Migration Scripts | [migration-scripts.md](handbook/en/ops/migration-scripts.md) | [migration-scripts.md](handbook/zh/ops/migration-scripts.md) |

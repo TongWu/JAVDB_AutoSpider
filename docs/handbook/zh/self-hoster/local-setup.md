@@ -47,8 +47,8 @@ pip install -r requirements.txt
 # SOCKS5 proxy 支持
 pip install "requests[socks]"
 
-# 基于 OCR 的验证码识别（还需要 tesseract-ocr 系统包）
-pip install pytesseract Pillow
+# JavDB 登录用的本地验证码 OCR（安装后约 400MB；见 javdb-login.md）
+pip install -r requirements-captcha.txt
 ```
 
 ## 步骤 3 —— 创建 config.py

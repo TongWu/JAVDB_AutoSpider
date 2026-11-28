@@ -33,12 +33,14 @@ from javdb.pipeline.index_code_blacklist import (
 )
 from javdb.pipeline.index_selection import (
     count_new_release_entries,
+    page1_health,
     select_index_entries,
 )
 from javdb.spider.url_helper import detect_url_type
 from javdb.spider.filename_helper import generate_output_csv_name_from_html
 
 from javdb.spider.fetch.fallback import (
+    AdhocLoginFailedError,
     get_page_url,
     validate_index_html,
 )
@@ -281,6 +283,13 @@ def fetch_all_index_pages_parallel(
                     page_num, worker_tag,
                     result.error or "unknown", progress,
                 )
+                # Same contract as the sequential ad-hoc path: a page lost to a
+                # failed login aborts the run (exit 1) instead of a partial or
+                # empty CSV that reads as a clean run (BFR-052).
+                if custom_url is not None and result.task.login_exhausted:
+                    raise AdhocLoginFailedError(
+                        f"Login failed on index page {page_num} (parallel)"
+                    )
 
             if result.success and result.data:
                 data = result.data
@@ -401,6 +410,10 @@ def fetch_all_index_pages_parallel(
 
     sorted_pages = sorted(results_by_page.keys())
     consecutive_empty = 0
+    # BFR-052 daily index guard inputs (see run_service._index_failure_reason).
+    unread_pages = 0
+    unread_pages_before_last_valid = 0
+    page1 = page1_health(None) if start_page == 1 else {}
 
     _sentinel_field_health.start_run()  # ADR-035: begin per-run field-health (parallel path)
     family_blacklist_counts: dict[str, int] = {}
@@ -413,10 +426,12 @@ def fetch_all_index_pages_parallel(
 
         if not result.success:
             logger.warning("[Page %d] Fetch failed (parallel), skipping", page_num)
+            unread_pages += 1
             continue
 
         if not result.data:
             logger.info("[Page %d] No data returned (parallel)", page_num)
+            unread_pages += 1
             consecutive_empty += 1
             if consecutive_empty >= max_consecutive_empty:
                 break
@@ -425,9 +440,13 @@ def fetch_all_index_pages_parallel(
         data = result.data
         if data.get('is_valid_empty'):
             logger.info("[Page %d] End of content reached (no more pages available)", page_num)
+            # The fixed-range path never feeds the policy; record it like the
+            # sequential path does so the daily guard sees it.
+            policy.force_stop(STOP_END_OF_CONTENT)
             break
 
         if not data.get('has_movie_list'):
+            unread_pages += 1
             consecutive_empty += 1
             if consecutive_empty >= max_consecutive_empty:
                 break
@@ -435,6 +454,7 @@ def fetch_all_index_pages_parallel(
 
         consecutive_empty = 0
         last_valid_page = page_num
+        unread_pages_before_last_valid = unread_pages
         html = data['html']
 
         p1_count = 0
@@ -443,6 +463,8 @@ def fetch_all_index_pages_parallel(
         page_result = data.get('page_result')
         if page_result is None:
             page_result = parse_index_page(html, page_num)
+        if page_num == 1:
+            page1 = page1_health(page_result)
         _acc = _sentinel_field_health.current()
         if _acc is not None and page_result is not None:
             _acc.observe("index", page_result.movies)  # ADR-035 piggyback
@@ -514,6 +536,9 @@ def fetch_all_index_pages_parallel(
         'use_cf_bypass': use_cf_bypass,
         'csv_path': csv_path,
         'last_valid_page': last_valid_page,
+        'unread_pages': unread_pages,
+        'unread_pages_before_last_valid': unread_pages_before_last_valid,
+        **page1,
     }
 
 

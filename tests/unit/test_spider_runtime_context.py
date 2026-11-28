@@ -13,15 +13,19 @@ def test_runtime_instances_do_not_share_detail_state():
     assert second.detail.parsed_links == set()
 
 
-def test_runtime_instances_do_not_share_login_budget_state():
+def test_runtime_instances_share_login_attempt_counters_but_not_the_budget():
+    # ADR-063 D7: attempt counters are process-wide so a backfill chunk's fresh
+    # runtime does not reset the per-process bound; the budget stays per runtime.
     first = SpiderRuntime()
     second = SpiderRuntime()
 
     first.login.login_attempts_per_proxy["proxy-a"] = 2
     first.login.login_total_attempts = 2
+    first.login.login_total_budget = 99
 
-    assert second.login.login_attempts_per_proxy == {}
-    assert second.login.login_total_attempts == 0
+    assert second.login.login_attempts_per_proxy == {"proxy-a": 2}
+    assert second.login.login_total_attempts == 2
+    assert second.login.login_total_budget != 99
 
 
 def test_runtime_instances_do_not_share_proxy_ban_html_files():

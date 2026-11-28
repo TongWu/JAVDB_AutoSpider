@@ -189,7 +189,9 @@ def save_parsed_movie_to_history(history_file, href, phase, video_code,
                 },
             )
             for cat, magnet in filtered.items():
-                if magnet is None:
+                # An empty magnet means "category not found"; staging it would
+                # commit a NULL-magnet TorrentHistory row (BFR-052).
+                if not magnet:
                     continue
                 history_repo.stage_torrent(
                     active_sid,
@@ -233,7 +235,8 @@ def batch_update_last_visited(history_file, visited_hrefs, *, session_id):
         _ensure_db()
     if use_sqlite():
         updated = HistoryRepo(session_id=session_id).batch_update_last_visited(
-            list(visited_hrefs)
+            list(visited_hrefs),
+            video_codes=visited_hrefs if isinstance(visited_hrefs, dict) else None,
         )
         if updated:
             logger.debug(f"Updated last_visited_datetime for {updated} movies")
@@ -747,7 +750,7 @@ if not use_sqlite():
         # the call signature identical across storage modes.
         _rust_batch_update_last_visited = batch_update_last_visited
         def batch_update_last_visited(history_file, visited_hrefs, *, session_id):  # noqa: F811
-            return _rust_batch_update_last_visited(history_file, visited_hrefs)
+            return _rust_batch_update_last_visited(history_file, set(visited_hrefs))
         logger.debug("Rust history manager loaded - using high-performance Rust implementation")
     except ImportError as e:
         logger.warning(f"Rust history manager not available (ImportError: {e}) - using pure-Python implementation")

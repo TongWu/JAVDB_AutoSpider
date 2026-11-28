@@ -1,0 +1,84 @@
+# .github/workflows/ProxyLoginProbe.yml
+name: Proxy Login Probe
+
+# BFR-051: run the JavDB login once through each PROXY_POOL proxy and report
+# which ones pass. Read-only: the cookie is discarded and nothing is written to
+# config, D1 or the login-state DO. Each run logs in once per probed proxy.
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Comma-separated proxy names to probe (empty = all)'
+        required: false
+        default: ''
+        type: string
+      delay:
+        description: 'Seconds between proxies'
+        required: false
+        default: '20'
+        type: string
+      runner:
+        description: 'Runner type (same tier DailyIngestion uses to reach javdb)'
+        required: false
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - 'ubuntu-latest'
+          - 'self-hosted'
+
+concurrency:
+  group: proxy-login-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    environment: Production
+    env:
+      TZ: Asia/Singapore
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python, venv, dependencies, Rust extension
+        uses: ./.github/actions/setup-python-env
+        with:
+          python-version: '3.11'
+
+      - name: Install local captcha OCR (ddddocr)
+        # Same solver DailyIngestion uses; without it login falls back to the AI solver.
+        continue-on-error: true
+        run: pip install -r requirements-captcha.txt
+
+      - name: Generate config.py from GitHub Variables and Secrets
+        env:
+          VAR_PROXY_MODE: ${{ vars.PROXY_MODE }}
+          VAR_PROXY_POOL_JSON: ${{ secrets.PROXY_POOL_JSON }}
+          VAR_PROXY_MODULES_JSON: ${{ vars.PROXY_MODULES_JSON }}
+          VAR_CF_BYPASS_SERVICE_PORT: ${{ vars.CF_BYPASS_SERVICE_PORT || '8000' }}
+          VAR_CF_BYPASS_ENABLED: ${{ vars.CF_BYPASS_ENABLED || 'True' }}
+          VAR_CF_BYPASS_VIA_PROXY: ${{ vars.CF_BYPASS_VIA_PROXY || 'False' }}
+          VAR_CF_BYPASS_PORT_MAP_JSON: ${{ vars.CF_BYPASS_PORT_MAP_JSON || '{}' }}
+          VAR_JAVDB_USERNAME: ${{ secrets.JAVDB_USERNAME }}
+          VAR_JAVDB_PASSWORD: ${{ secrets.JAVDB_PASSWORD }}
+          VAR_GPT_API_URL: ${{ secrets.GPT_API_URL }}
+          VAR_GPT_API_KEY: ${{ secrets.GPT_API_KEY }}
+          VAR_CAPTCHA_MODEL: ${{ vars.CAPTCHA_MODEL || 'qwen-vl-ocr' }}
+          VAR_BASE_URL: ${{ vars.BASE_URL || 'https://javdb.com' }}
+          VAR_REQUEST_TIMEOUT: ${{ vars.REQUEST_TIMEOUT || '30' }}
+          VAR_LOG_LEVEL: ${{ vars.LOG_LEVEL || 'INFO' }}
+        run: python3 -m apps.cli.ops.config_generator --github-actions
+
+      - name: Probe login per proxy
+        env:
+          INPUT_ONLY: ${{ inputs.only }}
+          INPUT_DELAY: ${{ inputs.delay }}
+        run: python3 -m apps.cli.ops.login_probe --only "$INPUT_ONLY" --delay "${INPUT_DELAY:-20}"

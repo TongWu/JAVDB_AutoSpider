@@ -509,13 +509,17 @@ class HistoryRepo:
         from javdb.storage.db._db_reports import db_pending_session_stats
         return db_pending_session_stats(session_id, db_path=self._db_path)
 
-    def batch_update_last_visited(self, hrefs: List[str]) -> int:
+    def batch_update_last_visited(
+        self, hrefs: List[str], video_codes: Optional[dict] = None,
+    ) -> int:
         """Bump LastVisited on each href; staging-aware under pending mode."""
         from javdb.storage.db._db_history_write import db_batch_update_last_visited
+        kwargs = {"video_codes": video_codes} if video_codes else {}
         return db_batch_update_last_visited(
             hrefs,
             db_path=self._db_path,
             session_id=self._require_session(),
+            **kwargs,
         )
 
     def batch_update_movie_actors(
@@ -873,6 +877,145 @@ class HistoryRepo:
         return int(row["cnt"] if not isinstance(row, dict) else row.get("cnt", 0))
 
     @staticmethod
+    def list_zero_torrent_movies(
+        conn, *, since: str, after_id: int = 0, limit: int = 300,
+    ) -> list[dict]:
+        """Movies touched since ``since`` that own no TorrentHistory row.
+
+        Backfill source for runs whose detail parser yielded no magnets
+        (2026-09-07 .. 2026-11-19). Ordered by ``Id`` so batches advance with
+        an ``after_id`` cursor: a movie the rerun skips (e.g. already on GDrive)
+        still stays zero-torrent, so "still zero" cannot mark progress.
+        """
+        rows = conn.execute(
+            "SELECT m.Id AS Id, m.Href AS Href, m.VideoCode AS VideoCode "
+            "FROM MovieHistory m "
+            "WHERE m.Id > ? "
+            "AND COALESCE(m.DateTimeUpdated, m.DateTimeCreated, '') >= ? "
+            "AND NOT EXISTS (SELECT 1 FROM TorrentHistory t WHERE t.MovieHistoryId = m.Id) "
+            "ORDER BY m.Id LIMIT ?",
+            [int(after_id), since, int(limit)],
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    # A TorrentHistory row whose derived quality columns were never filled
+    # (BFR-052 #9: the Rust categorizer dropped them).
+    _QUALITY_MISSING = "(t.ResolutionType IS NULL OR COALESCE(t.FileCount, 0) = 0)"
+
+    @staticmethod
+    def _movie_ids_filter(movie_ids) -> str:
+        """``AND t.MovieHistoryId IN (...)`` for an exact target set, else "".
+        Ids are inlined as ints (no bound-parameter cap on D1)."""
+        if not movie_ids:
+            return ""
+        return f" AND t.MovieHistoryId IN ({','.join(str(int(i)) for i in movie_ids)})"
+
+    @staticmethod
+    def list_torrents_missing_quality(
+        conn, *, since: str = "", after_id: int = 0, limit: int = 50, movie_ids=(),
+    ) -> list[dict]:
+        """TorrentHistory rows with ResolutionType NULL or FileCount 0, for the
+        next ``limit`` movies after MovieHistory ``after_id`` (Id order), with
+        the movie's Href. ``movie_ids`` restricts it to exactly those movies.
+        ``since`` bounds the row's last write (DateTimeUpdated, else
+        DateTimeCreated): an upsert rewrites the quality columns but keeps
+        DateTimeCreated."""
+        rows = conn.execute(
+            "SELECT m.Id AS MovieId, m.Href AS Href, m.VideoCode AS VideoCode, "
+            "t.Id AS TorrentId, t.MagnetUri AS MagnetUri, "
+            "t.ResolutionType AS ResolutionType, t.FileCount AS FileCount "
+            "FROM (SELECT DISTINCT t.MovieHistoryId AS Id FROM TorrentHistory t "
+            f"      WHERE t.MovieHistoryId > ? AND {HistoryRepo._QUALITY_MISSING} "
+            f"      {HistoryRepo._movie_ids_filter(movie_ids)} "
+            "      AND COALESCE(t.DateTimeUpdated, t.DateTimeCreated, '') >= ? "
+            "      ORDER BY t.MovieHistoryId LIMIT ?) c "
+            "JOIN MovieHistory m ON m.Id = c.Id "
+            "JOIN TorrentHistory t ON t.MovieHistoryId = m.Id "
+            f"WHERE {HistoryRepo._QUALITY_MISSING} "
+            "AND COALESCE(t.DateTimeUpdated, t.DateTimeCreated, '') >= ? "
+            "ORDER BY m.Id, t.Id",
+            [int(after_id), since, int(limit), since],
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def backfill_torrent_quality(
+        conn, movie_id: int, updates: list[tuple[int, Optional[int], int]],
+    ) -> None:
+        """Recompute one movie's HiResIndicator, then fill a still-missing
+        ResolutionType / FileCount on its ``(torrent_id, resolution,
+        file_count)`` rows (a value another writer set meanwhile is kept).
+        Touches no other column.
+
+        The flag goes first, already counting the planned resolutions: on D1
+        every statement commits on its own, so if a later row update fails
+        that row stays missing and the next run re-selects the movie and
+        recomputes the flag. Flag-last could leave it stale with every row
+        filled, i.e. never re-selected. A final recompute from the rows as
+        stored corrects the planned guess when a concurrent writer's value
+        was kept instead; if that last statement fails, the movie may no
+        longer be selected, and ``list_hires_recompute_candidates`` +
+        ``recompute_hires`` are the recovery path. Raises when a non-strict
+        DualConnection swallowed a D1 write, so callers report the movie."""
+        failures_before = getattr(conn, "d1_failure_count", 0)
+        planned_hires = any(r is not None and r >= 2560 for _t, r, _f in updates)
+        conn.execute(
+            "UPDATE MovieHistory SET HiResIndicator = (EXISTS ("
+            "SELECT 1 FROM TorrentHistory WHERE MovieHistoryId = ? "
+            "AND ResolutionType >= 2560) OR ?) WHERE Id = ?",
+            [int(movie_id), int(planned_hires), int(movie_id)],
+        )
+        for torrent_id, resolution, file_count in updates:
+            conn.execute(
+                "UPDATE TorrentHistory SET "
+                "ResolutionType = COALESCE(ResolutionType, ?), "
+                "FileCount = CASE WHEN COALESCE(FileCount, 0) = 0 THEN ? ELSE FileCount END "
+                "WHERE Id = ? AND MovieHistoryId = ?",
+                [resolution, int(file_count), int(torrent_id), int(movie_id)],
+            )
+        HistoryRepo.recompute_hires(conn, movie_id)
+        if getattr(conn, "d1_failure_count", 0) > failures_before:
+            raise RuntimeError("D1 torrent-quality backfill write failed")
+
+    @staticmethod
+    def recompute_hires(conn, movie_id: int) -> None:
+        """Set one movie's HiResIndicator from its stored TorrentHistory rows.
+        Raises when a non-strict DualConnection swallowed the D1 write."""
+        failures_before = getattr(conn, "d1_failure_count", 0)
+        conn.execute(
+            "UPDATE MovieHistory SET HiResIndicator = EXISTS ("
+            "SELECT 1 FROM TorrentHistory WHERE MovieHistoryId = ? "
+            "AND ResolutionType >= 2560) WHERE Id = ?",
+            [int(movie_id), int(movie_id)],
+        )
+        if getattr(conn, "d1_failure_count", 0) > failures_before:
+            raise RuntimeError("D1 HiResIndicator write failed")
+
+    @staticmethod
+    def list_hires_recompute_candidates(
+        conn, *, since: str = "", after_id: int = 0, limit: int = 50, movie_ids=(),
+    ) -> list[dict]:
+        """The next ``limit`` movies after ``after_id`` (Id order, only
+        ``movie_ids`` when given) owning a
+        TorrentHistory row written since ``since`` (same filter as
+        ``list_torrents_missing_quality``), with the stored HiResIndicator and
+        the value its rows imply (``ExpectedHiRes``). Independent of missing
+        quality columns, so it still finds a flag whose recompute failed."""
+        rows = conn.execute(
+            "SELECT m.Id AS MovieId, m.VideoCode AS VideoCode, "
+            "COALESCE(m.HiResIndicator, 0) AS HiResIndicator, "
+            "EXISTS (SELECT 1 FROM TorrentHistory t WHERE t.MovieHistoryId = m.Id "
+            "        AND t.ResolutionType >= 2560) AS ExpectedHiRes "
+            "FROM (SELECT DISTINCT t.MovieHistoryId AS Id FROM TorrentHistory t "
+            f"      WHERE t.MovieHistoryId > ? {HistoryRepo._movie_ids_filter(movie_ids)} "
+            "      AND COALESCE(t.DateTimeUpdated, t.DateTimeCreated, '') >= ? "
+            "      ORDER BY t.MovieHistoryId LIMIT ?) c "
+            "JOIN MovieHistory m ON m.Id = c.Id ORDER BY m.Id",
+            [int(after_id), since, int(limit)],
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @staticmethod
     def list_pending_movie_writes(conn, session_id: str) -> list[dict]:
         """Return active pending movie-history rows for *session_id*."""
         rows = conn.execute(
@@ -918,6 +1061,26 @@ class HistoryRepo:
             "WHERE SessionId = ? AND ApplyState = 'pending'",
             [session_id],
         )
+        return int(cur.rowcount or 0)
+
+    @staticmethod
+    def drop_pending_torrent_write(conn, session_id: str, category: str, magnet_uri: str) -> int:
+        """Drop one staged torrent row whose qBittorrent add was rejected.
+
+        Without this the session commit would record the magnet as
+        downloaded and block that category on later runs (BFR-051).
+        Raises when a non-strict DualConnection swallowed the D1 DELETE, so
+        callers keep the row for a retry instead of treating it as dropped.
+        """
+        failures_before = getattr(conn, "d1_failure_count", 0)
+        cur = conn.execute(
+            "DELETE FROM PendingTorrentHistoryWrites "
+            "WHERE SessionId = ? AND Category = ? AND MagnetUri = ? "
+            "AND ApplyState = 'pending'",
+            [session_id, category, magnet_uri],
+        )
+        if getattr(conn, "d1_failure_count", 0) > failures_before:
+            raise RuntimeError("D1 DELETE of the rejected torrent's pending row failed")
         return int(cur.rowcount or 0)
 
     @staticmethod

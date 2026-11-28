@@ -31,6 +31,15 @@ on:
         required: false
         default: false
         type: boolean
+      repair_failed_live:
+        description: "One-off repair instead of the passes: 'failed' outcomes live in qB -> 'stalled'. dry-run counts only."
+        required: false
+        default: 'off'
+        type: choice
+        options:
+          - 'off'
+          - 'dry-run'
+          - 'apply'
 
 concurrency:
   group: reconcile-library
@@ -51,6 +60,7 @@ jobs:
       D1_STARTUP_REPLAY_ENABLED: ${{ vars.D1_STARTUP_REPLAY_ENABLED || 'false' }}
       INPUT_STALLED_AFTER_DAYS: ${{ inputs.stalled_after_days || '7' }}
       INPUT_DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      INPUT_REPAIR_FAILED_LIVE: ${{ inputs.repair_failed_live || 'off' }}
 
     steps:
       - name: Checkout repository
@@ -69,10 +79,16 @@ jobs:
         env:
           # qBittorrent: used by both acquisition and ownership passes.
           VAR_QB_URL: ${{ secrets.QB_URL }}
+          VAR_QB_VERIFY_TLS: ${{ vars.QB_VERIFY_TLS }}
+          VAR_QB_ALLOW_INSECURE_HTTP: ${{ vars.QB_ALLOW_INSECURE_HTTP }}
+          VAR_REQUEST_TIMEOUT: ${{ vars.REQUEST_TIMEOUT || '30' }}
           VAR_QB_USERNAME: ${{ secrets.QB_USERNAME }}
           VAR_QB_PASSWORD: ${{ secrets.QB_PASSWORD }}
-          VAR_TORRENT_CATEGORY: ${{ vars.TORRENT_CATEGORY }}
-          VAR_TORRENT_CATEGORY_ADHOC: ${{ vars.TORRENT_CATEGORY_ADHOC }}
+          # Optional dedicated adhoc qB. When configured, acquisition
+          # reconciliation reads it before inferring an outcome is absent.
+          VAR_QB_URL_ADHOC: ${{ secrets.QB_URL_ADHOC }}
+          VAR_QB_USERNAME_ADHOC: ${{ secrets.QB_USERNAME_ADHOC || secrets.QB_USERNAME }}
+          VAR_QB_PASSWORD_ADHOC: ${{ secrets.QB_PASSWORD_ADHOC || secrets.QB_PASSWORD }}
           # Rclone: ownership pass collects from gdrive via RcloneInventory
           # (already populated by WeeklyDedup). RCLONE_NAS_REMOTE is intentionally
           # unset here; the nas collector is a forward-compat stub that logs and
@@ -107,6 +123,19 @@ jobs:
             CMD+=(--dry-run)
           fi
 
+          # One-off repair replaces the passes for this run; the next hourly
+          # run re-tracks the reset rows.
+          if [ "$INPUT_REPAIR_FAILED_LIVE" != "off" ]; then
+            CMD=(python3 -m apps.cli.ops.reconcile --repair-failed-live --json)
+            if [ "$INPUT_REPAIR_FAILED_LIVE" = "apply" ]; then
+              if [ "$INPUT_DRY_RUN" = "true" ]; then
+                echo "::error::repair_failed_live=apply conflicts with dry_run=true"
+                exit 1
+              fi
+              CMD+=(--apply)
+            fi
+          fi
+
           mkdir -p logs
           echo "Executing: STORAGE_BACKEND=d1 ${CMD[*]}"
           STORAGE_BACKEND=d1 "${CMD[@]}" > logs/reconcile_library.jsonl
@@ -129,6 +158,7 @@ jobs:
             echo "- Storage backend: d1"
             echo "- Stalled-after days: $INPUT_STALLED_AFTER_DAYS"
             echo "- Dry run: $INPUT_DRY_RUN"
+            echo "- Repair failed-but-live: $INPUT_REPAIR_FAILED_LIVE"
             echo ""
             if [ -f logs/reconcile_library.jsonl ]; then
               echo "Last output line:"

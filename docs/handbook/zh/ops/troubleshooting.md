@@ -37,6 +37,24 @@ JAVDB AutoSpider 的常见问题及解决方案。
 - 当所有索引条目都被过滤掉（已在历史记录中、已在 rclone 清单中，或被发行日期规则跳过）时属于预期行为。该次运行报告 `parsed 0`，不算失败。
 - 爬虫始终会实际生成它向下游上报的那个 CSV，因此上传器会读到一个内容为空但格式合法的文件，并以"No torrent links found in CSV file"正常退出。
 
+**爬虫失败并提示 "No magnet extracted from N detail pages"**
+- 这次运行尝试了至少 10 个详情页（已解析 + 失败），却没有从任何页面提取到磁链。这通常说明 JavDB 改了页面结构，或详情页无法访问，而不是当天没有新内容，所以运行会以非零状态退出，而不是报告成功（BFR-051、BFR-052）。
+- 若完全无法抓取或解析任何详情页（仅详情页遇到 Cloudflare 或登录墙，或 `div#magnets-content` 被移除），运行结果的 `failure_reason` 为 `detail_fetch_failed`；若页面能解析但没有磁链，则为 `zero_magnets_extracted`。
+- 查看运行摘要中的失败影片列表，然后抓取一个详情页，把它的磁链列表结构与 `javdb/parsing/fallback/detail_parser.py` 和 Rust 解析器对照。
+
+**爬虫失败并提示 "All N parsed detail pages lacked the tags / lead gender a content-filter rule needs"**
+- 在至少 10 个已解析页面上，tag `include` / `regex_include` 或 `require_lead` 规则都读不到所需数据（`failure_reason` 为 `content_filter_data_missing`）。这些页面会被保留而不是丢弃，但详情页解析器很可能已经读不到 tag、演员或性别。
+- 把一个详情页的 tag 与演员结构与解析器对照。规则过严、基于真实数据丢弃影片时不会触发此项。
+
+**每日爬虫失败并提示 "Index guard: ..."**
+- 每日运行会在抓取任何详情页、创建会话之前检查索引扫描结果，所以在这里失败不会暂存任何数据，重跑即可从头开始（BFR-052）。临时运行（`--url`）和 `--href-file` 运行不做此检查，也不会出现下面的警告。
+- `index_pages_unread`：每日范围内有索引页在完整的代理 / CF 绕过回退之后仍无法读取（或代理池全部失效）。在 `--all` 下，只有其后还有可读页的不可读页才会使运行失败；扫描末尾的不可读页仍只是结束扫描。请在当天重跑 DailyIngestion，以免带「昨日」徽章的影片过期。
+- `index_end_of_content`：某个每日页面看起来像列表末尾（空的 `movie-list`、`empty-message` 或 "No result"）。首页在扫描范围内不会结束，所以这是页面结构变化或拦截页。
+- `index_page1_not_fresh`：第 1 页没有卡片，或者没有任何卡片带今日/昨日徽章（`今日新種` / `Today` 等）。第 1 页列出的是最新的磁链，所以这是徽章、标签或卡片结构变化，而不是当天没有新内容。
+- `index_page1_magnet_labels_missing`：第 1 页的新种卡片中至少有 3 张、且至少四分之一没有任何已知磁链标签（`含磁鏈` / `DL` / `含中字磁鏈` / `CnSub DL`），最可能是中字标签改名。
+- 对后两种情况，运行 `IndexProbe.yml`，从其 `tag_histogram` 中找出新标签，然后更新 `javdb/pipeline/index_selection.py` 中的标签集合。
+- 第 1 页新种卡片不足一半时只会记录 `Index guard warning: ...`（同时出现在步骤摘要和邮件中），运行保持成功。
+
 ## qBittorrent 问题
 
 **无法连接到 qBittorrent**
@@ -83,6 +101,7 @@ JAVDB AutoSpider 的常见问题及解决方案。
 
 **爬虫以退出码 2 退出**
 - 退出码 2 表示在会话期间检测到代理被封禁。
+- 如果封禁导致每日索引页无法读取，现在会更早失败，退出码为 1，并提示 `Index guard: index_pages_unread`（见爬虫问题）。
 - 会话范围的冷却仅适用于该次运行。
 - 添加更多代理或等待下次计划运行。
 

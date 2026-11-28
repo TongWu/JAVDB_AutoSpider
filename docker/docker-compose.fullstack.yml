@@ -4,8 +4,9 @@ services:
   api:
     build:
       context: ..
-      dockerfile: docker/Dockerfile
+      dockerfile: docker/Dockerfile.api
     container_name: javdb-api
+    user: "10001:10001"
     working_dir: /app
     command: ["python3", "-m", "uvicorn", "apps.api.server:app", "--host", "0.0.0.0", "--port", "8100"]
     ports:
@@ -17,8 +18,16 @@ services:
       - ADMIN_USERNAME=${ADMIN_USERNAME:?ADMIN_USERNAME is required}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
     volumes:
-      - ../reports:/app/reports
-      - ../logs:/app/logs
+      - type: bind
+        source: ../.docker-runtime/reports
+        target: /app/reports
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../.docker-runtime/logs
+        target: /app/logs
+        bind:
+          create_host_path: false
       - ../.env:/app/.env
 
   web:

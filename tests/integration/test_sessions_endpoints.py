@@ -5,8 +5,6 @@ POST /api/sessions/{id}/rollback, POST /api/sessions/{id}/commit.
 """
 from __future__ import annotations
 
-import sqlite3
-
 import pytest
 
 
@@ -212,12 +210,43 @@ def test_commit_site_drift_returns_409(admin_client, seeded_session_id, monkeypa
     assert "critical drift" in r.json()["detail"]["error"]["message"]
 
 
+def test_commit_runtime_error_returns_commit_failed(
+    admin_client,
+    seeded_session_id,
+    monkeypatch,
+):
+    """History-drop failures keep the documented HTTP error shape."""
+    import javdb.storage.sessions as sessions_lib
+
+    def _drop_failure(_req):
+        raise RuntimeError("drop pending history writes failed for 'S1': injected")
+
+    monkeypatch.setattr(
+        sessions_lib,
+        "commit_session",
+        _drop_failure,
+    )
+
+    r = admin_client.post(
+        f"/api/sessions/{seeded_session_id}/commit",
+        json={"force": False, "drop_pending": True},
+    )
+
+    assert r.status_code == 500
+    assert r.json() == {
+        "error": {
+            "code": "commit.failed",
+            "message": "drop pending history writes failed for 'S1': injected",
+        }
+    }
+
+
 # ── Task 14: POST /api/sessions/{id}/rollback ────────────────────────────────
 
 def test_rollback_dry_run_returns_plan(admin_client, seeded_session_id):
     r = admin_client.post(
         f"/api/sessions/{seeded_session_id}/rollback",
-        json={"dry_run": True, "include_pending": True, "restore_from_audit": True},
+        json={"dry_run": True, "include_pending": True},
     )
     assert r.status_code == 200
     body = r.json()
@@ -228,7 +257,7 @@ def test_rollback_dry_run_returns_plan(admin_client, seeded_session_id):
 def test_rollback_requires_admin(readonly_client):
     r = readonly_client.post(
         "/api/sessions/any-id/rollback",
-        json={"dry_run": True, "include_pending": False, "restore_from_audit": True},
+        json={"dry_run": True, "include_pending": False},
     )
     assert r.status_code in (401, 403)
 
@@ -236,6 +265,6 @@ def test_rollback_requires_admin(readonly_client):
 def test_rollback_unknown_session_404(admin_client):
     r = admin_client.post(
         "/api/sessions/nonexistent/rollback",
-        json={"dry_run": True, "include_pending": False, "restore_from_audit": True},
+        json={"dry_run": True, "include_pending": False},
     )
     assert r.status_code == 404

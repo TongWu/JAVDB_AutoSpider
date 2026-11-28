@@ -7,6 +7,7 @@ import logging
 import pytest
 
 from javdb.ops.reconcile.models import ConsumptionResult, OwnershipResult, ReconcileResult
+from javdb.ops.reconcile import service as reconcile_service
 
 from apps.cli.ops import reconcile as reconcile_cli
 
@@ -50,30 +51,60 @@ def test_main_falls_back_on_nonpositive_config_default(monkeypatch, capsys, capl
     assert [r.message for r in caplog.records] == ["Invalid RECONCILE_STALLED_DAYS; falling back to 7"]
 
 
-def test_main_uses_configured_categories_by_default(monkeypatch, capsys):
+def test_main_scans_all_categories_by_default(monkeypatch, capsys):
+    """AdHoc can use any qB category (e.g. 顶级); a configured-category scan
+    would infer those live torrents absent and walk them to 'failed'."""
     captured = {}
-
-    def _cfg(name, default):
-        values = {
-            "TORRENT_CATEGORY": "Movies",
-            "TORRENT_CATEGORY_ADHOC": "One Off",
-        }
-        return values.get(name, default)
 
     def _run(options):
         captured["options"] = options
         return ReconcileResult()
 
-    monkeypatch.setattr(reconcile_cli, "cfg", _cfg)
     monkeypatch.setattr(reconcile_cli, "setup_logging", lambda **kwargs: None)
     monkeypatch.setattr(reconcile_cli, "run", _run)
 
-    rc = reconcile_cli.main(["--json"])
+    rc = reconcile_cli.main(["--pass", "acquisition", "--json"])
 
     assert rc == 0
-    assert captured["options"].categories == ("Movies", "One Off")
+    assert captured["options"].categories == (None,)
     assert captured["options"].infer_absent is True
     capsys.readouterr()
+
+
+@pytest.mark.parametrize("argv, apply", [
+    (["--repair-failed-live", "--json"], False),
+    (["--repair-failed-live", "--apply", "--json"], True),
+])
+def test_repair_failed_live_is_dry_run_unless_apply(monkeypatch, capsys, argv, apply):
+    calls = []
+
+    def _repair(*, apply):
+        calls.append(apply)
+        return {"failed_live": 3, "reset": 3 if apply else 0, "errors": []}
+
+    monkeypatch.setattr(reconcile_cli, "setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr(reconcile_cli, "reset_live_failed", _repair)
+    monkeypatch.setattr(reconcile_cli, "run", lambda options: pytest.fail("pass ran"))
+
+    assert reconcile_cli.main(argv) == 0
+    assert calls == [apply]
+    out = json.loads(capsys.readouterr().out)
+    assert out["repair_failed_live"]["failed_live"] == 3
+
+
+def test_apply_without_repair_is_rejected(monkeypatch):
+    monkeypatch.setattr(reconcile_cli, "run", lambda options: pytest.fail("pass ran"))
+    with pytest.raises(SystemExit) as exc:
+        reconcile_cli.main(["--apply"])
+    assert exc.value.code == 2
+
+
+def test_apply_with_dry_run_is_rejected_before_any_write(monkeypatch):
+    monkeypatch.setattr(reconcile_cli, "reset_live_failed",
+                        lambda **kwargs: pytest.fail("repair ran"))
+    with pytest.raises(SystemExit) as exc:
+        reconcile_cli.main(["--repair-failed-live", "--apply", "--dry-run"])
+    assert exc.value.code == 2
 
 
 def test_main_category_override_disables_absent_inference(monkeypatch, capsys):
@@ -210,6 +241,45 @@ def test_main_returns_nonzero_when_run_raises(monkeypatch, capsys):
     assert captured.out == ""
     assert "Error: boom" in captured.err
     assert "Traceback" not in captured.err
+
+
+def test_main_serializes_factory_failure_as_acquisition_error(monkeypatch, capsys):
+    """A qB construction failure is an expected incomplete snapshot, not CLI 1."""
+    class _EmptyOutcomeRepo:
+        def list_active(self):
+            return []
+
+    def _failing_factory():
+        raise RuntimeError("primary login failed")
+
+    monkeypatch.setattr(
+        reconcile_service,
+        "_build_qb_clients",
+        lambda: {"primary": _failing_factory},
+    )
+    monkeypatch.setattr(reconcile_cli, "setup_logging", lambda **kwargs: None)
+    monkeypatch.setattr(
+        reconcile_cli,
+        "run",
+        lambda options: reconcile_service.run(options, repo=_EmptyOutcomeRepo()),
+    )
+
+    rc = reconcile_cli.main(["--pass", "acquisition", "--json"])
+
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {
+        "acquisition": {
+            "observed": 0,
+            "outcomes_updated": 0,
+            "marked_downloading": 0,
+            "marked_completed": 0,
+            "marked_stalled": 0,
+            "marked_failed": 0,
+            "errors": ["primary qB read failed: primary login failed"],
+        },
+    }
 
 
 def test_parser_rejects_unknown_source():

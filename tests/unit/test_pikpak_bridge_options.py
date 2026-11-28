@@ -24,7 +24,11 @@ def test_pikpak_cli_individual_turns_off_batch_mode():
     assert options.batch_mode is False
 
 
-def test_pikpak_result_default_exit_code_matches_current_cli_behavior():
+def test_pikpak_result_per_torrent_failures_exit_zero():
     result = PikPakBridgeResult(total_torrents=4, filtered_old=4, failed_count=4)
 
     assert result.exit_code == 0
+
+
+def test_pikpak_result_systemic_error_exits_nonzero():
+    assert PikPakBridgeResult(errors=("PikPak login failed",)).exit_code == 1

@@ -18,6 +18,7 @@ from javdb.pipeline.index_code_blacklist import (
 )
 from javdb.pipeline.index_selection import (
     count_new_release_entries,
+    page1_health,
     select_index_entries,
     IGNORE_RELEASE_DATE_FILTER,
 )
@@ -81,6 +82,61 @@ def _empty_index_result(
         'effective_end_page': None,
         'page_scan_stop_reason': None,
     }
+
+
+def load_href_file_entries(path: str) -> list[dict]:
+    """Read detail-page entries for an ``--href-file`` (backfill) run.
+
+    One movie per line: ``<href><TAB><video_code>``. ``href`` may be the
+    ``/v/xxx`` path or a full javdb URL; blank lines and ``#`` comments are
+    skipped, duplicates keep their first occurrence. ``video_code`` may be
+    empty (MovieHistory rows staged visit-only had none, BFR-051): the detail
+    runner then takes it from the detail page and applies the rclone filter
+    after the fetch instead of before. The entries carry no index tags, so
+    none is treated as a today/yesterday release.
+    """
+    entries: list[dict] = []
+    seen: set[str] = set()
+    with open(path, encoding='utf-8') as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith('#'):
+                continue
+            href, _, video_code = line.partition('\t')
+            href, video_code = href.strip(), video_code.strip()
+            if '://' in href:
+                href = '/' + href.split('://', 1)[1].split('/', 1)[-1]
+            if not href.startswith('/v/') or href in seen:
+                logger.warning(
+                    f"[href-file] Skipping line (needs '/v/<id>[<TAB><video_code>]', no duplicates): {line!r}"
+                )
+                continue
+            seen.add(href)
+            entries.append({
+                'href': href,
+                'video_code': video_code,
+                'page': 0,
+                'actor': '',
+                'rate': '',
+                'comment_number': '',
+                'is_today_release': False,
+                'is_yesterday_release': False,
+            })
+    return entries
+
+
+def href_file_index_result(
+    path: str, csv_path: str, use_proxy: bool, use_cf_bypass: bool, end_page: int,
+) -> dict:
+    """Index-stage result for ``--href-file``: no pages are fetched; every
+    listed movie goes to the detail stage as a phase-1 entry."""
+    result = _empty_index_result(csv_path, use_proxy, use_cf_bypass, end_page)
+    result['all_index_results_phase1'] = load_href_file_entries(path)
+    logger.info(
+        f"[href-file] Loaded {len(result['all_index_results_phase1'])} movies from {path}; "
+        "index pages are not fetched"
+    )
+    return result
 
 
 def build_page_scan_policy(
@@ -217,6 +273,10 @@ def _fetch_all_index_pages_sequential(
     page_num = start_page
     last_scanned_page = 0
     consecutive_empty_pages = 0
+    # BFR-052 daily index guard inputs (see run_service._index_failure_reason).
+    unread_pages = 0
+    unread_pages_before_last_valid = 0
+    page1 = page1_health(None) if start_page == 1 else {}
     csv_name_resolved = False
 
     _sentinel_field_health.start_run()  # ADR-035: begin per-run field-health
@@ -276,6 +336,7 @@ def _fetch_all_index_pages_sequential(
         if not index_html:
             logger.info(f"[Page {page_num}] no movie list found (page fetch failed or does not exist)")
             consecutive_empty_pages += 1
+            unread_pages += 1
             # ADR-057 D5: a page we could not read is unknown, not fresh-free.
             # The policy is consulted before the empty-page tolerance so a
             # configured unreadable budget is spent in full and the run reports
@@ -295,6 +356,7 @@ def _fetch_all_index_pages_sequential(
         if not has_movie_list:
             logger.warning(f"[Page {page_num}] No movie list found after all fallback attempts")
             consecutive_empty_pages += 1
+            unread_pages += 1
             policy.observe(page_num, fresh=None)
             if not parse_all and not policy.should_continue_after(page_num):
                 break
@@ -312,6 +374,8 @@ def _fetch_all_index_pages_sequential(
         # ADR-057 D2: count freshness before the blacklists run — a blacklisted
         # entry still proves the page sits inside the fresh block.
         policy.observe(page_num, fresh=count_new_release_entries(page_result))
+        if page_num == 1:
+            page1 = page1_health(page_result)
 
         _acc = _sentinel_field_health.current()
         if _acc is not None and page_result is not None:
@@ -363,6 +427,7 @@ def _fetch_all_index_pages_sequential(
             logger.info(f"[Page {page_num:2d}] Found {p2_count:3d} entries for phase 2")
 
         last_valid_page = page_num
+        unread_pages_before_last_valid = unread_pages
         consecutive_empty_pages = 0
 
         if custom_url is not None and not csv_name_resolved and not user_specified_output:
@@ -404,6 +469,9 @@ def _fetch_all_index_pages_sequential(
             'use_cf_bypass': use_cf_bypass,
             'csv_path': csv_path,
             'last_valid_page': last_valid_page,
+            'unread_pages': unread_pages,
+            'unread_pages_before_last_valid': unread_pages_before_last_valid,
+            **page1,
         },
         custom_url,
         parsed_movies_history_phase1,

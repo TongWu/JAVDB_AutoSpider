@@ -45,25 +45,47 @@ python3 -m apps.cli.pipeline --url "https://javdb.com/actors/RdEb4"
 
 ## Captcha Handling
 
-JavDB shows a distorted image captcha on the login form. The script solves it
-automatically by sending the image to an OpenAI-compatible vision model
-(`GPT_API_URL` + `GPT_API_KEY`). There is no manual-entry fallback — if the GPT
-API is not configured, login cannot proceed.
+JavDB shows a distorted 5-letter image captcha on the login form. The script
+solves it automatically, preferring a local OCR model (`ddddocr`) and falling
+back to an OpenAI-compatible vision model (`GPT_API_URL` + `GPT_API_KEY`).
+There is no manual-entry fallback. `GPT_API_URL` + `GPT_API_KEY` must still be
+configured, because they gate the login feature.
 
 ### How it works
 
 1. The script downloads the captcha image from the login page.
-2. It sends the image to the configured model (`CAPTCHA_MODEL`) with a prompt
-   asking for the characters only.
-3. The reply is sanitized (code fences / quotes / whitespace stripped, then
-   lowercased — JavDB's comparison is case-sensitive against a lowercase code).
-4. The candidate is submitted. A wrong captcha is retried with a fresh image up
+2. **Local OCR (if `ddddocr` is installed):** two ddddocr models read the
+   image. If they agree on 5 letters, that answer is used. Otherwise the
+   script fetches a new image (a cheap GET that does not count as a login
+   attempt), up to 20 times. On the last image it settles for any 5-letter
+   reading.
+3. **AI fallback:** if `ddddocr` is not installed, or gives no 5-letter answer,
+   the image goes to the configured model (`CAPTCHA_MODEL`). The reply is
+   sanitized: code fences, quotes and whitespace are stripped, then it is
+   lowercased.
+4. The answer is submitted. A wrong captcha is retried with a fresh image up
    to `LOGIN_MAX_RETRIES` times.
+
+### Local OCR (ddddocr)
+
+```bash
+pip install -r requirements-captcha.txt
+```
+
+- The GitHub Actions spider jobs install it automatically.
+- It is kept out of `requirements.txt` because it is large: onnxruntime +
+  opencv, about 190MB to download and 400MB installed.
+- It is cheap to run: about 20ms per image (both models) on one CPU core, with about 140MB
+  peak memory.
+- In a live 2026-11 test (fake account, so only the captcha was judged), each
+  login attempt was correct 12 of 15 times (about 80%). When both models
+  agreed, the answer was correct 12 of 14 times.
 
 ### Why retries matter
 
-Single-shot accuracy on JavDB's distorted captcha is inherently low (~25% for
-the best models in a 720-attempt benchmark), so the script relies on retries:
+With the AI solver alone, single-shot accuracy is low (~25% for the best
+models in a 720-attempt benchmark; local OCR raises it to ~80%), so the script
+relies on retries:
 overall success `= 1 - (1 - p)^n`. At `p≈0.25`, 8 retries lifts login success
 to roughly 90%. If logins often fail, raise `LOGIN_MAX_RETRIES`.
 
@@ -71,6 +93,12 @@ to roughly 90%. If logins often fail, raise `LOGIN_MAX_RETRIES`.
 
 `CAPTCHA_MODEL` accepts any vision-capable model your endpoint exposes.
 Benchmarked options (accuracy statistically tied within the top tier):
+
+> Models whose name starts with `qwen3` are sent `enable_thinking: false` (as a top-level
+> field, which the Aliyun-compatible gateways accept), because Qwen3.x models otherwise
+> spend ~600 hidden output tokens on a 4-character answer. The parameter goes to whatever
+> endpoint is configured, so an endpoint that rejects it needs a non-`qwen3` model name.
+> Other models, including the default `qwen-vl-ocr`, do not receive it.
 
 | Model | Single-shot acc | Notes |
 |---|---|---|
@@ -127,7 +155,7 @@ Re-run `python3 -m apps.cli.login` when:
 
 ### GitHub Actions
 
-The `DailyIngestion.yml` and `AdHocIngestion.yml` workflows include a login step that refreshes the session cookie automatically before each run.
+The `DailyIngestion.yml` and `AdHocIngestion.yml` workflows have no separate login step. The spider logs in on demand when a page hits the login wall, and shares the cookie with other runners through the Proxy Coordinator (see below).
 
 ## Sharing Login With CI Runners
 
@@ -157,6 +185,30 @@ pooled proxy does this. When the coordinator is unset or unreachable, the
 publish step is silently skipped; the local cookie and `config.py` update still
 succeed.
 
+During a parallel spider or backfill run, `LOGIN_PROXY_NAME` is a hard pin: only
+that proxy may log in. When it is banned, out of the pool or out of login
+attempts, login-required pages fail for the run instead of other proxies trying
+to log in, because Cloudflare penalises every IP that repeats the signin POST
+([BFR-053](../../../design/BFR-053-Login-Storm-Unsent-Session-Cookie/BFR-053-login-storm-unsent-session-cookie.md)).
+
+Leave it empty for automatic selection
+([ADR-063](../../../design/ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.md)):
+
+- The proxy that logged in last (`last_success_proxy` on the coordinator) is
+  tried first, then the others by health score or pool order.
+- A proxy whose signin POST is still challenged by Cloudflare after the
+  `cf_clearance` retry is marked login-blocked for 24 hours
+  (`LOGIN_PROXY_BLOCK_TTL_SEC` in the Worker's `wrangler.toml`). Every runner
+  skips it until then.
+- At most 3 distinct proxies try to log in per process; a login that has not
+  finished 240 s after its coordinator lease stops starting new attempts.
+- When every proxy in `PROXY_POOL` is blocked, one alert email goes out per
+  blocked window. The run needs the `SMTP_*`, `EMAIL_FROM` and `EMAIL_TO`
+  settings for that. A dry run never sends it, and neither does a run whose login
+  budget is already spent.
+- The Worker must be deployed first; against an older Worker the spider still
+  works but never learns about blocks.
+
 ## Manual Cookie Extraction
 
 If auto login fails, extract the cookie manually:
@@ -184,3 +236,8 @@ If auto login fails, extract the cookie manually:
 - Verify cookie was updated in `config.py`
 - Use the same proxy/network for login and spider
 - Try logging in again
+
+**Ad-hoc run (`--url`) fails with `ADHOC SPIDER FAILED`:**
+- The spider could not refresh the login for an index page, so it stopped with exit code 1 instead of writing a partial or empty CSV. This applies to both sequential and parallel (proxy pool) mode.
+- In parallel (proxy pool) mode only, it also stops early when the cross-runner login cooldown is active and no other runner is logging in.
+- Refresh the session (`python3 -m apps.cli.login`) or fix the captcha solver, then re-run.

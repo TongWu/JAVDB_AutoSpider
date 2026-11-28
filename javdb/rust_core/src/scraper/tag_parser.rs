@@ -5,7 +5,7 @@ use scraper::{ElementRef, Html, Selector};
 use std::collections::{HashMap, HashSet};
 
 use crate::models::{TagCategory, TagOption, TagPageResult};
-use crate::scraper::common::{get_text_content, has_class};
+use crate::scraper::common::{bounded_prefix, get_text_content, has_class};
 use crate::scraper::index_parser::parse_index_page;
 
 static SEL_TAGS_DIV: Lazy<Selector> = Lazy::new(|| Selector::parse("div#tags").unwrap());
@@ -24,21 +24,13 @@ static CATEGORY_RE: Lazy<Regex> =
 static CPARAM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^c(\d+)$").unwrap());
 
 fn extract_page_url(html_content: &str) -> String {
-    let prefix = if html_content.len() > 3000 {
-        &html_content[..3000]
-    } else {
-        html_content
-    };
+    let prefix = bounded_prefix(html_content, 3000);
 
     if let Some(caps) = SAVED_FROM_RE.captures(prefix) {
         return caps[1].trim().to_string();
     }
 
-    let check = if html_content.len() > 5000 {
-        &html_content[..5000]
-    } else {
-        html_content
-    };
+    let check = bounded_prefix(html_content, 5000);
     if let Some(caps) = CANONICAL_RE.captures(check) {
         return caps[1].to_string();
     }

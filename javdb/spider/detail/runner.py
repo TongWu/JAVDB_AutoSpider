@@ -39,7 +39,7 @@ from javdb.spider.services.dedup_query import should_skip_from_rclone
 from javdb.spider.services.dedup_store import append_dedup_record
 from javdb.spider.services.dedup_types import DedupRecord
 from javdb.spider.fetch.backend import FetchBackend
-from javdb.spider.fetch.fetch_engine import EngineTask
+from javdb.spider.fetch.fetch_engine import AllProxiesBannedError, EngineTask
 from javdb.spider.runtime.config import BASE_URL, BLACKLIST_ACTOR_NAMES
 from javdb.pipeline.events import emit as _emit_event  # ADR-036 Phase 2
 from javdb.quality.probe_queue import maybe_capture_runner_ups
@@ -742,24 +742,26 @@ def process_detail_entries(
             'failed': 0,
             'failed_movies': [],
             'no_new_torrents': 0,
+            'details_parsed': 0,
+            'details_with_magnets': 0,
+            'details_filter_data_missing': 0,
             'use_proxy': runtime_state.use_proxy,
             'use_cf_bypass': runtime_state.use_cf_bypass,
         }
 
-    backend.start()
-    backend.mark_done()
-
-    logger.info(
-        f"Phase {phase}: Started {backend.worker_count} workers for "
-        f"{len(prepared_entries)} detail tasks ({skipped_history} skipped by history)"
-    )
-
     phase_rows: list = []
-    visited_hrefs: set = set()
+    visited_hrefs: dict = {}  # href -> video_code, so visit-only stages carry it
     actor_updates: List[tuple] = []
     failed = 0
     failed_movies: list = []
     no_new_torrents = 0
+    # Parser health: a run where every parsed detail page yields zero magnet
+    # rows means the page markup changed (BFR-051), not that nothing is new.
+    details_parsed = 0
+    details_with_magnets = 0
+    # Pages where a content-filter rule could not read its data (BFR-052 #6).
+    details_filter_data_missing = 0
+    content_filtered = 0
     previous_runtime_state = runtime_state
 
     # ADR-024 IMP-10: open ONE probe repo for the run (gated; no-op when disabled).
@@ -781,6 +783,39 @@ def process_detail_entries(
             _probe_stack.close()
 
     try:
+        try:
+            backend.start()
+        except AllProxiesBannedError as exc:
+            # Return a clean failed phase instead of a traceback so the caller still
+            # writes the CSV, saves stats and fails the run with a named reason.
+            logger.error("Phase %d: %s; none of its %d detail tasks ran", phase, exc, len(prepared_entries))
+            return {
+                'rows': [],
+                'skipped_history': skipped_history,
+                'failed': len(prepared_entries),
+                'failed_movies': [
+                    {
+                        'video_code': c.entry.get('video_code', '?'),
+                        'url': urljoin(BASE_URL, c.href),
+                        'phase': phase,
+                    }
+                    for c in prepared_entries
+                ],
+                'no_new_torrents': 0,
+                'details_parsed': 0,
+                'details_with_magnets': 0,
+                'details_filter_data_missing': 0,
+                'use_proxy': runtime_state.use_proxy,
+                'use_cf_bypass': runtime_state.use_cf_bypass,
+                'all_proxies_banned': True,
+            }
+        backend.mark_done()
+
+        logger.info(
+            f"Phase {phase}: Started {backend.worker_count} workers for "
+            f"{len(prepared_entries)} detail tasks ({skipped_history} skipped by history)"
+        )
+
         for result in backend.results():
             if cancel_event is not None and cancel_event.is_set():
                 logger.info("Phase %d detail result collection cancelled", phase)
@@ -850,6 +885,11 @@ def process_detail_entries(
 
             data = result.data or {}
             movie_detail = data.get('movie_detail')
+            # Counted before the content filter: a filtered page is still a
+            # parsed page for the parser-health guards (BFR-052 #6).
+            details_parsed += 1
+            if getattr(movie_detail, 'magnets', None) or any((data.get('magnet_links') or {}).values()):
+                details_with_magnets += 1
             if content_filter_rules and movie_detail is not None:
                 actor_ages = None
                 if actor_age_resolver is not None:
@@ -862,7 +902,10 @@ def process_detail_entries(
                         )
                         actor_ages = None
                 decision = evaluate(movie_detail, content_filter_rules, actor_ages)
+                if decision.missing_data:
+                    details_filter_data_missing += 1
                 if not decision.keep:
+                    content_filtered += 1
                     logger.info(
                         "[%s] %s filtered by content rules: %s",
                         idx_str,
@@ -916,12 +959,13 @@ def process_detail_entries(
                 magnet_links=magnet_links,
                 movie_detail=movie_detail,
                 session_id=session_id,
+                rclone_filter=rclone_filter,
             )
             skipped_history += outcome.skipped_history
             no_new_torrents += outcome.no_new_torrents
 
             if outcome.visited_href:
-                visited_hrefs.add(outcome.visited_href)
+                visited_hrefs[outcome.visited_href] = entry.get('video_code') or ''
             if outcome.actor_update:
                 actor_updates.append(outcome.actor_update)
             if outcome.row is not None:
@@ -1024,7 +1068,8 @@ def process_detail_entries(
     logger.info(
         f"Phase {phase} completed: {total_entries} movies discovered, "
         f"{len(phase_rows)} processed, {skipped_history} skipped (history), "
-        f"{no_new_torrents} no new torrents, {failed} failed"
+        f"{no_new_torrents} no new torrents, {failed} failed, "
+        f"{content_filtered} content-filtered"
     )
     runtime_state = backend.runtime_state()
     return {
@@ -1033,6 +1078,9 @@ def process_detail_entries(
         'failed': failed,
         'failed_movies': failed_movies,
         'no_new_torrents': no_new_torrents,
+        'details_parsed': details_parsed,
+        'details_with_magnets': details_with_magnets,
+        'details_filter_data_missing': details_filter_data_missing,
         'use_proxy': runtime_state.use_proxy,
         'use_cf_bypass': runtime_state.use_cf_bypass,
     }
@@ -1114,7 +1162,7 @@ def prepare_detail_entries(
             logger.info(
                 f"[{i}/{total_entries}] [Page {page_num}] "
                 f"Skipping {entry['video_code']} - already exists in "
-                "rclone inventory with 中字"
+                "rclone inventory with 中字 in both 有码 and 无码"
             )
             skipped_history += 1
             continue
@@ -1191,6 +1239,7 @@ def persist_parsed_detail_result(
     magnet_links: Optional[dict] = None,
     movie_detail: Optional[object] = None,
     session_id: Optional[str] = None,
+    rclone_filter: bool = False,
 ) -> DetailPersistOutcome:
     """Build ingestion plan, write outputs, and return outcome metadata.
 
@@ -1200,6 +1249,20 @@ def persist_parsed_detail_result(
     """
 
     href = entry['href']
+    if not entry.get('video_code') and getattr(movie_detail, 'video_code', ''):
+        # --href-file entry without a code: the pre-fetch rclone check could
+        # not run, so take the code from the detail page and run it now.
+        entry['video_code'] = movie_detail.video_code
+        if (
+            rclone_filter
+            and rclone_inventory
+            and should_skip_from_rclone(entry['video_code'], rclone_inventory, enable_dedup)
+        ):
+            logger.info(
+                f"[{entry_index}] Skipping {entry['video_code']} - already exists in "
+                "rclone inventory with 中字 in both 有码 and 无码"
+            )
+            return DetailPersistOutcome(status='skipped', skipped_history=1, visited_href=href)
     video_code = entry['video_code']
     page_num = entry['page']
     actor_info = actor_info or ''
@@ -1342,7 +1405,7 @@ def finalize_detail_phase(
     use_history_for_saving: bool,
     dry_run: bool,
     history_file: str,
-    visited_hrefs: set,
+    visited_hrefs: dict,
     actor_updates: list,
     session_id: Optional[str],
 ) -> None:

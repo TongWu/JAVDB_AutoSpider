@@ -174,12 +174,14 @@ class D1CircuitOpenError(D1Error):
 class D1Cursor:
     """Minimal sqlite3.Cursor-compatible result wrapper."""
 
-    __slots__ = ("_rows", "lastrowid", "queued", "rowcount")
+    __slots__ = ("_rows", "lastrowid", "queued", "rowcount", "response_retried")
 
     def __init__(self, result: dict, *, queued: bool = False):
         meta = result.get("meta") or {}
         self.lastrowid: Optional[int] = meta.get("last_row_id")
         self.queued = queued
+        # A prior attempt may have committed without a usable response.
+        self.response_retried = False
         self.rowcount: int = int(meta.get("changes") or 0)
         self._rows: List[dict] = list(result.get("results") or [])
 
@@ -323,12 +325,16 @@ class D1Connection:
     def batch_execute(
         self,
         statements: Sequence[Tuple[str, Sequence[Any]]],
+        *,
+        atomic: bool = False,
     ) -> List[D1Cursor]:
         """Execute a list of ``(sql, params)`` tuples with CF batch ``/query``.
 
         Unlike :meth:`executemany`, statements may differ in SQL and the result
         cursors are returned in submission order so the caller can read SELECT
-        rows back. Splits at :data:`_BATCH_LIMIT` (CF caps batches at 50).
+        rows back. Normally splits at :data:`_BATCH_LIMIT`. ``atomic=True``
+        sends all statements in one request regardless of that tuning limit;
+        a service limit error fails the request without splitting it.
 
         Note: each batch is atomic on D1's side — if any statement in a chunk
         fails the whole chunk rolls back. Callers that need per-row error
@@ -339,7 +345,10 @@ class D1Connection:
         if not statements:
             return cursors
         self._sync_port_config()
-        cursors = self._port.batch_execute(statements)
+        if atomic:
+            cursors = self._port.batch_execute(statements, atomic=True)
+        else:
+            cursors = self._port.batch_execute(statements)
         for c in cursors:
             self._total_changes += c.rowcount
         return cursors

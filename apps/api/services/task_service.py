@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 
 from apps.api.infra.security import _sanitize_output_filename, _validate_target_url
-from apps.api.services import config_service, context
+from apps.api.services import config_service, config_snapshots, context
 from apps.api.services.job_store import (
     load_result_summary as _load_result_summary,
     log_offset as _log_offset,
@@ -335,10 +335,17 @@ def _spawn_job(
         command.extend(["--result-json", str(result_path)])
         command = _validate_task_command(command)
     log_path = _safe_log_path(job_id)
+    # Pass a path, never a merged snapshot or individual values.  The child
+    # reads this protected sparse store through javdb.infra.config.cfg(), so
+    # saved API overrides take effect without placing secrets in argv/logs.
+    # Building it validates that store before this job's evidence is captured.
+    child_env = dict(context.build_api_child_env(), JAVDB_CONFIG_SNAPSHOT_JOB_ID=job_id)
+    snapshot = config_snapshots.capture_api_start(job_id)
     with open(log_path, "w", encoding="utf-8") as fp:
         process = subprocess.Popen(
             command,
             cwd=context.REPO_ROOT,
+            env=child_env,
             stdout=fp,
             stderr=subprocess.STDOUT,
             text=True,
@@ -353,6 +360,7 @@ def _spawn_job(
         "url": _extract_url_from_command(command),
         "pid": process.pid,
         "process": process,
+        "config_snapshot_status": snapshot["status"],
         "log_path": str(log_path),
     }
     if result_path:
@@ -368,13 +376,14 @@ def _spawn_job(
         "status": "running",
         "command": command,
         "command_text": shlex.join(command),
+        "config_snapshot_status": snapshot['status'],
     }
     if result_path:
         meta["result_path"] = str(result_path)
     _write_job_meta(job_id, meta)
     with JOB_LOCK:
         JOBS[job_id] = job
-    return {"job_id": job_id, "status": "queued", "created_at": job["created_at"]}
+    return {"job_id": job_id, "status": "queued", "created_at": job["created_at"], "config_snapshot_status": snapshot["status"]}
 
 
 def _get_job(job_id: str) -> Dict[str, Any]:
@@ -393,6 +402,7 @@ def _get_job(job_id: str) -> Dict[str, Any]:
             "mode": summary["mode"],
             "url": summary["url"],
             "status": status,
+            "config_snapshot_status": job.get("config_snapshot_status", "snapshot_unavailable"),
             "command": summary["command"],
             "command_text": (
                 shlex.join(summary["command"])

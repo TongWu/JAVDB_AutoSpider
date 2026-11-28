@@ -3,6 +3,11 @@
 ADR-054 WS2 reuses the AdHoc spider path (``apps.cli.spider --url``), whose
 index selection is tag-based in adhoc mode and does not apply the ADR-040
 rating threshold. The monitor adds no new rating-bypass branch.
+
+Each actor runs the same spider -> qB uploader -> commit chain as
+AdHocIngestion: history is committed only after qBittorrent accepted the
+upload, and a failed upload rolls the session back instead of recording
+undownloaded magnets as downloaded.
 """
 
 from __future__ import annotations
@@ -16,13 +21,14 @@ from typing import Iterable, List, Optional, Set
 
 from javdb.infra.config import cfg
 from javdb.parsing.common import javdb_absolute_url, normalize_javdb_href_path
-from javdb.spider.app.result import read_spider_result
+from javdb.spider.app.result import SpiderRunResult, read_spider_result
 from javdb.storage import db as _db
 from javdb.storage.db import get_db
 from javdb.storage.repos.subscription_repo import (
     ActorSubscriptionRepo,
     NewWorksRepo,
 )
+from javdb.storage.rollback import RollbackRequest, apply_rollback
 from javdb.storage.sessions.commit import CommitRequest, commit_session
 
 logger = logging.getLogger(__name__)
@@ -59,7 +65,43 @@ def commit_spider_session(session_id: str | None) -> None:
     )
 
 
-def scrape_actor(actor_href: str, *, use_proxy: bool = False) -> str | None:
+def upload_spider_csv(result: SpiderRunResult) -> None:
+    """Upload the scrape's CSV to qBittorrent like AdHocIngestion's uploader step.
+
+    ``--session-id`` lets the uploader unstage rejected torrents (BFR-051) so
+    the following commit records only magnets qBittorrent accepted. The
+    category defaults to TORRENT_CATEGORY_ADHOC in adhoc mode.
+    """
+    if not result.session_id or not result.csv_path:
+        raise RuntimeError(
+            "Spider result is missing session_id or csv_path; cannot upload "
+            "subscription scrape to qBittorrent.",
+        )
+    cmd = [
+        sys.executable,
+        "-m",
+        "apps.cli.qb.uploader",
+        "--mode",
+        "adhoc",
+        "--input-file",
+        result.csv_path,
+        "--session-id",
+        result.session_id,
+    ]
+    logger.info("Uploading %s to qBittorrent", result.csv_path)
+    subprocess.run(cmd, check=True)
+
+
+def rollback_spider_session(session_id: str) -> None:
+    """Unwind an uncommitted scrape session (mirrors cleanup-on-failure)."""
+    result = apply_rollback(
+        RollbackRequest(session_id=session_id, failure_reason="qb_upload_failed"),
+    )
+    logger.info("Rolled back subscription scrape session %s: %s",
+                result.session_id, result.summary)
+
+
+def scrape_actor(actor_href: str, *, use_proxy: bool = False) -> SpiderRunResult:
     """Run the full AdHoc spider for a followed actor.
 
     This is intentionally the existing ``--url`` entrypoint. In index selection,
@@ -81,8 +123,7 @@ def scrape_actor(actor_href: str, *, use_proxy: bool = False) -> str | None:
             cmd.append("--use-proxy")
         logger.info("Scraping followed actor %s via AdHoc spider path", actor_href)
         subprocess.run(cmd, check=True)
-        result = read_spider_result(result_json)
-        return result.session_id
+        return read_spider_result(result_json)
 
 
 def load_seen_video_codes(actor_href: str, *, db_path: Optional[str] = None) -> Set[str]:
@@ -241,7 +282,7 @@ def run_subscription_monitor(
     for actor_href in normalized_hrefs:
         seen_before = baselines[actor_href]
         try:
-            session_id = scrape_actor(actor_href, use_proxy=use_proxy)
+            spider_result = scrape_actor(actor_href, use_proxy=use_proxy)
         except subprocess.CalledProcessError as exc:
             logger.warning(
                 "Scrape failed for %s (exit %s); skipping",
@@ -255,7 +296,24 @@ def run_subscription_monitor(
             failed_count += 1
             continue
         try:
-            commit_spider_session(session_id)
+            upload_spider_csv(spider_result)
+        except Exception:
+            logger.exception(
+                "qBittorrent upload failed for %s; rolling back session %s "
+                "and failing monitor.",
+                actor_href,
+                spider_result.session_id,
+            )
+            if spider_result.session_id:
+                try:
+                    rollback_spider_session(spider_result.session_id)
+                except Exception:
+                    # Never mask the upload error; StaleSessionCleanup retries.
+                    logger.exception("Rollback of session %s failed",
+                                     spider_result.session_id)
+            raise
+        try:
+            commit_spider_session(spider_result.session_id)
         except Exception:
             logger.exception(
                 "Post-scrape commit failed for %s; failing monitor.",

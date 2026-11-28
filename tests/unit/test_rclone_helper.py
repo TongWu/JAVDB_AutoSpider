@@ -729,6 +729,33 @@ class TestRclonePurge:
         assert rclone_purge('gdrive:/path') is False
 
     @patch('javdb.integrations.rclone.dedup.subprocess.run')
+    def test_directory_not_found_counts_as_purged(self, mock_run, caplog):
+        mock_run.return_value = MagicMock(
+            returncode=3,
+            stderr='ERROR : : error listing: directory not found\nFailed to purge: directory not found',
+        )
+        with caplog.at_level('WARNING'):
+            assert rclone_purge('gdrive:/gone/path') is True
+        assert any(
+            r.levelname == 'WARNING' and 'gdrive:/gone/path' in r.getMessage()
+            for r in caplog.records
+        )
+
+    @patch('javdb.integrations.rclone.dedup.subprocess.run')
+    def test_directory_not_found_mixed_with_other_errors_is_failure(self, mock_run):
+        # A partial purge: one subfolder vanished, a file could not be deleted.
+        # The folder is still there, so it must not be marked purged.
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stderr=(
+                'ERROR : sub: error listing: directory not found\n'
+                'ERROR : a.mp4: Couldn\'t delete: googleapi: Error 403: forbidden\n'
+                'Failed to purge: directory not found'
+            ),
+        )
+        assert rclone_purge('gdrive:/partly/there') is False
+
+    @patch('javdb.integrations.rclone.dedup.subprocess.run')
     def test_timeout(self, mock_run):
         import subprocess
         mock_run.side_effect = subprocess.TimeoutExpired(cmd='rclone', timeout=120)

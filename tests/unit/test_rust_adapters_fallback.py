@@ -71,3 +71,31 @@ def test_validators_validate_index_html_over18_modal_class_order(monkeypatch):
     )
 
     assert validators.validate_index_html(html) == (False, False)
+
+
+_LARGE_NON_LISTING = (
+    "<html><head><title>Access denied</title></head><body>"
+    "<div class='movie-grid'>" + "x" * 25_000 + "</div></body></html>"
+)
+
+
+def test_validators_large_non_listing_page_is_unreadable_not_empty(monkeypatch):
+    # BFR-052: a page over 20KB with no listing and no empty marker used to
+    # read as end-of-content and end the daily scan green.
+    monkeypatch.setattr(validators, "RUST_PARSER_EXTRAS_AVAILABLE", False)
+    assert validators.validate_index_html(_LARGE_NON_LISTING) == (False, False)
+
+
+def test_validators_empty_message_page_stays_valid_empty(monkeypatch):
+    monkeypatch.setattr(validators, "RUST_PARSER_EXTRAS_AVAILABLE", False)
+    html = "<html><body><div class='empty-message'>暫無內容</div></body></html>"
+    assert validators.validate_index_html(html) == (False, True)
+
+
+def test_fallback_large_non_listing_page_is_unreadable(monkeypatch):
+    # The second (BeautifulSoup) stage must agree, so the cascade tries the
+    # next proxy instead of returning a valid-empty page.
+    from javdb.spider.fetch import fallback
+
+    monkeypatch.setattr(validators, "RUST_PARSER_EXTRAS_AVAILABLE", False)
+    assert fallback.validate_index_html(_LARGE_NON_LISTING, page_num=1) == (None, False, False)

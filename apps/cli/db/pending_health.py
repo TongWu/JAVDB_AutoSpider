@@ -42,7 +42,6 @@ from javdb.storage.sessions.pending_verify import (
     F_ROLLBACK_MODE,
     F_STATS_READ_ERROR,
     F_TS,
-    F_WORKER_STAGE_ROLLBACK_FAILED,
     KIND_PENDING_SESSION_VERIFY,
 )
 
@@ -187,10 +186,6 @@ def aggregate(records: Iterable[dict], window_hours: float) -> dict:
         int(r.get(F_DERIVED_RECOMPUTE_DRIFT) or 0)
         for r in pending_session_records
     )
-    total_worker_stage_rollback_failed = sum(
-        int(r.get(F_WORKER_STAGE_ROLLBACK_FAILED) or 0)
-        for r in pending_session_records
-    )
     total_stats_read_error = sum(
         1 for r in pending_session_records
         if r.get(F_STATS_READ_ERROR)
@@ -221,9 +216,6 @@ def aggregate(records: Iterable[dict], window_hours: float) -> dict:
         "p95_per_movie_ms": p95_per_movie_ms,
         "total_commit_attempts": total_commit_attempts,
         "total_derived_recompute_drift": total_derived_recompute_drift,
-        "total_worker_stage_rollback_failed": (
-            total_worker_stage_rollback_failed
-        ),
         "total_stats_read_error": total_stats_read_error,
         "total_cleanup_path_mismatch_count": (
             total_cleanup_path_mismatch_count

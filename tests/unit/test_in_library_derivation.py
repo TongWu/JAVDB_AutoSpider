@@ -18,6 +18,7 @@ CREATE TABLE AcquisitionOutcome (
   completed_at TEXT, landed_at TEXT, last_seen_at TEXT, session_id TEXT,
   state_changed_at TEXT
 );
+CREATE TABLE PikpakHistory (Id INTEGER PRIMARY KEY, TorrentHash TEXT, TransferStatus TEXT);
 """
 
 _LEDGER_DDL = """
@@ -104,3 +105,52 @@ def test_run_ownership_service_derives_in_library_via_gdrive(ledger_repo, outcom
     got = outcome_repo.get("c")
     assert got.state == "in_library"
     assert got.landed_at is not None
+
+
+# BFR-052: an 'offloaded' (PikPak) row may still land, but in_library without
+# a completed_at never licenses a dedup purge.
+def test_offloaded_row_lands_without_licensing_purge(ledger_repo, outcome_repo):
+    outcome_repo.upsert(AcquisitionOutcomeRecord(
+        qb_hash="o", video_code="A-1", category="subtitle", state="offloaded",
+        queued_at="2026-11-20T13:00:00Z"))
+    inv = {"A-1": [RcloneEntry("A-1", "无码", "中字", "/g/x", 10, 1, "t")]}
+    res = service.run_ownership(
+        OwnershipOptions(sources=("gdrive",), derive_in_library=True),
+        repo=ledger_repo, outcome_repo=outcome_repo,
+        rclone_inventory=inv, qb_outcomes=[], pikpak_rows=[],
+    )
+    assert res.marked_in_library == 1
+    assert outcome_repo.get("o").state == "in_library"
+    assert not outcome_repo.has_completed_since("A-1", "subtitle", "2026-11-20T12:00:00")
+
+
+# A row qB reported complete keeps its completed_at when the bridge then
+# offloads it (mark_state COALESCEs). Promotion must not turn that stale qB
+# completion into a purge license: the qB copy and its files were deleted.
+def test_offloaded_row_with_completed_at_lands_without_licensing_purge(
+    ledger_repo, outcome_repo,
+):
+    outcome_repo.upsert(AcquisitionOutcomeRecord(
+        qb_hash="o", video_code="A-1", category="subtitle", state="completed",
+        queued_at="2026-11-20T13:00:00Z", completed_at="2026-11-20T14:00:00Z"))
+    assert service.mark_offloaded("o", repo=outcome_repo) is True
+    assert outcome_repo.get("o").completed_at == "2026-11-20T14:00:00Z"
+    inv = {"A-1": [RcloneEntry("A-1", "无码", "中字", "/g/x", 10, 1, "t")]}
+    res = service.run_ownership(
+        OwnershipOptions(sources=("gdrive",), derive_in_library=True),
+        repo=ledger_repo, outcome_repo=outcome_repo,
+        rclone_inventory=inv, qb_outcomes=[], pikpak_rows=[],
+    )
+    assert res.marked_in_library == 1
+    got = outcome_repo.get("o")
+    assert got.state == "in_library"
+    assert got.completed_at is None
+    assert not outcome_repo.has_completed_since("A-1", "subtitle", "2026-11-20T12:00:00")
+
+
+def test_promotion_keeps_completed_at_of_a_qb_completed_row(outcome_repo):
+    outcome_repo.upsert(AcquisitionOutcomeRecord(
+        qb_hash="c", video_code="A-1", category="subtitle", state="completed",
+        queued_at="2026-11-20T13:00:00Z", completed_at="2026-11-20T14:00:00Z"))
+    outcome_repo.mark_in_library_batch(["c"], landed_at="2026-11-20T15:00:00Z")
+    assert outcome_repo.get("c").completed_at == "2026-11-20T14:00:00Z"

@@ -178,7 +178,7 @@ class TestGetRecentTorrents:
 
         result = get_recent_torrents(mock_session, days=2, use_proxy=False)
 
-        assert result == []
+        assert result is None  # unreadable, not "nothing recent" (BFR-052 #20)
 
     @patch('javdb.integrations.qb.file_filter.service.get_proxies_dict')
     def test_get_recent_torrents_network_error(self, mock_proxies):
@@ -191,7 +191,7 @@ class TestGetRecentTorrents:
 
         result = get_recent_torrents(mock_session, days=2, use_proxy=False)
 
-        assert result == []
+        assert result is None  # unreadable, not "nothing recent" (BFR-052 #20)
 
     @patch('javdb.integrations.qb.file_filter.service.get_proxies_dict')
     def test_get_recent_torrents_with_category(self, mock_proxies):
@@ -952,10 +952,11 @@ class TestFilterIntegration:
 
         # Verify results
         assert stats['torrents_processed'] == 3
-        assert stats['torrents_with_filtered_files'] == 2  # hash1 and hash3
-        assert stats['files_filtered'] == 3  # sample.mp4, small1.nfo, small2.txt
+        # hash3 has only small files and is left untouched (BFR-052 #19)
+        assert stats['torrents_with_filtered_files'] == 1  # hash1
+        assert stats['files_filtered'] == 1  # sample.mp4
         assert stats['files_kept'] == 2  # main.mp4 from hash1 and hash2
-        assert len(stats['details']) == 2  # Only torrents with filtered files
+        assert len(stats['details']) == 1  # Only torrents with filtered files
 
     @patch('javdb.integrations.qb.file_filter.service.get_torrent_files')
     @patch('javdb.integrations.qb.file_filter.service.set_file_priority')
@@ -995,10 +996,11 @@ class TestFilterIntegration:
 
         # Verify filtering
         assert stats['torrents_processed'] == 3
-        assert stats['files_filtered'] == 3  # sample.mp4, small1.nfo, small2.txt
-        # Only files with progress > 0 should be deleted: sample.mp4 and small2.txt
-        assert stats['local_files_deleted'] == 2
-        assert mock_delete.call_count == 2
+        # hash3 has only small files and is left untouched (BFR-052 #19)
+        assert stats['files_filtered'] == 1  # sample.mp4
+        # Only filtered files with progress > 0 are deleted: sample.mp4
+        assert stats['local_files_deleted'] == 1
+        assert mock_delete.call_count == 1
 
 
 class TestCleanupCompletedTorrentsAdapter:
@@ -1038,3 +1040,94 @@ class TestCleanupCompletedTorrentsAdapter:
         assert args[1] == ['Ad Hoc']
         assert kwargs.get('dry_run') is True
         assert result == {'scanned': 1, 'deleted': 1, 'hashes': ['h1']}
+
+
+class TestAllSmallTorrentLeftUntouched:
+    """BFR-052 #19: never deselect every wanted file of a torrent."""
+
+    FILES = [
+        {'name': 'part1.rar', 'size': 40 * 1024 * 1024, 'priority': 1, 'progress': 0.5},
+        {'name': 'part2.rar', 'size': 30 * 1024 * 1024, 'priority': 1, 'progress': 0.5},
+        {'name': 'info.nfo', 'size': 1024, 'priority': 1, 'progress': 1.0},
+    ]
+
+    @pytest.mark.parametrize('dry_run', [False, True])
+    @patch('javdb.integrations.qb.file_filter.service.get_torrent_files')
+    @patch('javdb.integrations.qb.file_filter.service.set_file_priority')
+    @patch('javdb.integrations.qb.file_filter.service.delete_local_file')
+    def test_all_small_torrent_is_not_filtered(self, mock_delete, mock_set_priority, mock_get_files, dry_run):
+        mock_get_files.return_value = [dict(f) for f in self.FILES]
+        torrents = [{'hash': 'abc', 'name': 'Split', 'added_on': 0, 'save_path': '/downloads'}]
+
+        stats = filter_small_files(MagicMock(), torrents, min_size_mb=50, dry_run=dry_run,
+                                   delete_local_files_flag=True)
+
+        mock_set_priority.assert_not_called()
+        mock_delete.assert_not_called()
+        assert stats['torrents_processed'] == 1
+        assert stats['files_filtered'] == 0
+        assert stats['torrents_with_filtered_files'] == 0
+        assert stats['errors'] == 0
+
+
+def _cli_options(**kw):
+    from javdb.integrations.qb.file_filter.options import QbFileFilterOptions
+    base = dict(min_size_mb=50, days=2, categories=['Daily Ingestion'])
+    base.update(kw)
+    return QbFileFilterOptions(**base)
+
+
+@pytest.fixture
+def cli_env(monkeypatch):
+    """Patch qB I/O around run_file_filter_cli; returns the call recorder."""
+    from javdb.integrations.qb.file_filter import service as svc
+    rec = MagicMock()
+    rec.torrents = []
+    monkeypatch.setattr(svc, 'initialize_proxy_helper', lambda *a, **k: None)
+    monkeypatch.setattr(svc, 'test_qbittorrent_connection', lambda *a, **k: True)
+    monkeypatch.setattr(svc, 'login_to_qbittorrent', lambda *a, **k: True)
+    monkeypatch.setattr(svc, 'get_recent_torrents', lambda *a, **k: rec.torrents)
+    monkeypatch.setattr(svc, 'cleanup_completed_torrents', rec.cleanup)
+    monkeypatch.setattr(svc, '_apply_cleanup_completed', rec.apply)
+    rec.cleanup.return_value = {'scanned': 1, 'deleted': 1, 'hashes': ['h1']}
+    return rec
+
+
+class TestRunFileFilterCli:
+    """BFR-052 #20 (unreadable list) and #21 (record completed cleanup)."""
+
+    def test_unreadable_torrent_list_fails(self, cli_env):
+        from javdb.integrations.qb.file_filter.service import run_file_filter_cli
+        cli_env.torrents = None
+        assert run_file_filter_cli(_cli_options()).exit_code == 1
+        cli_env.cleanup.assert_not_called()
+
+    def test_empty_torrent_list_is_green_and_still_cleans_up(self, cli_env):
+        from javdb.integrations.qb.file_filter.service import run_file_filter_cli
+        assert run_file_filter_cli(_cli_options()).exit_code == 0
+        cli_env.cleanup.assert_called_once()
+
+    def test_completed_cleanup_is_recorded(self, cli_env):
+        from javdb.integrations.qb.file_filter.service import run_file_filter_cli
+        run_file_filter_cli(_cli_options())
+        cli_env.apply.assert_called_once_with({'scanned': 1, 'deleted': 1, 'hashes': ['h1']})
+
+    def test_dry_run_records_nothing(self, cli_env):
+        from javdb.integrations.qb.file_filter.service import run_file_filter_cli
+        run_file_filter_cli(_cli_options(dry_run=True))
+        cli_env.apply.assert_not_called()
+
+    def test_recording_failure_keeps_run_green(self, cli_env):
+        from javdb.integrations.qb.file_filter.service import run_file_filter_cli
+        cli_env.apply.side_effect = RuntimeError("D1 down")
+        assert run_file_filter_cli(_cli_options()).exit_code == 0
+
+
+def test_api_raises_on_unreadable_torrent_list(monkeypatch):
+    from javdb.integrations.qb.file_filter import service as svc
+    monkeypatch.setattr(svc, 'initialize_proxy_helper', lambda *a, **k: None)
+    monkeypatch.setattr(svc, 'test_qbittorrent_connection', lambda *a, **k: True)
+    monkeypatch.setattr(svc, 'login_to_qbittorrent', lambda *a, **k: True)
+    monkeypatch.setattr(svc, 'get_recent_torrents', lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match="torrent list"):
+        svc.run_file_filter_api(min_size_mb=50, days=2, categories=['Daily Ingestion'])

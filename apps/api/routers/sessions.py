@@ -8,9 +8,11 @@ POST   /api/sessions/{id}/commit  — force-commit a stuck-finalizing session.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 
 from apps.api.infra.auth import _require_auth, require_role
 from apps.api.schemas.capabilities_payloads import (
+    SessionCommitFailedResponse,
     SessionCommitPayload,
     SessionCommitResponse,
     SessionDetailResponse,
@@ -55,7 +57,16 @@ def get_session_detail(
     )
 
 
-@router.post("/{session_id}/commit", response_model=SessionCommitResponse)
+@router.post(
+    "/{session_id}/commit",
+    response_model=SessionCommitResponse,
+    responses={
+        500: {
+            "model": SessionCommitFailedResponse,
+            "description": "Commit Failed",
+        },
+    },
+)
 def post_commit(
     session_id: str,
     payload: SessionCommitPayload,
@@ -90,13 +101,13 @@ def post_commit(
             detail={"error": {"code": "site_drift", "message": str(exc)}},
         )
     except RuntimeError as exc:
-        raise HTTPException(
+        return JSONResponse(
             status_code=500,
-            detail={"error": {"code": "commit.failed", "message": str(exc)}},
+            content={"error": {"code": "commit.failed", "message": str(exc)}},
         )
 
 
-@router.post("/{session_id}/rollback", response_model=SessionRollbackResponse)
+@router.post("/{session_id}/rollback", response_model=SessionRollbackResponse, response_model_exclude_none=True)
 def post_rollback(
     session_id: str,
     payload: SessionRollbackPayload,

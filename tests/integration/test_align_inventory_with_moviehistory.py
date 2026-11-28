@@ -724,6 +724,15 @@ def test_finalize_alignment_session_reraises_on_commit_failure(monkeypatch):
         mod._finalize_alignment_session('SID-1', 0)
 
 
+def test_finalize_alignment_session_raises_when_session_row_missing():
+    """BFR-052: a session row deleted mid-run (e.g. by a racing rollback) must
+    fail the run instead of logging an empty drain as committed."""
+    from javdb.migrations.tools import align_inventory_with_moviehistory as mod
+
+    with pytest.raises(LookupError, match='not found'):
+        mod._finalize_alignment_session('20260101T000000.000000Z-0001-0001', 0)
+
+
 def test_verify_adoptable_session_rejects_missing_and_non_pending(monkeypatch):
     """An adopted --session-id must exist, be pending, and be in_progress."""
     from javdb.migrations.tools import align_inventory_with_moviehistory as mod
@@ -1027,7 +1036,8 @@ def test_enqueue_qb_from_csv_import_target_is_live(monkeypatch):
     # Bail out right after the import so the test touches no network.
     monkeypatch.setattr(qb_service, 'test_qbittorrent_connection', lambda _p: False)
 
-    assert mod._enqueue_qb_from_csv('missing.csv', use_proxy=False) is False
+    # Returns (all_ok, accepted_codes) so run_alignment can gate the purge.
+    assert mod._enqueue_qb_from_csv('missing.csv', use_proxy=False) == (False, set())
     assert calls == [False]
 
     # Every attribute the function reaches for must exist on the target module.

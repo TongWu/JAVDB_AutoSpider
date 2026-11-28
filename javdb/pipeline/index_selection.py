@@ -15,13 +15,21 @@ logger = logging.getLogger(__name__)
 
 _SUBTITLE_TAGS = frozenset(['含中字磁鏈', '含中字磁链', 'CnSub DL'])
 _MAGNET_TAGS = frozenset(['含磁鏈', '含磁链', 'DL'])
-_TODAY_TAGS = frozenset(['今日新種', '今日新种', 'Today'])
-_YESTERDAY_TAGS = frozenset(['昨日新種', '昨日新种', 'Yesterday'])
-_RELEASE_DATE_TAGS = frozenset([
-    '今日新種', '昨日新種',
-    '今日新种', '昨日新种',
-    'Today', 'Yesterday',
+# JavDB splits the freshness badge in two: ``新種`` (an existing movie gained a
+# magnet) and ``首種`` (the movie had no resource before — its first magnet).
+# The two are mutually exclusive on a card, so both must count as today /
+# yesterday or every first-magnet movie is invisible to selection and to the
+# dynamic page scan. ``今日新評`` ("new comment today") is a different signal
+# and deliberately absent.
+_TODAY_TAGS = frozenset([
+    '今日新種', '今日新种', 'Today',
+    '今日首種', '今日首种', '1st Today',
 ])
+_YESTERDAY_TAGS = frozenset([
+    '昨日新種', '昨日新种', 'Yesterday',
+    '昨日首種', '昨日首种', '1st Yest.',
+])
+_RELEASE_DATE_TAGS = _TODAY_TAGS | _YESTERDAY_TAGS
 
 
 def _has_subtitle(tags: Iterable[str]) -> bool:
@@ -48,6 +56,20 @@ def count_new_release_entries(page_result) -> int:
     if page_result is None or not page_result.has_movie_list:
         return 0
     return sum(1 for entry in page_result.movies if _has_release_date(entry.tags))
+
+
+def page1_health(page_result) -> dict:
+    """Page-1 counts for the daily index guard in ``run_service``.
+
+    Taken before the blacklists. ``None`` (page 1 unreadable) reads as 0/0/0.
+    """
+    movies = page_result.movies if page_result is not None and page_result.has_movie_list else []
+    fresh = [entry for entry in movies if _has_release_date(entry.tags)]
+    return {
+        'page1_cards': len(movies),
+        'page1_fresh': len(fresh),
+        'page1_fresh_unlabeled': sum(1 for entry in fresh if not _has_magnet(entry.tags)),
+    }
 
 
 def _is_today_release(tags: Iterable[str]) -> bool:

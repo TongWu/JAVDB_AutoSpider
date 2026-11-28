@@ -543,6 +543,7 @@ def db_batch_update_last_visited(
     db_path: Optional[str] = None,
     *,
     session_id: Any,
+    video_codes: Optional[Dict[str, str]] = None,
 ) -> int:
     """Update DateTimeVisited for a batch of hrefs.
 
@@ -584,17 +585,16 @@ def db_batch_update_last_visited(
         if not unique_hrefs:
             return 0
         for href in unique_hrefs:
-            db_stage_history_write(
-                sid,
-                _KIND_MOVIE,
-                {
-                    "Href": href,
-                    "DateTimeVisited": (
-                        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    ),
-                },
-                db_path=db_path,
-            )
+            payload = {
+                "Href": href,
+                "DateTimeVisited": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            # A visit-only stage creates the MovieHistory row when the movie
+            # has no new torrents; without the code that row had VideoCode ''.
+            code = (video_codes or {}).get(href)
+            if code:
+                payload["VideoCode"] = code
+            db_stage_history_write(sid, _KIND_MOVIE, payload, db_path=db_path)
         return len(unique_hrefs)
     base_url = cfg('BASE_URL', 'https://javdb.com')
     lookup_hrefs: List[str] = []
@@ -1454,6 +1454,7 @@ def db_commit_session_history(
     Returns aggregate per-table counts.  Callers should treat the
     function as the canonical "drain pending" entry point; recovery
     from a crash midway through is via :func:`db_resume_finalizing_session`.
+    Raises :class:`LookupError` when the ReportSessions row is missing.
     """
     _ensure_imports()
     from javdb.storage.db._db_reports import (
@@ -1478,7 +1479,10 @@ def db_commit_session_history(
         session_id, db_path=reports_db_path,
     )
     if state is None:
-        return counts
+        raise LookupError(
+            f"db_commit_session_history: session {session_id} not found in "
+            f"ReportSessions; refusing to report an empty drain as committed"
+        )
     write_mode, status = state
     if write_mode != "pending":
         raise ValueError(
@@ -1521,7 +1525,12 @@ def db_commit_session_history(
         # the session has crossed into finalizing.
         _flush_pending_d1_batch(session_id, history_db_path)
         _assert_no_blocking_d1_recovery(session_id)
-        transition(session_id, "finalizing", db_path=reports_db_path)
+        transition(
+            session_id,
+            "finalizing",
+            db_path=reports_db_path,
+            require_authoritative_write=True,
+        )
 
     use_bulk = _commit_session_bulk_enabled()
 
@@ -1622,7 +1631,12 @@ def db_commit_session_history(
     # which any "stuck session" alert misreads as a hung commit.
     _flush_pending_d1_batch(session_id, history_db_path)
     _assert_no_blocking_d1_recovery(session_id)
-    transition(session_id, "committed", db_path=reports_db_path)
+    transition(
+        session_id,
+        "committed",
+        db_path=reports_db_path,
+        require_authoritative_write=True,
+    )
 
     with _get_db(history_db_path or _HISTORY_DB_PATH) as conn:
         cur_m = conn.execute(
@@ -1663,14 +1677,10 @@ def db_resume_finalizing_session(
         session_id, db_path=reports_db_path,
     )
     if state is None:
-        return {
-            "movies_upserted": 0,
-            "torrents_upserted": 0,
-            "torrents_deleted": 0,
-            "pending_marked_applied": 0,
-            "pending_deleted": 0,
-            "hrefs_processed": 0,
-        }
+        raise LookupError(
+            f"db_resume_finalizing_session: session {session_id} not found in "
+            f"ReportSessions; refusing to report an empty drain as committed"
+        )
     write_mode, status = state
     if write_mode != "pending":
         raise ValueError(

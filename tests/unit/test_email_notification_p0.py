@@ -188,6 +188,39 @@ def test_pending_stats_read_error_is_critical_alert():
     assert any(alert[0] == "stats_read_error" for alert in alerts)
 
 
+def test_retired_dead_soft_alert_fields_do_not_alert():
+    """Neither field has a producer any more; old jsonl lines must stay quiet."""
+    from javdb.integrations.notify.email.log_analysis import (
+        _evaluate_pending_alerts,
+    )
+
+    alerts, has_critical = _evaluate_pending_alerts([{
+        "kind": "pending_session_verify",
+        "worker_stage_rollback_failed": 5,
+        "d1_request_count_audit_baseline_ratio": 9.0,
+    }])
+
+    assert alerts == []
+    assert has_critical is False
+
+
+def test_resume_commit_attempts_is_soft_alert_without_pause(monkeypatch):
+    """d1-rollback validation playbook step 4: a resumed commit
+    (commit_attempts=2) alerts softly and never drives the ADR-006 pause."""
+    from javdb.integrations.notify.email.log_analysis import (
+        _evaluate_pending_alerts,
+    )
+
+    monkeypatch.delenv("JAVDB_PENDING_ALERT_PHASE", raising=False)
+    alerts, has_critical = _evaluate_pending_alerts([{
+        "kind": "pending_session_verify",
+        "commit_attempts": 2,
+    }])
+
+    assert [(a[0], a[3]) for a in alerts] == [("commit_attempts", "soft")]
+    assert has_critical is False
+
+
 def test_pending_verify_section_renders_stats_read_error():
     from javdb.integrations.notify.email.report_builder import (
         _format_pending_verify_section,
@@ -434,3 +467,31 @@ def test_drift_advisory_prepended_in_dual_mode(monkeypatch, tmp_path):
     assert "D1 DRIFT ADVISORY" in captured[0], (
         "dual mode must continue to surface the drift advisory banner."
     )
+
+
+# BFR-052 #14: the bridge step is continue-on-error, so its fixed failure line
+# is what turns the email FAILED. A per-torrent failure summary is not.
+def test_pikpak_bridge_failed_line_is_critical(tmp_path):
+    from javdb.integrations.notify.email.log_analysis import analyze_pikpak_log
+
+    log = tmp_path / "pikpak_bridge.log"
+    log.write_text(
+        "20:24:30 PikPak Overall: 0 successful, 3 failed\n"
+        "20:24:31 PikPak PikPak bridge failed: 1 error(s); see above\n",
+        encoding="utf-8",
+    )
+
+    assert analyze_pikpak_log(str(log)) == (
+        True,
+        "PikPak bridge failed (PikPak login / task listing / history write); see log",
+        True,
+    )
+
+
+def test_pikpak_per_torrent_failures_are_not_critical(tmp_path):
+    from javdb.integrations.notify.email.log_analysis import analyze_pikpak_log
+
+    log = tmp_path / "pikpak_bridge.log"
+    log.write_text("20:24:30 PikPak Overall: 0 successful, 3 failed\n", encoding="utf-8")
+
+    assert analyze_pikpak_log(str(log)) == (False, None, True)

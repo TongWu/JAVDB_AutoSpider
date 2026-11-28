@@ -3,13 +3,13 @@ name: Build Rust Extension
 # This workflow builds the Rust extension wheel and caches it.
 # It can be triggered standalone on push, manually, or called by other workflows.
 #
-# Two parallel jobs, each pinned to a self-hosted runner of its architecture.
-# The fleet tags boxes only with the default labels (self-hosted / Linux /
-# X64|ARM64), so the array form `[self-hosted, <arch>]` is required to keep an
-# ARM build off an x64 box and vice versa:
+# Two parallel jobs, each pinned to a runner of its architecture. The
+# self-hosted fleet tags boxes only with the default labels (self-hosted /
+# Linux / X64|ARM64), so build-x64 needs the array form `[self-hosted, X64]`
+# to stay off an ARM box:
 #   - build-x64: runs on [self-hosted, X64]
-#   - build-arm: runs on [self-hosted, ARM64]; continue-on-error so a busy or
-#     unavailable ARM box never blocks the x64 build or the push status.
+#   - build-arm: runs on GitHub-hosted ubuntu-24.04-arm; continue-on-error so a
+#     busy or unavailable ARM runner never blocks the x64 build or the push status.
 # install-rust-wheel produces an abi3, zig-linked manylinux wheel, so each job
 # warms the per-arch actions/cache (keyed by runner.arch) that the ingestion
 # and test workflows restore instead of rebuilding from source.
@@ -88,7 +88,8 @@ jobs:
       # tests/unit/test_fallback_shape.py in the unit suite.
 
   # =============================================================================
-  # ARM64 build (self-hosted, ARM64)
+  # ARM64 build (GitHub-hosted ARM runner; the single self-hosted ARM64 box
+  # is no longer required by any job)
   # continue-on-error: an unavailable ARM runner must not block x64 or the push.
   # =============================================================================
   build-arm:

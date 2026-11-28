@@ -42,8 +42,9 @@ static SEL_REVIEW_TAB: Lazy<Selector> =
     Lazy::new(|| Selector::parse("a.review-tab").unwrap());
 static SEL_SIZE7: Lazy<Selector> = Lazy::new(|| Selector::parse("span.is-size-7").unwrap());
 
-static MAGNET_ITEM_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"item columns is-desktop").unwrap());
+// Match the "item" class token: the 2026-11 redesign dropped "columns is-desktop"
+// (now `<div class="item " data-files=...>`).
+static MAGNET_ITEM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(^|\s)item(\s|$)").unwrap());
 static SIZE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"([\d.]+(?:GB|MB|KB|TB))").unwrap());
 static FILE_COUNT_RE: Lazy<Regex> =
@@ -236,6 +237,10 @@ fn parse_magnets(document: &Html) -> (Vec<MagnetInfo>, bool) {
         };
 
         let magnet_href = magnet_a.value().attr("href").unwrap_or("").to_string();
+        if !magnet_href.starts_with("magnet:") {
+            // The list also carries ed2k:// rows (2026-11); qBittorrent can't add them.
+            continue;
+        }
         let name = magnet_a
             .select(&SEL_NAME_SPAN)
             .next()
@@ -260,6 +265,15 @@ fn parse_magnets(document: &Html) -> (Vec<MagnetInfo>, bool) {
                 (size, file_count)
             })
             .unwrap_or_default();
+        // The redesign moved the file count from the meta text to data-files.
+        let file_count = if file_count == 0 {
+            item.value()
+                .attr("data-files")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        } else {
+            file_count
+        };
 
         // Timestamp
         let timestamp = item

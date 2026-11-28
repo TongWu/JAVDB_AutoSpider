@@ -2,6 +2,11 @@
   "_comment": "Maps docs/handbook/en/ source files to GitHub Wiki page names. Wiki only shows English; Chinese docs linked from a dedicated page.",
   "mappings": [
     {
+      "source": "docs/handbook/en/developer/storage-test-profile.md",
+      "wiki_page": "Storage-Test-Profile",
+      "category": "Developer Guides"
+    },
+    {
       "source": "docs/handbook/en/self-hoster/local-setup.md",
       "wiki_page": "Local-Setup",
       "category": "Self-Hoster Guides"
@@ -72,6 +77,11 @@
       "category": "Developer Guides"
     },
     {
+      "source": "docs/handbook/en/developer/native-parser-property-corpus.md",
+      "wiki_page": "Native-Parser-Property-Corpus",
+      "category": "Developer Guides"
+    },
+    {
       "source": "docs/handbook/en/developer/pipeline-test-harness.md",
       "wiki_page": "Pipeline-Test-Harness",
       "category": "Developer Guides"
@@ -94,6 +104,11 @@
     {
       "source": "docs/handbook/en/ops/d1-rollback.md",
       "wiki_page": "D1-Rollback",
+      "category": "Operations"
+    },
+    {
+      "source": "docs/handbook/en/ops/d1-rehearsal.md",
+      "wiki_page": "D1-Backup-Restore-Rehearsal",
       "category": "Operations"
     },
     {

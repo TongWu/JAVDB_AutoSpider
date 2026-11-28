@@ -388,6 +388,8 @@ pub fn should_skip_from_rclone<'py>(
     if code.is_empty() {
         return Ok(false);
     }
+    // Skip only when BOTH families already hold a 中字 copy (mirrors Python).
+    let (mut youma_zhongzi, mut wuma_zhongzi) = (false, false);
     for entry in &entries {
         let vc: String = entry
             .get_item("video_code")?
@@ -400,13 +402,27 @@ pub fn should_skip_from_rclone<'py>(
             .get_item("subtitle_category")?
             .and_then(|v| v.extract().ok())
             .unwrap_or_default();
-        if subtitle == "中字" {
-            return Ok(true);
+        if subtitle != SUBTITLE_ZHONGZI {
+            continue;
+        }
+        let sensor: String = entry
+            .get_item("sensor_category")?
+            .and_then(|v| v.extract().ok())
+            .unwrap_or_default();
+        if sensor == SENSOR_YOUMA {
+            youma_zhongzi = true;
+        } else if is_wuma_category(&sensor) {
+            wuma_zhongzi = true;
         }
     }
-    Ok(false)
+    Ok(youma_zhongzi && wuma_zhongzi)
 }
 
+/// Spider-time dedup: a new 中字 torrent replaces 无字 entries of its OWN family
+/// (有码 for `subtitle`, any uncensored sensor for `hacked_subtitle`). A torrent
+/// never deletes the other family, and a 无字 torrent never deletes anything here
+/// (same-category quality upgrades are size-based, in Python's
+/// `check_redownload_dedup_upgrade`). Mirrors Python `check_dedup_upgrade`.
 #[pyfunction]
 pub fn check_dedup_upgrade<'py>(
     py: Python<'py>,
@@ -414,30 +430,14 @@ pub fn check_dedup_upgrade<'py>(
     new_torrent_types: Bound<'py, PyDict>,
     entries: Vec<Bound<'py, PyDict>>,
 ) -> PyResult<Vec<Py<PyDict>>> {
-    let has_subtitle = new_torrent_types
-        .get_item("subtitle")?
-        .and_then(|v| v.extract::<bool>().ok())
-        .unwrap_or(false)
-        || new_torrent_types
-            .get_item("hacked_subtitle")?
+    let flag = |key: &str| -> PyResult<bool> {
+        Ok(new_torrent_types
+            .get_item(key)?
             .and_then(|v| v.extract::<bool>().ok())
-            .unwrap_or(false);
-
-    let hacked = new_torrent_types
-        .get_item("hacked_subtitle")?
-        .and_then(|v| v.extract::<bool>().ok())
-        .unwrap_or(false)
-        || new_torrent_types
-            .get_item("hacked_no_subtitle")?
-            .and_then(|v| v.extract::<bool>().ok())
-            .unwrap_or(false);
-
-    // Infer new sensor priority: non-hacked implies 無碼 (prio 2)
-    let inferred_new_prio: u8 = if !hacked {
-        uncensored_sensor_priority("无码")
-    } else {
-        0
+            .unwrap_or(false))
     };
+    let new_youma_zhongzi = flag("subtitle")?;
+    let new_wuma_zhongzi = flag("hacked_subtitle")?;
 
     let now_str = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut out = Vec::new();
@@ -451,6 +451,16 @@ pub fn check_dedup_upgrade<'py>(
             .get_item("subtitle_category")?
             .and_then(|v| v.extract().ok())
             .unwrap_or_default();
+        if subtitle != SUBTITLE_WUZI {
+            continue;
+        }
+        let new_cat = if sensor == SENSOR_YOUMA && new_youma_zhongzi {
+            "中字"
+        } else if is_wuma_category(&sensor) && new_wuma_zhongzi {
+            "中字-破解"
+        } else {
+            continue;
+        };
         let folder_path: String = entry
             .get_item("folder_path")?
             .and_then(|v| v.extract().ok())
@@ -460,35 +470,14 @@ pub fn check_dedup_upgrade<'py>(
             .and_then(|v| v.extract().ok())
             .unwrap_or(0);
 
-        let mut reasons: Vec<String> = Vec::new();
-
-        if has_subtitle && subtitle == "无字" {
-            reasons.push("Subtitle upgrade (中字 found, replacing 无字)".to_string());
-        }
-
-        let existing_prio = uncensored_sensor_priority(&sensor);
-        if existing_prio > 0 && inferred_new_prio > existing_prio {
-            reasons.push(format!("Sensor upgrade (无码 > {})", sensor));
-        }
-
-        if reasons.is_empty() {
-            continue;
-        }
-
-        let category = if has_subtitle { "中字" } else { "无字" };
-        let mut new_cat = category.to_string();
-        if hacked {
-            new_cat.push_str("-破解");
-        }
-
         let rec = PyDict::new_bound(py);
         rec.set_item("video_code", as_upper(video_code))?;
+        rec.set_item("deletion_reason", format!("Subtitle upgrade (中字 found, replacing {} 无字)", sensor))?;
         rec.set_item("existing_sensor", sensor)?;
         rec.set_item("existing_subtitle", subtitle)?;
         rec.set_item("existing_gdrive_path", folder_path)?;
         rec.set_item("existing_folder_size", folder_size)?;
         rec.set_item("new_torrent_category", new_cat)?;
-        rec.set_item("deletion_reason", reasons.join("; "))?;
         rec.set_item("detect_datetime", now_str.clone())?;
         rec.set_item("is_deleted", "False")?;
         rec.set_item("delete_datetime", "")?;

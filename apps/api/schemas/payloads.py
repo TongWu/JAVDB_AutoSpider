@@ -266,6 +266,7 @@ class JobSummaryResponse(_AllowExtra):
 class TriggerTaskResponse(_AllowExtra):
     """Returned by POST /api/tasks/daily and POST /api/tasks/adhoc."""
 
+    config_snapshot_status: Literal['captured', 'snapshot_unavailable']
     job_id: str
     status: str
     created_at: str
@@ -290,6 +291,7 @@ class TaskStatsResponse(_AllowExtra):
 
 
 class SpiderJobSubmitResponse(_AllowExtra):
+    config_snapshot_status: Literal['captured', 'snapshot_unavailable']
     job_id: str
     status: str
     cli_args: List[str]

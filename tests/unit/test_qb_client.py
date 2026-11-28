@@ -810,3 +810,23 @@ class TestStopTorrentsEndpointFallback:
         client, session = _make_client(resp_sequence_post=[])
         client.stop_torrents([])
         assert session.post.call_count == 0
+
+
+class TestStartTorrentsEndpointFallback:
+    def test_uses_v5_start_endpoint(self):
+        resp = MagicMock(status_code=200)
+        resp.raise_for_status = MagicMock()
+        client, session = _make_client(resp_sequence_post=[resp])
+        client.start_torrents(["abc"])
+        assert session.post.call_args_list[0].args[0].endswith("/api/v2/torrents/start")
+        assert session.post.call_count == 1
+
+    def test_falls_back_to_resume_on_404(self):
+        not_found = MagicMock(status_code=404)
+        ok = MagicMock(status_code=200)
+        ok.raise_for_status = MagicMock()
+        client, session = _make_client(resp_sequence_post=[not_found, ok])
+        client.start_torrents(["abc"])
+        urls = [c.args[0] for c in session.post.call_args_list]
+        assert urls[0].endswith("/api/v2/torrents/start")
+        assert urls[1].endswith("/api/v2/torrents/resume")

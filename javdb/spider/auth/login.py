@@ -24,9 +24,10 @@ import base64
 import json
 import time
 import logging
+import threading
 from pathlib import Path
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, quote
+from urllib.parse import urljoin, quote, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 os.chdir(REPO_ROOT)
@@ -55,6 +56,7 @@ except ImportError:
 # Import configuration
 from javdb.infra.config import cfg
 from javdb.infra.paths import atomic_write
+from javdb.spider.auth import captcha_ocr
 
 JAVDB_USERNAME = cfg('JAVDB_USERNAME', None)
 JAVDB_PASSWORD = cfg('JAVDB_PASSWORD', None)
@@ -198,6 +200,38 @@ def _attempt_cf_warmup(handler, url, proxies=None):
         return False
 
 
+def _fetch_cf_clearance(handler, url, proxies=None):
+    """Ask the proxy's bypass service for Cloudflare cookies + its User-Agent.
+
+    CloudflareBypassForScraping's ``/cookies?url=`` solves the challenge from the
+    proxy host (same egress IP) and returns ``{"cookies": {...}, "user_agent": ...}``.
+    cf_clearance is bound to IP + User-Agent, so both are reused for the retry.
+    Returns ``({'cf_clearance': value}, user_agent)``, or ``None`` on any
+    failure or malformed reply (including a missing User-Agent). Only cf_clearance is kept: other cookies the
+    service saw (e.g. an anonymous _jdb_session) must not enter the login session.
+    """
+    if not handler.config.cf_bypass_enabled:
+        return None
+    proxy_url = (proxies or {}).get('https') or (proxies or {}).get('http')
+    proxy_ip = RequestHandler.extract_ip_from_proxy_url(proxy_url) if proxy_url else None
+    bypass_url = f"{handler.get_cf_bypass_service_url(proxy_ip)}/cookies?url={quote(url, safe='')}"
+    try:
+        resp = requests.get(bypass_url, proxies=handler._build_bypass_proxies(proxies, proxy_ip),
+                            timeout=(BYPASS_CONNECT_TIMEOUT, BYPASS_READ_TIMEOUT))
+        data = resp.json() if resp.status_code == 200 else {}
+    except Exception as e:  # noqa: BLE001 - best-effort; the caller stops retrying
+        logger.warning(f"CF clearance fetch failed: {e}")
+        return None
+    cookies = data.get('cookies') if isinstance(data, dict) else None
+    clearance = cookies.get('cf_clearance') if isinstance(cookies, dict) else None
+    user_agent = data.get('user_agent') if isinstance(data, dict) else None
+    # cf_clearance is bound to the service's User-Agent: without that UA it is useless.
+    if not (isinstance(clearance, str) and clearance and isinstance(user_agent, str) and user_agent):
+        logger.warning(f"CF clearance fetch returned no usable cf_clearance/User-Agent (status={resp.status_code})")
+        return None
+    return {'cf_clearance': clearance}, user_agent
+
+
 def _build_proxies_from_config():
     """Build ``(proxies, proxy_name)`` from config settings for standalone usage.
 
@@ -276,6 +310,57 @@ def extract_csrf_token(html_content):
         return csrf_input.get('value')
 
     return None
+
+
+def find_captcha_url(soup):
+    """Return the absolute captcha image URL on the login page, or None.
+
+    JavDB's auth panel (2026-11) renders ``<img class="auth-captcha-image">``
+    with no ``src``; its Stimulus controller sets
+    ``src = data-auth-captcha-url-value + '?t=' + Date.now()`` client-side.
+    The ``_rucaptcha`` input is the reliable marker that a captcha is required.
+    """
+    if not soup.find('input', attrs={'name': '_rucaptcha'}):
+        return None
+    img = soup.find('img', class_='auth-captcha-image')
+    if img and img.get('src'):
+        return urljoin(BASE_URL, img.get('src'))
+    panel = soup.find(attrs={'data-auth-captcha-url-value': True})
+    base = panel.get('data-auth-captcha-url-value') if panel else '/rucaptcha/'
+    return urljoin(BASE_URL, f"{base}?t={int(time.time() * 1000)}")
+
+
+def find_signin_action(soup):
+    """Return the sign-in form's POST path (``/auth/signin`` on the 2026-11 page)."""
+    form = soup.find('form', attrs={'data-auth-view': 'signin'})
+    return (form.get('action') if form else None) or '/auth/signin'
+
+
+def parse_signin_response(response):
+    """Map the JSON sign-in reply to ``(ok, message)``; ``None`` if unrecognised.
+
+    The endpoint answers ``{"ok": true, "redirect_to": ...}`` on success and
+    HTTP 422 ``{"ok": false, "errors": {"captcha"|"base"|...: msg}}`` on
+    failure. The captcha message keeps the ``captcha`` keyword so
+    ``login_with_retry`` retries it with a fresh image.
+    """
+    try:
+        data = response.json()  # HTML (e.g. an error page) raises ValueError
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get('ok'), bool):
+        return None
+    if data['ok']:
+        if not 200 <= response.status_code < 300:
+            return None
+        return True, "Login successful"
+    errors = data.get('errors') or {}
+    if not isinstance(errors, dict):
+        return None
+    if 'captcha' in errors:
+        return False, f"Login failed: Incorrect captcha code (验证码错误): {errors['captcha']}"
+    detail = '; '.join(f"{k}: {v}" for k, v in errors.items()) or data.get('message') or data.get('code')
+    return False, f"Login failed: {detail or 'unknown error'}"
 
 
 def save_captcha_image(image_data, filename='captcha.png'):
@@ -357,6 +442,11 @@ def solve_captcha_with_ai(image_data, proxies=None):
             ],
             "max_tokens": CAPTCHA_MAX_TOKENS
         }
+        # Qwen3.x hybrid-thinking models think by default (~600 output tokens for
+        # a 4-char answer). Other models (qwen-vl-ocr, OpenAI-style endpoints) can
+        # reject the unknown param with a 400, so only send it to qwen3*.
+        if CAPTCHA_MODEL.lower().startswith("qwen3"):
+            payload["enable_thinking"] = False
 
         headers = {
             'Authorization': f'Bearer {GPT_API_KEY}',
@@ -421,55 +511,96 @@ def solve_captcha_with_ai(image_data, proxies=None):
         return None
 
 
+# Re-roll budget for the local solver. Both ddddocr models agree on ~15% of
+# images, so 20 fetches yield a confident answer ~95% of the time; each fetch
+# is a ~17KB GET (~0.5s) and does not consume a login attempt.
+LOCAL_CAPTCHA_MAX_FETCHES = 20
+
+
+def _save_captcha_for_debug(image_data):
+    # P1: write the captcha image into the OS temp directory
+    # instead of the current working directory. Previously this
+    # landed as ``javdb_captcha.png`` in whatever folder the CLI
+    # was launched from — usually the repo root — which polluted
+    # ``git status`` and, if forgotten, could have been committed.
+    import tempfile
+    captcha_dir = os.environ.get(
+        "JAVDB_CAPTCHA_DIR"
+    ) or tempfile.gettempdir()
+    try:
+        os.makedirs(captcha_dir, exist_ok=True)
+    except OSError:
+        captcha_dir = tempfile.gettempdir()
+    save_captcha_image(image_data, os.path.join(captcha_dir, 'javdb_captcha.png'))
+
+
+# curl_cffi's exceptions do not subclass requests.RequestException, so a proxy
+# that refuses or drops the connection must be caught explicitly (ADR-063: it
+# classifies as ``transport`` and moves the sweep to the next candidate).
+try:
+    from curl_cffi.requests.exceptions import RequestException as _CurlRequestException
+    _NETWORK_ERRORS = (requests.RequestException, _CurlRequestException)
+except ImportError:  # curl_cffi is optional
+    _NETWORK_ERRORS = (requests.RequestException,)
+
+
 def get_captcha_from_user(captcha_url, session, headers, use_auto_solve=True, proxies=None):
     """
-    Download captcha image and solve it using AI.
-    
+    Download the captcha image and solve it.
+
+    Prefers the local ddddocr solver (``captcha_ocr``): every GET of the
+    captcha URL issues a new code bound to the session, so the image is
+    re-fetched until both models agree. Only the LAST fetched image's code is
+    valid, so any answer returned belongs to that image. Falls back to the AI
+    solver (on the last image) when ddddocr is missing or never produced a
+    5-letter answer.
+
     Works with both ``requests.Session`` and ``curl_cffi.requests.Session``.
     """
     try:
+        use_local = use_auto_solve and captcha_ocr.available()
+        fetches = LOCAL_CAPTCHA_MAX_FETCHES if use_local else 1
+        image = None
         logger.info("Fetching captcha image...")
-        captcha_response = session.get(captcha_url, headers=headers, timeout=30, proxies=proxies)
+        for attempt in range(1, fetches + 1):
+            captcha_response = session.get(captcha_url, headers=headers, timeout=30, proxies=proxies)
+            if captcha_response.status_code != 200:
+                logger.warning(f"Failed to fetch captcha (status: {captcha_response.status_code})")
+                return None
+            image = captcha_response.content
+            if not use_local:
+                break
+            answer, confident = captcha_ocr.solve(image)
+            if confident or (answer and attempt == fetches):
+                logger.info(
+                    "Local OCR solved captcha (fetch %d/%d, models agree: %s)",
+                    attempt, fetches, confident,
+                )
+                _save_captcha_for_debug(image)
+                return answer
 
-        if captcha_response.status_code == 200:
-            logger.info("Captcha image downloaded")
+        logger.info("Captcha image downloaded")
+        _save_captcha_for_debug(image)
 
-            # P1: write the captcha image into the OS temp directory
-            # instead of the current working directory. Previously this
-            # landed as ``javdb_captcha.png`` in whatever folder the CLI
-            # was launched from — usually the repo root — which polluted
-            # ``git status`` and, if forgotten, could have been committed.
-            import tempfile
-            captcha_dir = os.environ.get(
-                "JAVDB_CAPTCHA_DIR"
-            ) or tempfile.gettempdir()
-            try:
-                os.makedirs(captcha_dir, exist_ok=True)
-            except OSError:
-                captcha_dir = tempfile.gettempdir()
-            captcha_file = os.path.join(captcha_dir, 'javdb_captcha.png')
-            save_captcha_image(captcha_response.content, captcha_file)
-
-            if use_auto_solve:
-                if GPT_API_AVAILABLE:
-                    captcha_code = solve_captcha_with_ai(captcha_response.content, proxies=proxies)
-                    if captcha_code:
-                        return captcha_code
-                    logger.warning("AI captcha solving failed")
-                    return None
-                else:
-                    logger.warning("GPT API not configured, cannot solve captcha")
-                    return None
-
+        if not use_auto_solve:
             return None
-        else:
-            logger.warning(f"Failed to fetch captcha (status: {captcha_response.status_code})")
+        if not GPT_API_AVAILABLE:
+            logger.warning("GPT API not configured, cannot solve captcha")
             return None
+        if use_local:
+            logger.info("Local OCR gave no 5-letter answer; falling back to AI")
+        captcha_code = solve_captcha_with_ai(image, proxies=proxies)
+        if captcha_code:
+            return captcha_code
+        logger.warning("AI captcha solving failed")
+        return None
 
+    except _NETWORK_ERRORS:
+        # A dead proxy is a transport failure, not a captcha failure (ADR-063).
+        raise
     except Exception as e:
         logger.warning(f"Error processing captcha: {e}")
         return None
-
 
 # ---------------------------------------------------------------------------
 # Core login logic
@@ -485,7 +616,7 @@ def _extract_session_cookie(session, is_curl_cffi):
     return None
 
 
-def login_javdb(username, password, proxies=None):
+def login_javdb(username, password, proxies=None, cf_cookies=None, user_agent=None, deadline=None):
     """
     Login to JavDB and return session cookie.
     
@@ -497,6 +628,8 @@ def login_javdb(username, password, proxies=None):
         username: JavDB username/email
         password: JavDB password
         proxies: Optional proxy dict for requests (e.g., {'http': '...', 'https': '...'})
+        cf_cookies / user_agent: Cloudflare clearance from ``_fetch_cf_clearance``,
+            applied to the session for a retry after a challenged signin POST.
     
     Returns:
         tuple: (success: bool, session_cookie: str, message: str)
@@ -532,6 +665,11 @@ def login_javdb(username, password, proxies=None):
         logger.info("Using standard requests session (curl_cffi not available)")
 
     headers = handler.BROWSER_HEADERS.copy()
+    cookie_domain = '.' + (urlparse(BASE_URL).hostname or 'javdb.com')  # follows mirror BASE_URLs
+    for name, value in (cf_cookies or {}).items():
+        session.cookies.set(name, value, domain=cookie_domain)
+    if user_agent:
+        headers['User-Agent'] = user_agent
 
     try:
         # ==================================================================
@@ -614,13 +752,9 @@ def login_javdb(username, password, proxies=None):
         logger.info("Step 2: Checking for captcha...")
         soup = BeautifulSoup(response.text, 'html.parser')
 
-        captcha_img = (soup.find('img', id='captcha') or
-                       soup.find('img', class_='captcha') or
-                       soup.find('img', attrs={'alt': 'captcha'}) or
-                       soup.find('img', src=re.compile(r'captcha', re.I)))
+        captcha_url = find_captcha_url(soup)
 
-        if captcha_img and captcha_img.get('src'):
-            captcha_url = urljoin(BASE_URL, captcha_img.get('src'))
+        if captcha_url:
             logger.info(f"Captcha detected: {captcha_url}")
 
             captcha_code = get_captcha_from_user(captcha_url, session, headers, proxies=proxies)
@@ -634,13 +768,14 @@ def login_javdb(username, password, proxies=None):
         # Step 3: Submit login form
         # ==================================================================
         logger.info("Step 3: Submitting login credentials...")
-        login_url = urljoin(BASE_URL, '/user_sessions')
+        signin_path = find_signin_action(soup)
+        login_url = urljoin(BASE_URL, signin_path)
 
         login_data = {
+            'page': '1',
             'email': username,
             'password': password,
             'remember': '1',
-            'commit': '登入'
         }
 
         if captcha_code:
@@ -649,61 +784,55 @@ def login_javdb(username, password, proxies=None):
         if csrf_token:
             login_data['authenticity_token'] = csrf_token
 
+        # Mirror the auth panel's fetch(): CSRF in a header, JSON reply.
         post_headers = headers.copy()
         post_headers.update({
             'Content-Type': 'application/x-www-form-urlencoded',
+            'Accept': 'application/json',
+            'X-CSRF-Token': csrf_token or '',
             'Origin': BASE_URL,
             'Referer': login_page_url,
         })
 
-        logger.info("Submitting to: /user_sessions")
+        logger.info(f"Submitting to: {signin_path}")
+
+        # Captcha solving can eat the lease budget; never POST past it.
+        if deadline is not None and time.monotonic() >= deadline:
+            message = "Login deadline reached before the signin POST (lease time budget)"
+            logger.warning(message)
+            return False, None, message
 
         login_response = session.post(login_url, data=login_data, headers=post_headers,
                                       timeout=30, allow_redirects=True, proxies=proxies)
 
         # Check for Cloudflare on POST response
         if _is_cloudflare_challenge(login_response):
+            # cf-mitigated is only set when Cloudflare itself blocked; an origin 403
+            # behind Cloudflare also carries `server: cloudflare` (BFR-051).
+            mitigated = getattr(login_response, 'headers', {}).get('cf-mitigated') or 'none'
             return False, None, (
-                f"Cloudflare challenge detected during login POST (HTTP {login_response.status_code}). "
-                "The session may have expired or IP was flagged."
+                f"Cloudflare challenge detected during login POST (HTTP {login_response.status_code}, "
+                f"cf-mitigated={mitigated}). The session may have expired or IP was flagged."
             )
 
         logger.info(f"Login request submitted (status: {login_response.status_code})")
-        logger.info(f"Final URL: {login_response.url}")
 
         # ==================================================================
-        # Check login result
+        # Check login result (JSON; failures come back as HTTP 422)
         # ==================================================================
-        if login_response.status_code == 200:
-            if '/login' in login_response.url or 'user_sessions' in login_response.url:
-                soup = BeautifulSoup(login_response.text, 'html.parser')
-
-                error_div = (soup.find('div', class_='alert-danger') or
-                             soup.find('div', class_='alert-error') or
-                             soup.find('div', class_='error') or
-                             soup.find('div', class_='notice') or
-                             soup.find('p', class_='error-message'))
-                if error_div:
-                    error_msg = error_div.get_text(strip=True)
-                    return False, None, f"Login failed: {error_msg}"
-
-                if '验证码' in login_response.text or '驗證碼' in login_response.text:
-                    return False, None, "Login failed: Incorrect captcha code (验证码错误). Please try again."
-
-                if '密码' in login_response.text or '密碼' in login_response.text:
-                    if '错误' in login_response.text or '錯誤' in login_response.text:
-                        return False, None, "Login failed: Incorrect username or password."
-
-                return False, None, "Login failed: Still on login page. Check username/password and captcha."
-            else:
-                logger.info("Login successful (redirected away from login page)")
-        elif login_response.status_code in (302, 303):
-            logger.info("Login successful (got redirect)")
-        else:
+        result = parse_signin_response(login_response)
+        if result is None:
             if login_response.status_code == 403:
                 logger.error("HTTP 403 Forbidden - Access denied by JavDB during login")
                 logger.error("This may indicate IP blocking. If using proxy, ensure 'spider' is in PROXY_MODULES config.")
-            return False, None, f"Login failed: Unexpected status code {login_response.status_code}"
+            return False, None, (
+                f"Login failed: Unrecognised sign-in response (HTTP {login_response.status_code}) "
+                f"from {signin_path}; the JavDB login flow may have changed"
+            )
+        ok, result_message = result
+        if not ok:
+            return False, None, result_message
+        logger.info("Login successful")
 
         # ==================================================================
         # Step 4: Extract session cookie
@@ -736,13 +865,45 @@ def login_javdb(username, password, proxies=None):
 
         return True, session_cookie, "Login successful"
 
-    except requests.RequestException as e:
+    except _NETWORK_ERRORS as e:
         return False, None, f"Network error: {e}"
     except Exception as e:
         return False, None, f"Unexpected error: {e}"
 
 
-def login_with_retry(username, password, max_retries=None, proxies=None):
+# ADR-063 D5 — why the last ``login_with_retry`` on this thread failed.  A
+# thread-local keeps the 3-tuple return shape unchanged; the caller reads it
+# right after the call, in the same thread.
+_LAST_FAILURE = threading.local()
+
+
+def last_login_failure_reason():
+    """Reason for the last failed ``login_with_retry`` on this thread, or ``None``."""
+    return getattr(_LAST_FAILURE, 'reason', None)
+
+
+def classify_login_failure(message, *, clearance_used):
+    """Map a failed login's message to a reason for proxy blocking (ADR-063 D5).
+
+    ``cf_challenge`` is returned only for a signin POST that Cloudflare still
+    challenged after a ``cf_clearance`` retry, because only that shows the
+    proxy's IP is flagged.  A challenge on the login page GET is
+    ``get_challenge`` (often a broken bypass host), network errors are
+    ``transport``, captcha failures ``captcha``, everything else ``other``.
+    """
+    msg = (message or '').lower()
+    if 'cloudflare challenge detected during login post' in msg:
+        return 'cf_challenge' if clearance_used and 'cf-mitigated=challenge' in msg else 'other'
+    if 'blocked by cloudflare' in msg or 'cloudflare challenge detected' in msg:
+        return 'get_challenge'
+    if 'network error' in msg:
+        return 'transport'
+    if any(k in msg for k in ('captcha', '验证码', '驗證碼')):
+        return 'captcha'
+    return 'other'
+
+
+def login_with_retry(username, password, max_retries=None, proxies=None, deadline=None):
     """
     Login to JavDB with retry logic for captcha failures.
 
@@ -757,6 +918,9 @@ def login_with_retry(username, password, max_retries=None, proxies=None):
             Single-shot captcha accuracy is low (~25%), so several retries
             are expected before a successful solve.
         proxies: Optional proxy dict for requests (e.g., {'http': '...', 'https': '...'})
+        deadline: Optional ``time.monotonic()`` value.  No new attempt starts
+            once it has passed, so a login stays inside the DO lease it runs
+            under (ADR-063 D8).  That failure is classified ``other``.
 
     Returns:
         tuple: (success: bool, session_cookie: str, message: str)
@@ -766,11 +930,21 @@ def login_with_retry(username, password, max_retries=None, proxies=None):
     success = False
     session_cookie = None
     message = None
+    clearance = None  # (cookies, user_agent) once fetched after a challenged POST
+    cf_cookies = None
 
     for attempt in range(1, max_retries + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            message = "Login deadline reached before the next attempt (lease time budget)"
+            logger.warning(message)
+            break
         logger.info(f"Login attempt {attempt}/{max_retries}")
 
-        success, session_cookie, message = login_javdb(username, password, proxies=proxies)
+        cf_cookies, user_agent = clearance or (None, None)
+        extra = {} if deadline is None else {'deadline': deadline}
+        success, session_cookie, message = login_javdb(
+            username, password, proxies=proxies, cf_cookies=cf_cookies, user_agent=user_agent,
+            **extra)
 
         if success:
             break
@@ -799,6 +973,13 @@ def login_with_retry(username, password, max_retries=None, proxies=None):
                 if is_captcha_error:
                     logger.warning("Captcha error detected, retrying with new captcha...")
                     time.sleep(_mgr.get_cooldown())
+                elif is_cf_hard_block and clearance is None and (
+                        clearance := _fetch_cf_clearance(
+                            _create_handler(), urljoin(BASE_URL, '/login'), proxies)):
+                    # BFR-051: Cloudflare challenges the signin POST from most
+                    # proxies; retry once with the bypass service's clearance.
+                    logger.warning("Login POST challenged by Cloudflare; retrying with CF clearance cookies")
+                    continue
                 elif is_cf_hard_block:
                     logger.warning(
                         "Cloudflare hard-block detected on this proxy, "
@@ -819,6 +1000,9 @@ def login_with_retry(username, password, max_retries=None, proxies=None):
             else:
                 logger.error(f"All {max_retries} attempts failed")
 
+    _LAST_FAILURE.reason = None if success else classify_login_failure(
+        message, clearance_used=cf_cookies is not None,
+    )
     return success, session_cookie, message
 
 

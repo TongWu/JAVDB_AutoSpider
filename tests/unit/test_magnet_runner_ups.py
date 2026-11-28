@@ -15,7 +15,7 @@ def _m(name, tags, size, ts, href):
 
 
 def _subtitle_set():
-    # Two subtitle candidates; the newer/larger one is the production pick.
+    # Three subtitle candidates (same resolution); the largest is the production pick.
     return [
         _m("ABC-123-C big", ["中文字幕"], "8GB", "2026-06-10", "magnet:?xt=urn:btih:AAA"),
         _m("ABC-123-C small", ["中文字幕"], "3GB", "2026-06-09", "magnet:?xt=urn:btih:BBB"),
@@ -29,7 +29,7 @@ def test_production_selection_unchanged_by_runner_up_pass():
     collect_runner_ups([dict(m) for m in magnets], k=2)  # must not mutate / matter
     after = _python_categorize([dict(m) for m in magnets])
     assert before == after
-    # the production subtitle pick is the newest (sort: timestamp desc, size desc)
+    # the production subtitle pick is the largest (sort: resolution, size, timestamp desc)
     assert after["subtitle"] == "magnet:?xt=urn:btih:AAA"
 
 
@@ -38,12 +38,12 @@ def test_runner_ups_exclude_the_selected_best_per_category():
     subs = runner_ups["subtitle"]
     hrefs = [m["href"] for m in subs]
     assert "magnet:?xt=urn:btih:AAA" not in hrefs  # AAA is the production pick
-    assert hrefs == ["magnet:?xt=urn:btih:BBB", "magnet:?xt=urn:btih:CCC"]  # ranked order
+    assert hrefs == ["magnet:?xt=urn:btih:CCC", "magnet:?xt=urn:btih:BBB"]  # ranked by size
 
 
 def test_runner_ups_bounded_by_k():
     runner_ups = collect_runner_ups(_subtitle_set(), k=1)
-    assert [m["href"] for m in runner_ups["subtitle"]] == ["magnet:?xt=urn:btih:BBB"]
+    assert [m["href"] for m in runner_ups["subtitle"]] == ["magnet:?xt=urn:btih:CCC"]
 
 
 def test_hacked_no_subtitle_runner_ups_suppressed_when_hacked_subtitle_present():

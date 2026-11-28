@@ -40,7 +40,7 @@ CREATE TABLE ContentFilterRule (
 
 **D3. 详情解析后、入 qB 队列前的新过滤阶段。** 身份与属性数据（演员、性别、tags）只有在详情页解析**之后**才可得,所以内容过滤在那里运行——位于现有索引阶段 评分/打分人数 过滤的下游,后者不变。影片须**两关都过**才入队。
 
-**D4. 优先级:黑名单最高;规则 AND 在一起。** 任一命中的 **exclude** 规则立即 drop。其余 **include/属性** 规则 AND（如 tag-include 集要求至少一个匹配 tag;性别规则要求配置的条件）。内容过滤与现有评分过滤 AND——彼此不削弱。
+**D4. 优先级:黑名单最高;规则 AND 在一起。** 任一命中的 **exclude** 规则立即 drop。其余 **include/属性** 规则 AND（如 tag-include 集要求至少一个匹配 tag;性别规则要求配置的条件）。内容过滤与现有评分过滤 AND——彼此不削弱。缺失数据永远不会导致影片被 drop（BFR-052）：页面没有解析到 tag 或演员时，tag `include` / `regex_include` 规则视为满足；主演性别无法读取时，`require_lead` 规则视为满足——但页面明确标注无演员（`no_actor_listing`）时仍然 drop。若至少 10 个已解析详情页全部缺少这类数据，爬虫会让本次运行失败，因为这是解析器回归，而不是规则过严。
 
 **D5. Phase 1 维度来自现有解析。** 从 `MovieDetail`（`actors` 带 name/href/**gender**、`tags`）:**演员黑名单**（按 name/href exclude）、**tag include/exclude**、**性别**（如要求女主演、排除全男）。**年龄为 Phase 2（IMP-ADR040-02）。** 对原背景说明的更正：javdb 自身的 `/actors/<id>` 页面是影片*列表*页，**不含生日信息**，因此年龄无法来自 javdb 查询。Phase 2 改为**尽力从 minnano-av**（按演员名称匹配）解析生日，缓存于 `ActorMetadata`，并以影片上映日期计算年龄。未能解析到生日的演员年龄为未知，永远不会导致影片被 drop。（xslist 曾作为备选方案权衡，但推迟——它无法匹配 javdb 的日文名。）**订阅已由 [ADR-054 WS2](../_archive/ADR-054-User-Intent-Discovery-Layer/ADR-054-user-intent-discovery-layer.zh.md) supersede**：评分阈值绕过现在属于统一的 Subscription 域（`ActorSubscription` + `NewWorks`），不再是 ADR-040 专属白名单；该旁路行为由 `tests/unit/test_adhoc_bypasses_rating_gate.py` 锁定。
 

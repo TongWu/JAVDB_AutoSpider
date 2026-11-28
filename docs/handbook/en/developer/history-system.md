@@ -71,11 +71,22 @@ The system follows a strict preference hierarchy within each category:
 
 **Complete collection goal:** Each movie should ideally have both category groups represented (one hacked variant + one subtitle variant).
 
+**Pick within a category:** when several magnets fall into the same category, the best quality wins: highest resolution first (8K > 4K > 2K > 1080p > 720p, the higher of what the tags and the file name indicate), then the largest size, then the newest upload date as a tie-break. A name with any hacked marker (`-U`, `-UC`, `.无码破解`, …) is never counted as `subtitle`/`no_subtitle`, even when it carries a 字幕 tag.
+
 ---
 
 ## Release Date Filtering
 
-By default, the spider filters entries based on release date tags ("今日新種" = today's new torrents, "昨日新種" = yesterday's new torrents).
+By default, the spider filters entries based on release date tags. JavDB shows two kinds per day, and an entry carries at most one of them:
+
+| Tag | Meaning |
+| --- | --- |
+| `今日新種` / `昨日新種` | An existing movie gained a magnet today / yesterday |
+| `今日首種` / `昨日首種` | The movie had no resource before; its first magnet appeared today / yesterday |
+
+Simplified Chinese (`今日新种`, `今日首种`, …) and English (`Today`, `Yesterday`, `1st Today`, `1st Yest.`) variants are matched too. `今日新評` (new comment today) is unrelated and ignored.
+
+A badged movie that is already in history, and is not complete, is skipped only if it was last visited **today** (for both `今日` and `昨日` badges). A visit yesterday may predate a magnet added later that day, so it does not suppress a `昨日` movie. Complete movies are skipped whatever their visit date, unless `ENABLE_REDOWNLOAD` is on (then the same today-visit rule applies). Ad hoc runs ignore these date skips. A movie counts as complete (both `subtitle` and `hacked_subtitle`) only from its TorrentHistory rows, never from the stored `PerfectMatchIndicator` flag.
 
 ### Override via Command-Line (Recommended)
 

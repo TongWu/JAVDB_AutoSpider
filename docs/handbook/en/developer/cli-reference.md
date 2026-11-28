@@ -27,6 +27,7 @@ python3 -m apps.cli.<command> [options]
 - [Content Filter CLI](#content-filter-cli) (`apps.cli.ops.content_filter`)
 - [Event Spine Consumer CLI](#event-spine-consumer-cli) (`apps.cli.ops.events`)
 - [Site-Contract Sentinel CLI](#site-contract-sentinel-cli) (`apps.cli.ops.sentinel`)
+- [Proxy Login Probe CLI](#proxy-login-probe-cli) (`apps.cli.ops.login_probe`)
 - [CF Bypass Probe CLI](#cf-bypass-probe-cli) (`apps.cli.ops.cf_bypass_probe`)
 - [Config Generator CLI](#config-generator-cli) (`apps.cli.ops.config_generator`)
 - [Complete Spider Argument Reference](#complete-spider-argument-reference)
@@ -41,6 +42,7 @@ Extracts torrent links from javdb.com. Operates in two modes:
 
 - **Daily mode** (default) — scrapes the main index pages for today/yesterday releases.
 - **Ad-hoc mode** — activated by `--url`; scrapes an arbitrary URL (actor page, search query, etc.).
+- **Backfill (href list)** — activated by `--href-file`; skips index pages and processes the listed detail pages under daily rules. See [Backfill](#backfill-href-list).
 
 ### Basic Options
 
@@ -150,6 +152,22 @@ python3 -m apps.cli.spider --max-movies-phase2 5
 # Quick test run with limited pages
 python3 -m apps.cli.spider --start-page 1 --end-page 3 --dry-run
 ```
+
+### Backfill (href list)
+
+`--href-file` skips the index pages and sends every listed movie straight to the detail stage as a phase-1 entry. Daily rules still apply: history filter, rclone filter and dedup. It cannot be combined with `--url`. The file has one movie per line, `<href><TAB><video_code>`. The video code may be left out (`<href>` alone): the spider then takes it from the detail page and applies the rclone filter after fetching the page instead of before. Blank lines and `#` comments are ignored.
+
+`apps.cli.ops.backfill_hrefs` exports one batch of movies that own no TorrentHistory row (for example the 2026-09-07 – 2026-11-19 window, when the detail parser found no magnets). It reads them in `Id` order and prints `count=` and `next_after_id=`; `count=0` means the backfill is done.
+
+```bash
+# Export the first batch, then run it
+python3 -m apps.cli.ops.backfill_hrefs --output hrefs.tsv --after-id 0 --limit 300 --since 2026-09-07
+python3 -m apps.cli.spider --href-file hrefs.tsv --output-file Javdb_Backfill.csv --enable-dedup
+```
+
+In GitHub Actions, dispatch `DailyIngestion.yml` with `backfill_after_id` set instead (see the GitHub Actions setup guide).
+
+`apps.cli.ops.backfill_torrent_quality` is a different one-off: it re-fetches detail pages only to fill TorrentHistory `ResolutionType` / `FileCount` (and `HiResIndicator`) left empty before BFR-052, and writes nothing else. Flags: `--apply` (default is a dry run), `--after-id`, `--movie-ids` (exact MovieHistory Ids > 0, comma-separated or repeated; an empty value is rejected; not with `--after-id`; raises `--limit` to fit every id), `--limit` (default 500), `--batch-size` (default 50), `--since`, `--use-proxy` / `--no-proxy`, `--github-output`, `--recompute-hires` (recovery mode: recompute `HiResIndicator` from stored rows, no fetch). Exits 1 when a write fails (`write_failed_ids=`). See [Migration Scripts](../ops/migration-scripts.md#backfill_torrent_quality-bfr-052) for the procedure.
 
 ### Complete Examples
 
@@ -269,6 +287,8 @@ Uploads torrent magnet links from spider CSV output to qBittorrent.
 | `--from-pipeline` | Internal: running from pipeline | `False` |
 | `--session-id` | Report session ID for saving uploader stats | `None` |
 
+With `--session-id`, the staged history row of every torrent qBittorrent rejected is removed so the session commit does not record it as downloaded. If that removal fails, the uploader writes the `(category, magnet)` pair to `<REPORTS_DIR>/D1/unstage_retry/<session_id>.json` and stays green (a same-session re-run drops entries for torrents it got into qBittorrent); the session commit (`apps.cli.db.commit_session`, or the library commit used by the local pipeline and Subscription Monitor) retries those removals before draining and fails without committing if the retry fails too. Likewise, a failed AcquisitionOutcome `queued` write for an added torrent (the write that resets an older completion credential of the same hash) goes to `<REPORTS_DIR>/D1/queued_retry/<session_id>.json`, and the session commit retries it before draining under the same rule. The rclone dedup executor, which runs before the commit, retries the `queued_retry` files in its own workspace first and releases no purge on an acquisition completion while one is still pending (a dry run only checks for them). The uploader exits `1` when no add succeeded, or when either file cannot be written (or a `queued` write fails with no `--session-id` to hand it to).
+
 ### Examples
 
 ```bash
@@ -309,6 +329,12 @@ Filters out small files from recently added torrents in qBittorrent. Sets unwant
 | `--categories` | JSON array of categories to filter; overrides `--category` | All categories |
 | `--delete-local-files` | Delete local files already downloaded but below the size threshold | `False` |
 
+Behaviour notes:
+
+- A torrent whose wanted files are all below the threshold is left untouched (a WARNING is logged), so it still downloads.
+- With categories set, the run also removes completed torrents of those categories (files kept) and records their hashes as `completed` in AcquisitionOutcome, like the PikPak bridge.
+- Exit code `1` when qBittorrent is unreachable, login fails, or the torrent list cannot be read. An empty list (nothing recent) exits `0`.
+
 ### Examples
 
 ```bash
@@ -323,7 +349,7 @@ python3 -m apps.cli.qb.file_filter --min-size 100 --days 3
 python3 -m apps.cli.qb.file_filter --dry-run
 
 # Filter specific category only
-python3 -m apps.cli.qb.file_filter --category JavDB
+python3 -m apps.cli.qb.file_filter --category "Daily Ingestion"
 
 # Filter multiple categories
 python3 -m apps.cli.qb.file_filter --categories '["Ad Hoc", "Daily Ingestion"]'
@@ -343,7 +369,7 @@ python3 -m apps.cli.qb.file_filter --delete-local-files
 
 Cleans up torrents stuck in qBittorrent's `missingFiles` state across **all categories** of both the primary and adhoc qB instances. A torrent reaches `missingFiles` once its files are removed from disk (the normal end state after the content is uploaded to cloud).
 
-qB exposes no live on-disk folder size and reports `progress=0` for every `missingFiles` torrent, so per torrent the command **stops** it, forces a **recheck** (qB re-verifies against disk), then reads the re-verified per-file progress. The entry is deleted **with its files** only when the content has shrunk below 50% of the original size *and* every still-present file is at most the `QB_FILE_FILTER_MIN_SIZE_MB` threshold (100MB). A torrent whose big file is actually still on disk is left alone (stopped, files intact). Only torrents that completed at least `--min-age-hours` ago are considered.
+qB exposes no live on-disk folder size and reports `progress=0` for every `missingFiles` torrent, so per torrent the command **stops** it, forces a **recheck** (qB re-verifies against disk), then reads the re-verified per-file progress. The entry is deleted **with its files** only when the content has shrunk below 50% of the original size *and* every still-present file is at most the `QB_FILE_FILTER_MIN_SIZE_MB` threshold (100MB). Disk presence is determined solely from that rechecked `size` and `progress`, never from download selection priority: a fully or partly present large `priority=0` file blocks deletion, while a rechecked-absent `priority=0` file does not. Incomplete or malformed file or total-size evidence also keeps the torrent. A torrent whose big file is actually still on disk is left alone (stopped, files intact). Only torrents that completed at least `--min-age-hours` ago are considered.
 
 Stopping before the recheck prevents qB from re-seeding a torrent whose files turn out to be present. Note that even `--dry-run` performs the stop+recheck (that is how decisions are computed), so torrents transition out of `missingFiles` to `stopped`; this is non-destructive and reversible.
 
@@ -444,6 +470,11 @@ python3 -m apps.cli.pikpak.bridge --root-folder "/My Videos"
 python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 ```
 
+### Exit code
+
+- `0`: normal runs, including a run with nothing to process, a dry run, tasks still running on PikPak, and single magnets that PikPak rejected (counted as failed; the torrent stays in qBittorrent and is retried next run). After 3 consecutive `Storage space is not enough` rejections the batch stops: the rest of the torrents are not attempted (no history row, left in qBittorrent for the next run), and the log shows a warning with the PikPak quota.
+- `1`: a systemic failure — PikPak login or token refresh failed, the PikPak offline-task list could not be read, the batch upload hit an unexpected error, a `PikpakHistory` row could not be written, or the bridge crashed (e.g. the primary qBittorrent login failed). The log ends with `PikPak bridge failed: N error(s)` (or `PikPak bridge failed: unexpected error: ...` for a crash), which marks the pipeline email as FAILED. In `DailyIngestion.yml` / `AdHocIngestion.yml` the step is `continue-on-error`, so the session is still committed. The local `apps.cli.pipeline` also commits the session and logs `PikPak Bridge failed (non-fatal): <reason>` for any bridge failure (non-zero exit, timeout, launch error); that line also marks the email as FAILED.
+
 ---
 
 ## Migration CLI
@@ -481,7 +512,7 @@ These arguments control the `--align-inventory-history` sub-command, which align
 | `--align-no-login` | Skip movies requiring JavDB login instead of attempting authentication | `False` |
 | `--align-shuffle` | Randomise processing queue to avoid consecutive failures on similar prefixes | `False` |
 | `--align-enqueue-qb` | Enqueue upgrade magnets to qBittorrent | `False` |
-| `--align-execute-delete` | Run rclone purge on purge-plan CSV (destructive) | `False` |
+| `--align-execute-delete` | Schedule purge-plan rows whose upgrade torrent qB accepted as pending dedup records; the daily `apps.cli.rclone.manager --execute` step purges each folder only once its replacement completes, or once the GDrive inventory holds a superseding non-empty copy of the same code (a 中字 copy of a 无字 folder, or a larger copy with the same subtitle state) that is confirmed non-empty on the remote (a PikPak transfer does not count as completion) (destructive; requires `--align-enqueue-qb`) | `False` |
 | `--align-output-dir` | Output directory for generated reports/plan files | `""` |
 | `--align-qb-category` | qBittorrent category override for upgrade enqueue | `""` |
 
@@ -561,9 +592,9 @@ Undoes D1/SQLite writes from an in-progress or failed workflow run. Supports bot
 | `--session-id` | ReportSessions.Id to roll back | `None` |
 | `--run-id` | GITHUB_RUN_ID of the failed run | `None` |
 | `--attempt` | GITHUB_RUN_ATTEMPT (used with `--run-id`) | `None` |
-| `--run-started-at` | ISO timestamp of the failed run's start | `None` |
+| `--run-started-at` | ISO timestamp of the failed run's start. Window fallback (without `--include-orphaned`): scanned only when no `--session-id` was given AND (`--run-id` was not given OR it found no session); with `--run-id` it keeps only that run's sessions (RunId-less ones are skipped), without `--run-id` it is unfiltered | `None` |
 | `--scope` | Limit cleanup to one logical DB: `reports`, `operations`, `history`, or `all` | `all` |
-| `--include-orphaned` | Also include in_progress sessions in the `--run-started-at` window | `False` |
+| `--include-orphaned` | Always scan the `--run-started-at` window, even when `--session-id`/`--run-id` matched, and union the results. This scan is unfiltered: it can include other runs' in_progress sessions, so preview before `--apply` | `False` |
 | `--failure-reason` | Annotation persisted to ReportSessions.FailureReason | Auto-derived |
 | `--dry-run` | Show what would be deleted (default) | `True` |
 | `--apply` | Actually perform the rollback | `False` |
@@ -571,8 +602,8 @@ Undoes D1/SQLite writes from an in-progress or failed workflow run. Supports bot
 | `--shard-date` | YYYY-MM-DD shard date for MovieClaim coordinator rollback | Today |
 | `--no-claim-rollback` | Skip MovieClaim coordinator's rollback_staged_movies call | `False` |
 | `--auto-resume-finalizing` | For pending-mode sessions in `finalizing` status, drive them to `committed` | `True` |
-| `--no-auto-resume-finalizing` | Refuse to act on a `finalizing` session; surface it as failed | `False` |
-| `--claim-rollback-attempts` | Retry count for rollback_staged_movies on transient failures | `3` |
+| `--no-auto-resume-finalizing` | Refuse to act on a pending `finalizing` session when `--scope` is `reports`, `history` or `all`; report it in `failed_sessions` (status unchanged) | `False` |
+| `--claim-rollback-attempts` | Total attempts (not retries) for rollback_staged_movies on transient failures | `3` |
 | `--log-level` | Logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR` | `INFO` |
 
 ### Exit Codes
@@ -580,18 +611,18 @@ Undoes D1/SQLite writes from an in-progress or failed workflow run. Supports bot
 | Code | Meaning |
 |------|---------|
 | `0` | Success (or dry-run finished with no errors) |
-| `2` | Session is committed (refused without `--force`), or cross-day reject |
+| `2` | Session is committed (refused without `--force`), a pending `finalizing` session refused under `--no-auto-resume-finalizing`, cross-day reject, or an unparseable `--run-started-at` |
 | `3` | Cannot connect to D1/SQLite |
-| `4` | Partial failure (some sessions left `failed` with non-zero drift) |
+| `4` | Partial failure (a session's rollback errored), refusals of different kinds in one run (committed / `finalizing` plus cross-day) |
 
 ### Examples
 
 ```bash
 # Dry-run targeted rollback
-python3 -m apps.cli.db.rollback --session-id 42
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001
 
 # Apply targeted rollback
-python3 -m apps.cli.db.rollback --session-id 42 --apply
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --apply
 
 # Rollback by GitHub run identity
 python3 -m apps.cli.db.rollback --run-id 12345 --attempt 1
@@ -602,13 +633,13 @@ python3 -m apps.cli.db.rollback \
   --run-started-at 2026-05-04T19:30:00Z
 
 # Partial scope
-python3 -m apps.cli.db.rollback --session-id 42 --scope history
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --scope history
 
 # Force rollback of committed session
-python3 -m apps.cli.db.rollback --session-id 42 --apply --force
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 --apply --force
 
 # Legacy sweep (include orphaned sessions in window)
-python3 -m apps.cli.db.rollback --session-id 42 \
+python3 -m apps.cli.db.rollback --session-id 20260504T193000.123456Z-0001-0001 \
   --run-started-at 2026-05-04T19:30:00Z --include-orphaned
 ```
 
@@ -674,16 +705,26 @@ python3 -m apps.cli.ops.diagnose_run \
 Runs the ADR-033 media closed-loop reconcile passes (Phase 1+2+3). By default it
 runs all three passes in sequence (`--pass all`):
 
-- **acquisition pass** — reads qBittorrent state and updates `AcquisitionOutcome`
-  rows from `queued` / `downloading` to `downloading`, `completed`, `stalled`, or
-  `failed`.
+- **acquisition pass** — reads every configured qBittorrent instance (the primary
+  endpoint and, when `QB_URL_ADHOC` is set, the dedicated adhoc endpoint) and
+  updates `AcquisitionOutcome` rows from `queued` / `downloading` to
+  `downloading`, `completed`, `stalled`, or `failed`. A `completed` /
+  `in_library` row whose torrent qB re-added at least 12 hours after its
+  `queued_at` (qB `added_on`) is re-queued: `queued_at` moves up to `added_on`,
+  so its old completion no longer releases a dedup purge (BFR-052). A
+  `completed` row goes back to `downloading` (or records a new completion when
+  qB already reports the copy complete); an `in_library` row keeps its state, so
+  its purge then waits for the rclone landing check.
 - **ownership pass** — collects ownership observations from four sources
   (`gdrive` via `RcloneInventory`, `qb` via `AcquisitionOutcome` bridge, `pikpak`
   via `PikpakHistory` success rows, `nas` a forward-compat stub that is currently
   always a no-op regardless of `RCLONE_NAS_REMOTE`), upserts them into
   `OwnershipLedger`, runs a present sweep to flip
   absent rows to `present=0`, and advances matching `AcquisitionOutcome` rows
-  from `completed` to `in_library`.
+  from `completed` to `in_library`. Rows the PikPak bridge marked `offloaded`
+  (moved to PikPak, deleted from qB) are never walked to `stalled` / `failed`;
+  they can still advance to `in_library`, which does not count as a completion
+  for the dedup purge.
 - **consumption pass** — polls each media server configured in `MEDIA_SERVERS`
   (see [Media Servers Setup](../self-hoster/media-servers.md)), resolves each
   item's title to a `video_code` via the high/medium/low confidence join-key
@@ -705,11 +746,13 @@ D1-canonical in the operations database.
 |----------|-------------|---------|
 | `--pass` | Which reconcile pass to run: `acquisition`, `ownership`, `consumption`, or `all` (all three in sequence). | `all` |
 | `--source` | Source to reconcile (acquisition pass). Repeatable. Accepts `qb`. | `qb` |
-| `--category` | qB category to scan (acquisition pass). Repeatable. | `TORRENT_CATEGORY`, `TORRENT_CATEGORY_ADHOC` |
+| `--category` | qB category to scan on each configured qB instance (acquisition pass). Repeatable; disables absent-state inference. | All categories (absent-state inference enabled) |
 | `--stalled-after-days` | Positive integer. Active outcomes unseen for this many days become `stalled`; after 2x this window they become `failed`. | `RECONCILE_STALLED_DAYS` or `7` |
 | `--dry-run` | Compute transitions but write nothing. | `False` |
 | `--json` | Print a JSON result payload. Under `--pass all` the payload is `{"acquisition": {...}, "ownership": {...}, "consumption": {...}}`. | `False` |
 | `--log-level` | Logging level. Choices: `DEBUG`, `INFO`, `WARNING`, `ERROR`. | `INFO` |
+| `--repair-failed-live` | One-off repair: count `failed` outcomes whose hash is live on any qB instance (any category). Runs no reconcile pass. | `False` |
+| `--apply` | With `--repair-failed-live` only: reset those rows to `stalled` so the next pass re-tracks them. Cannot be combined with `--dry-run`. | `False` (count only) |
 
 Exit code `0` means all requested passes completed without source or write errors.
 Exit code `2` means a pass completed with recorded errors, and `1` means an
@@ -718,6 +761,16 @@ unexpected CLI failure occurred.
 When `--category` is supplied (acquisition pass), the run is treated as a partial
 scan: observed hashes can still advance to `downloading` / `completed`, but
 outcomes absent from that subset are not marked `stalled` or `failed`.
+
+The default scan covers every category (AdHoc can use `顶级` or a custom
+category, and outcomes are keyed by hash). All configured qB instances must be read
+successfully before an unseen outcome can be marked `stalled` or `failed`.
+If instance construction/login, a category read, or a later malformed qB item
+fails, observations already returned by successful instances, categories, or
+items still advance outcomes, but absence inference is skipped for the entire
+pass and the CLI records an instance-labelled error (exit code `2`). A hash
+observed on more than one instance is counted once; a `completed` observation
+takes precedence over `downloading`.
 
 ### Examples
 
@@ -745,7 +798,16 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile \
 STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile \
   --pass acquisition \
   --category "Daily Ingestion"
+
+# One-off repair: count 'failed' rows still live in qB (no writes), then reset them
+STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --repair-failed-live --json
+STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --repair-failed-live --apply --json
 ```
+
+The repair exists because older runs scanned only `TORRENT_CATEGORY` /
+`TORRENT_CATEGORY_ADHOC` and walked live torrents in other categories to the
+terminal `failed` state. It can also be dispatched from `ReconcileLibrary.yml`
+(`repair_failed_live`: `dry-run` or `apply`).
 
 ---
 
@@ -772,8 +834,8 @@ them after detail parsing, before CSV/report persistence and qBittorrent upload.
 |-----------|------|-------|
 | `actor` | `exclude` | Required: actor name or actor href. |
 | `tag` | `exclude` | Required: tag name. |
-| `tag` | `include` | Required: tag name. At least one include tag must match when include rules exist. |
-| `gender` | `require_lead` | Required: `female` or `male`. |
+| `tag` | `include` | Required: tag name. At least one include tag must match when include rules exist. A movie whose page lists no tags is kept. |
+| `gender` | `require_lead` | Required: `female` or `male`. Kept when the lead's gender cannot be read; dropped when the page says it lists no actors. |
 | `gender` | `exclude_all_male` | No value; `--value` is rejected. |
 | `age` | `min_age` | Required: non-negative integer (drop if any known actor is younger). |
 | `age` | `max_age` | Required: non-negative integer (drop if any known actor is older). |
@@ -858,7 +920,7 @@ proof of the emit → consume → replay loop; it does not touch the authoritati
 
 | Argument | Description | Default |
 |----------|-------------|---------|
-| `--replay` | Reset the consumer cursor and clear the projection, then rebuild it from `seq` 0. | `False` |
+| `--replay` | For `run_event_summary`, atomically fence stale consumers, reset the cursor and clear the projection, then rebuild it from `seq` 0. | `False` |
 | `--batch` | Number of events to read per `read_since` page. Must be `>= 1`. | `500` |
 | `--log-level` | Logging level. Choices: `DEBUG`, `INFO`, `WARNING`, `ERROR`. | `INFO` |
 
@@ -873,6 +935,36 @@ python3 -m apps.cli.ops.events
 # Rebuild the projection from scratch (idempotent — same result)
 python3 -m apps.cli.ops.events --replay
 ```
+
+`run_event_summary` records each contribution by consumer generation and event
+sequence before rebuilding the additive summary rows of the page's sessions. Concurrent normal consumers
+therefore deduplicate the same event and cannot move the cursor backwards; a
+summary replay changes generation so a consumer that read before the reset
+cannot publish stale work. This is replay-safe across D1 HTTP requests, not a
+claim that independent requests form one transaction.
+
+Under `STORAGE_BACKEND=dual`, D1 stays authoritative. If a summary write fails
+on D1 and the dual connection only records it as drift, the run raises before
+rebuilding the summary or advancing the cursor, and SQLite rolls back. Re-run
+the command; contributions that already reached D1 are deduplicated.
+`--replay` commits its reset before rebuilding, so a failed rebuild leaves D1
+and the SQLite mirror on the same generation; re-run `--replay` to rebuild both
+from `seq` 0. A mirror already left behind D1's generation rejoins on the next
+`--replay`. The consumer reads its cursor, generation and events from D1 only:
+a failed D1 read aborts the run instead of falling back to the SQLite mirror.
+
+Before deploying this consumer upgrade, apply
+`javdb/migrations/d1/2026_09_21_add_run_event_summary_idempotency.sql` to
+`javdb-reports` (Wrangler or `POST /api/migrations/{migration_id}/run`). It
+backfills the current-generation ledger from `PipelineEvent` through the
+existing `run_event_summary` cursor, so the first ordinary incremental page
+retains the historical summary without requiring `--replay`; a count inflated
+before the upgrade is corrected when its session is next rebuilt, or everywhere
+by `--replay`. Both consumers write the `generation` cursor column it adds, so
+apply it before running either.
+Do not run the pre-upgrade consumer between the migration and the deployment: it
+advances the cursor without ledger rows, so the next rebuild of those sessions
+would drop its contributions. If it did run, run `--replay` once after deploying.
 
 ---
 
@@ -934,6 +1026,27 @@ Flags applicable to canary mode: `--run-id`, `--attempt`, `--json`, `--log-level
 
 ---
 
+## Proxy Login Probe CLI
+
+**Module:** `apps.cli.ops.login_probe`
+
+Runs the JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy and reports which pass. For each proxy it also records the status, `server` and `cf-mitigated` headers of a plain GET of the login page, so a Cloudflare block can be told apart from an origin-side rejection.
+
+- Read-only: the session cookie is discarded; nothing is written to `config.py`, D1 or the login-state DO.
+- Each probed proxy costs up to 3 login attempts (`login_with_retry`, including the CF-clearance retry) on the JavDB account, so proxies are spaced by `--delay`.
+- In GitHub Actions, run `ProxyLoginProbe.yml` (manual dispatch); the results table lands in the job summary.
+
+| Argument | Description | Default |
+|---|---|---|
+| `--only` | Comma-separated proxy names to probe | all of `PROXY_POOL` |
+| `--delay` | Seconds between proxies | `20` |
+
+```bash
+python3 -m apps.cli.ops.login_probe --only Milan-ARM1,USEast-VA-Node5
+```
+
+---
+
 ## Subscription Monitor CLI
 
 **Module:** `apps.cli.ops.subscription_monitor`
@@ -942,6 +1055,12 @@ Scrapes every active `ActorSubscription` through the existing AdHoc spider path
 and writes genuinely new releases into the `NewWorks` feed (ADR-054 WS2). It
 does not add a new rating-threshold bypass path; AdHoc index selection already
 ignores the phase-2 rating and comment gates.
+
+Like `AdHocIngestion.yml`, each actor's spider CSV is uploaded to qBittorrent
+via `apps.cli.qb.uploader --mode adhoc` (category `TORRENT_CATEGORY_ADHOC`)
+before the session's pending history is committed, so only accepted magnets
+land in `TorrentHistory`. If the upload fails (qBittorrent unreachable or
+uploader exit != 0) the session is rolled back and the command exits non-zero.
 
 ### Arguments
 
@@ -1105,6 +1224,7 @@ All arguments accepted by `apps.cli.spider`:
 | `--max-movies-phase1` | int | Limit phase 1 movies (testing) | `None` | `--max-movies-phase1 10` |
 | `--max-movies-phase2` | int | Limit phase 2 movies (testing) | `None` | `--max-movies-phase2 5` |
 | `--no-rclone-filter` | flag | Disable rclone inventory filter (do not skip entries already in rclone inventory) | `False` | `--no-rclone-filter` |
+| `--href-file` | path | Backfill: process the detail pages listed in the file instead of index pages (daily rules; not with `--url`) | `None` | `--href-file hrefs.tsv` |
 | `--disable-all-filters` | flag | Disable all filters (history, rclone inventory, release date) -- process every entry from index | `False` | `--disable-all-filters` |
 | `--enable-dedup` | flag | Enable rclone dedup detection (compare against rclone inventory) | `False` | `--enable-dedup` |
 | `--enable-redownload` | flag | Enable torrent re-download when a same-category torrent is significantly larger | `ENABLE_REDOWNLOAD` config | `--enable-redownload` |

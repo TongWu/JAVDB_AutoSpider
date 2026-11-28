@@ -75,7 +75,8 @@ GitHub Actions 部署提供：
 
 ### 可选 Secrets（专用临时 qBittorrent 实例）
 
-设置后，临时工作流使用单独的 qBittorrent 实例。PikPak 桥接会扫描两个实例。
+设置后，临时工作流使用单独的 qBittorrent 实例。
+`ReconcileLibrary.yml` 也会读取主实例和可选的临时实例，PikPak 桥接会扫描两个实例。
 
 | Secret | 用途 |
 |---|---|
@@ -115,6 +116,7 @@ GitHub Actions 部署提供：
 | `PROXY_MODULES_JSON` | `["spider"]` | 使用 proxy 的模块 JSON 数组：`spider`、`qbittorrent`、`pikpak`、`all` |
 | `DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST_JSON` | `["western_studio_date"]` | 排除每日抓取的 video-code family 的 JSON 数组，默认 `["western_studio_date"]`。设为 `[]` 可停止排除 western studio/date family。 |
 | `LOG_LEVEL` | `INFO` | `DEBUG`、`INFO`、`WARNING`、`ERROR` |
+| `CAPTCHA_MODEL` | `qwen-vl-ocr` | AI 验证码识别使用的视觉模型（Variable，不是 Secret；可选），例如 `qwen3.5-flash` |
 | `STORAGE_BACKEND` | `sqlite` | `sqlite`、`d1` 或 `dual` |
 | `D1_RECOVERY_OUTBOX_ENABLED` | `false` | 启用 ADR-010 recovery outbox，处理安全 D1 写入失败。可识别的真值包括 `1`、`true`、`yes`、`on`。 |
 | `D1_BATCHING_ENABLED` | `false` | 启用 ADR-010 safe-path D1 micro-batching。可识别的真值包括 `1`、`true`、`yes`、`on`。 |
@@ -153,12 +155,14 @@ GitHub Actions 部署提供：
 
 | Variable | 默认值 | 用途 |
 |---|---|---|
-| `TORRENT_CATEGORY` | `JavDB` | 每日模式种子的 qBittorrent 分类 |
+| `TORRENT_CATEGORY` | `Daily Ingestion` | 每日模式种子的 qBittorrent 分类 |
 | `TORRENT_CATEGORY_ADHOC` | `Ad Hoc` | 临时模式种子的 qBittorrent 分类 |
 | `TORRENT_SAVE_PATH` | （空 = 默认） | 覆盖种子保存路径 |
 | `AUTO_START` | `True` | 自动开始添加的种子 |
 | `SKIP_CHECKING` | `False` | 跳过哈希校验 |
-| `REQUEST_TIMEOUT` | `30` | API 请求超时时间（秒） |
+| `QB_VERIFY_TLS` | `True` | 验证 qBittorrent TLS 证书。仅在自签名或其他有意信任但无法验证的 HTTPS 端点上设为 `false`。 |
+| `QB_ALLOW_INSECURE_HTTP` | `False` | 允许显式配置的 qBittorrent `http://` 端点。保持 `false` 以拒绝 HTTP。 |
+| `REQUEST_TIMEOUT` | `30` | API 请求超时时间（秒）。`ReconcileLibrary.yml` 会将其转发给主 qB 客户端和可选的临时 qB 客户端。 |
 | `DELAY_BETWEEN_ADDITIONS` | `1` | 种子添加间隔（秒） |
 | `QB_FILE_FILTER_MIN_SIZE_MB` | `100` | 文件过滤器的最小文件大小阈值 |
 | `TORRENT_QUALITY_EVIDENCE_ENABLED` | `false` | 在文件过滤器之后运行 ADR-024 影子证据采集 |
@@ -174,7 +178,7 @@ GitHub Actions 部署提供：
 | `CF_BYPASS_ENABLED` | `True` | 启用/禁用 CF 绕过回退 |
 | `CF_BYPASS_VIA_PROXY` | `False` | 经由各自的 proxy 隧道转发到 `127.0.0.1:{port}` 来访问绕过服务 |
 | `CF_BYPASS_PORT_MAP_JSON` | `{}` | 按 proxy 覆盖端口的 JSON，例如 `{"10.0.0.5": 9001}`。目前没有任何工作流设置它 |
-| `LOGIN_PROXY_NAME` | （空） | 将登录绑定到特定 proxy 名称 |
+| `LOGIN_PROXY_NAME` | （空） | 设置：只允许该代理登录（硬绑定）。留空：自动选择（[ADR-063](../../../design/ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.zh.md)） |
 
 ### Proxy Coordinator Variables
 
@@ -257,6 +261,32 @@ GitHub Actions 的 cron 在高负载时可能延迟最多 15 分钟。cron 仅�
 | `email-notification` | 发送结果邮件，对关键 pending 警报运行告警并暂停 |
 | `commit-results` | 将 CSV 报告和数据库文件提交回仓库 |
 
+### 并发规则
+
+GitHub 对**每个并发组只保留一个排队中的运行**；新排队的运行会取消之前排队的那个，且不会发送邮件。
+
+- 当 `STORAGE_BACKEND=d1` 时，`DailyIngestion` 按触发方式分组（`daily-ingestion-<ref>-<event>`）。排队中的定时运行只会排在其他定时运行之后，因此手动触发永远不会取消它。手动触发之间互相串行。
+- 当后端为 `sqlite` 或 `dual` 时，`DailyIngestion` 保持一个共用组（`daily-ingestion-<ref>`）。`commit-results` 会提交完整的 `reports/*.db` 快照，两个重叠的运行会互相覆盖对方写入的行。在这两种模式下，手动触发仍可能取消排队中的定时运行。
+- 在 `d1` 模式下，手动的 `DailyIngestion` 运行可以与定时运行并行，`AdHocIngestion` 和 `SubscriptionMonitor` 本来就是这样。它会写出自己的 `Javdb_Manual_<UTC 时间>.csv`，因此不会追加到定时运行的 `Javdb_TodayTitle_<日期>.csv`。
+- `WeeklyDedup` 和 `RcloneManager` 共用 `rclone-manager` 组，避免两次库存扫描相互竞争。操作规则：当其中一个运行正在进行且周日的 `WeeklyDedup` 正在排队时，不要手动触发 `RcloneManager`，否则排队中的运行会被取消。请在 Actions 列表中留意以 `cancelled` 结束的定时运行。
+
+### 回填批次（手动触发 DailyIngestion）
+
+手动触发 `DailyIngestion` 时如果设置了 `backfill_after_id`，就会运行一个**回填批次**，而不是扫描索引页。它先用 `apps.cli.ops.backfill_hrefs` 导出 0 种子的影片，再通过 `--href-file` 交给爬虫。其余都和平时的 Daily 流水线一样：同样的规则、同样的 qBittorrent 分类。它遵循上面手动触发的并发规则：与其他手动触发串行，并在 `STORAGE_BACKEND=d1` 时可能与定时任务并行。
+
+| 输入 | 默认值 | 含义 |
+|---|---|---|
+| `backfill_after_id` | （空） | 留空 = 正常的每日运行；否则处理 `MovieHistory.Id` 大于该值的影片，从 `0` 开始 |
+| `backfill_limit` | `300` | 每批的影片数量 |
+| `backfill_since` | `2026-09-07` | 只处理在该日期当天或之后更新过的影片 |
+| `href_list` | （空） | 直接指定要重新访问的详情页，代替导出批次：`<href> <video_code>` 成对出现，用换行或 `;` 分隔。优先于 `backfill_after_id`。用于定向恢复（例如 BFR-051） |
+
+运行方式：
+
+- 每次运行都会单独写出 `Javdb_Backfill_after<ID>_<UTC 时间>.csv`。使用 `href_list` 的运行写出 `Javdb_Recovery_<UTC 时间>.csv`。
+- 运行摘要会给出下一批要填的 `backfill_after_id`，用这个值再次手动触发即可。
+- 摘要显示已没有待回填的影片时停止。
+
 ### AdHocIngestion 工作流
 
 仅通过**手动触发**（workflow_dispatch）启动。需要输入目标 URL。
@@ -273,7 +303,7 @@ GitHub Actions 的 cron 在高负载时可能延迟最多 15 分钟。cron 仅�
 ### SubscriptionMonitor 工作流
 
 `SubscriptionMonitor.yml` 每天 **14:00 UTC** 运行，也可以手动触发。它从 D1
-读取 active 的 `ActorSubscription` 行，通过现有 AdHoc spider 路径抓取每个演员，并将真正的新作写入 `NewWorks` feed。
+读取 active 的 `ActorSubscription` 行，通过现有 AdHoc spider 路径抓取每个演员，将每个演员的 CSV 上传到 qBittorrent（分类 `TORRENT_CATEGORY_ADHOC`，使用 `QB_*_ADHOC` 凭据并回退到 `QB_*`），仅在上传成功后提交 session，并将真正的新作写入 `NewWorks` feed。qBittorrent 上传失败时会回滚该 session 并使任务失败。
 
 手动输入：
 
@@ -325,13 +355,14 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `QBFileFilter.yml` | 定时（每日抓取后 2 小时） | 过滤最近添加种子中的小文件 |
 | `PurgeMissingFiles.yml` | 每日定时 / 手动触发 | 清理两个 qB 实例的 `missingFiles` 种子：逐个 stop + recheck，然后删除条目（仅当内容缩小超过 50% 且残留 ≤ 100MB 时连文件一起删）。输入：`dry_run`、`min_age_hours`（默认 22） |
 | `ReconcileLibrary.yml` | 每小时定时 / 手动触发 | 运行 ADR-033 闭环轮次：采集结果对账（实时 qB 状态）+ 所有权账本（gdrive/qb/pikpak/nas）+ 消费信号（媒体服务器） |
-| `SubscriptionMonitor.yml` | 每日定时 / 手动触发 | 通过 AdHoc 路径抓取已关注演员并写入 New Works feed |
+| `SubscriptionMonitor.yml` | 每日定时 / 手动触发 | 通过 AdHoc 路径抓取已关注演员、上传到 qBittorrent 并写入 New Works feed |
 | `WeeklyDedup.yml` | 每周定时 | Rclone 去重 |
 | `RollbackD1.yml` | 手动触发 | 手动会话回滚 |
 | `StaleSessionCleanup.yml` | 每日定时 | 自动清理超过 48 小时的卡住会话 |
-| `AuditArchive.yml` | 每周定时 | 清理超过 30 天的 audit 行 |
 | `CFBypassProbe.yml` | 手动触发 / 指定分支 push | 对代理池的 CloudFlare 绕过层做只读诊断扫描。输入：`proxies`、`limit`、`target`、`verbose`、`bench`、`ports`、`runner` |
+| `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过。输入：`only`、`delay`、`runner` |
 | `Migration.yml` | 手动触发 | 数据库迁移运行器 |
+| `BackfillTorrentQuality.yml` | 手动触发 | BFR-052 一次性工具：分批重新抓取详情页，补全 TorrentHistory 的 `ResolutionType` / `FileCount`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。输入：`after_id`、`limit`、`max_batches`、`since`、`no_proxy` |
 | `TestIngestion.yml` | Push / PR / 手动触发 | 烟雾测试完整摄取路径；清理阶段执行回滚 |
 | `build-rust-extension.yml` | 推送/PR 时 | 为 CI 构建 Rust wheel |
 | `unit-tests.yml` | 推送/PR 时 | 基于影响的测试选择 |
@@ -344,6 +375,10 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
 ```
 
+它读取主 qBittorrent 实例；设置 `QB_URL_ADHOC` 时，也读取可选的临时实例。其 qB
+连接策略来自仓库 Variables `QB_VERIFY_TLS` 和 `QB_ALLOW_INSECURE_HTTP`；
+`REQUEST_TIMEOUT` 会转发给两个客户端。
+
 `--pass all` 按顺序运行全部三个轮次：
 
 1. **采集轮次（acquisition pass）** — 读取实时 qBittorrent 状态，将
@@ -353,6 +388,9 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
    从 qB 删除任何东西：`missingFiles` 无法区分「文件确实没了」和「磁盘临时不可
    用」，仅凭状态快照删除有可能销毁仍在磁盘上的内容。删除职责属于
    `PurgeMissingFiles.yml`，它会先停止种子并强制 recheck。
+   已读取的观测结果会作为正向证据保留。若任一已配置 qB 读取不完整，本轮次不会
+   因缺失而推断 `stalled` 或 `failed`；它保留正向证据、报告不完整的采集，并以
+   `2` 退出。
 2. **所有权轮次（ownership pass）** — 从四个来源收集所有权观测结果并 upsert
    到 `OwnershipLedger`：
    - `gdrive` — 投影现有 `RcloneInventory` 表（无需额外 rclone 调用；由
@@ -374,8 +412,8 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
    `MEDIA_SERVERS_JSON` 未设置，此轮次为 no-op。
 
 整个工作流始终在 `self-hosted` runner 上运行，因为 qBittorrent 通常只在操作者内网可达。
-生成的 `config.py` 会从仓库 Variables 读取 `TORRENT_CATEGORY` 和
-`TORRENT_CATEGORY_ADHOC`，因此默认扫描会跟随上传器使用的同一组 qB 分类。
+采集轮次会扫描每个实例上的全部 qB 分类（outcome 以 hash 为键，且 AdHoc 运行可能使用
+`顶级` 或自定义分类），因此存活的种子不会因其分类而被推断为缺失。
 
 手动触发输入：
 
@@ -383,6 +421,7 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
 |---|---|---|
 | `stalled_after_days` | `7` | 正整数。活跃 outcome 超过该天数未被观测到会变为 `stalled`；超过 2 倍窗口会变为 `failed`。 |
 | `dry_run` | `false` | 只计算状态迁移并输出 JSON，不写入数据行。 |
+| `repair_failed_live` | `off` | 以一次性修复代替对账轮次。`dry-run` 输出仍在 qB 中存活的 `failed` outcome 数量；`apply` 在 D1 上把它们重置为 `stalled`，由下一次每小时运行重新跟踪。 |
 
 ### CFBypassProbe 工作流
 
@@ -415,6 +454,25 @@ run 无法回答的问题 —— 因为绕过层上的失败只在 `DEBUG` 级�
 
 各模式分别报告什么，参见
 [CLI 参考手册](../developer/cli-reference.md#cf-bypass-probe-cli)。
+
+### ProxyLoginProbe 工作流
+
+`ProxyLoginProbe.yml` 运行 `apps.cli.ops.login_probe`：通过 `PROXY_POOL` 里的每个代理跑真实的 JavDB 登录（最多 3 次尝试）。
+
+- 每个代理会报告：登录是否通过，登录页的状态码和 `server` / `cf-mitigated` 响应头，以及登录的错误信息。
+- 登录 POST 失败时会带上它自己的 `cf-mitigated` 值：`none` 表示这个 403 来自 JavDB 源站，而不是 Cloudflare 拦截。
+- 只读：cookie 直接丢弃，不写配置、D1，也不改登录状态 DO。结果写在 job summary 里。
+- 每次触发都会用 JavDB 账号对每个被测代理最多登录 3 次，所以可以用 `only` 一次只测几个。
+
+手动触发的输入：
+
+| 输入 | 默认值 | 用途 |
+|---|---|---|
+| `only` | `''` | 逗号分隔的代理名。留空表示 `PROXY_POOL` 中的全部代理。 |
+| `delay` | `20` | 代理之间间隔的秒数。 |
+| `runner` | `ubuntu-latest` | Runner 类型：`ubuntu-latest` 或 `self-hosted`。与 `DailyIngestion` 用同一档。 |
+
+它需要与每日登录相同的 secrets 和变量：`PROXY_POOL_JSON`、`JAVDB_USERNAME`、`JAVDB_PASSWORD` 以及 `CF_BYPASS_*` 变量。见 [CLI 参考](../developer/cli-reference.md#代理登录探测-cli)。
 
 ### 媒体服务器 secret {#media-servers-secret}
 

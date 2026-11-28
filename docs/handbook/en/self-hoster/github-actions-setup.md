@@ -75,7 +75,9 @@ Only needed when using the Cloudflare Worker proxy coordinator for multi-runner 
 
 ### Optional Secrets (Dedicated Ad-Hoc qBittorrent Instance)
 
-When set, the ad-hoc workflow uses a separate qBittorrent instance. PikPak bridge scans both instances.
+When set, the ad-hoc workflow uses a separate qBittorrent instance.
+`ReconcileLibrary.yml` also reads the primary and optional ad-hoc instances, and
+PikPak bridge scans both instances.
 
 | Secret | Purpose |
 |---|---|
@@ -115,6 +117,7 @@ These are non-sensitive values. The `config_generator` reads them via `VAR_*` en
 | `PROXY_MODULES_JSON` | `["spider"]` | JSON array of modules that use proxy: `spider`, `qbittorrent`, `pikpak`, `all` |
 | `DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST_JSON` | `["western_studio_date"]` | JSON array of video-code families excluded from daily ingestion, default `["western_studio_date"]`. Set to `[]` to stop excluding the western studio/date family. |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `CAPTCHA_MODEL` | `qwen-vl-ocr` | Vision model for the AI captcha solver (a Variable, not a Secret; optional), e.g. `qwen3.5-flash` |
 | `STORAGE_BACKEND` | `sqlite` | `sqlite`, `d1`, or `dual` |
 | `D1_RECOVERY_OUTBOX_ENABLED` | `false` | Enable ADR-010 recovery outbox handling for safe D1 write failures. Accepted truthy values include `1`, `true`, `yes`, and `on`. |
 | `D1_BATCHING_ENABLED` | `false` | Enable ADR-010 safe-path D1 micro-batching. Accepted truthy values include `1`, `true`, `yes`, and `on`. |
@@ -154,12 +157,14 @@ Python API or call external indexer aggregation.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TORRENT_CATEGORY` | `JavDB` | qBittorrent category for daily mode torrents |
+| `TORRENT_CATEGORY` | `Daily Ingestion` | qBittorrent category for daily mode torrents |
 | `TORRENT_CATEGORY_ADHOC` | `Ad Hoc` | qBittorrent category for ad-hoc mode torrents |
 | `TORRENT_SAVE_PATH` | (empty = default) | Override torrent save path |
 | `AUTO_START` | `True` | Auto-start added torrents |
 | `SKIP_CHECKING` | `False` | Skip hash checking |
-| `REQUEST_TIMEOUT` | `30` | API request timeout in seconds |
+| `QB_VERIFY_TLS` | `True` | Verify qBittorrent TLS certificates. Set `false` only for a self-signed or otherwise intentionally untrusted HTTPS endpoint. |
+| `QB_ALLOW_INSECURE_HTTP` | `False` | Permit an explicitly configured qBittorrent `http://` endpoint. Keep `false` to reject HTTP. |
+| `REQUEST_TIMEOUT` | `30` | API request timeout in seconds. `ReconcileLibrary.yml` forwards it to both the primary and optional ad-hoc qB clients. |
 | `DELAY_BETWEEN_ADDITIONS` | `1` | Delay in seconds between torrent additions |
 | `QB_FILE_FILTER_MIN_SIZE_MB` | `100` | Minimum file size threshold for the file filter |
 | `TORRENT_QUALITY_EVIDENCE_ENABLED` | `false` | Run ADR-024 shadow evidence collection after the file filter |
@@ -175,7 +180,7 @@ Python API or call external indexer aggregation.
 | `CF_BYPASS_ENABLED` | `True` | Enable/disable CF bypass fallback |
 | `CF_BYPASS_VIA_PROXY` | `False` | Reach each bypass service by tunnelling through its proxy to `127.0.0.1:{port}` |
 | `CF_BYPASS_PORT_MAP_JSON` | `{}` | JSON per-proxy port overrides, e.g. `{"10.0.0.5": 9001}`. Not set by any workflow today |
-| `LOGIN_PROXY_NAME` | (empty) | Pin login to a specific proxy name |
+| `LOGIN_PROXY_NAME` | (empty) | Set: only this proxy may log in (hard pin). Empty: automatic selection ([ADR-063](../../../design/ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.md)) |
 
 ### Proxy Coordinator Variables
 
@@ -258,6 +263,32 @@ To verify:
 | `email-notification` | Sends result email, runs alert-and-pause on critical pending alerts |
 | `commit-results` | Commits CSV reports and database files back to the repo |
 
+### Concurrency Rules
+
+GitHub keeps only **one pending run per concurrency group**; a newly queued run cancels the pending one, with no email.
+
+- With `STORAGE_BACKEND=d1`, `DailyIngestion` uses one group per trigger (`daily-ingestion-<ref>-<event>`). A queued cron run only waits behind another cron run, so a manual dispatch can never cancel it. Manual dispatches serialise among themselves.
+- With `sqlite` or `dual`, `DailyIngestion` keeps one shared group (`daily-ingestion-<ref>`). `commit-results` commits whole `reports/*.db` snapshots, and two overlapping runs would overwrite each other's rows. In these modes a manual dispatch can still cancel a pending cron run.
+- With `d1`, a manual `DailyIngestion` run may run alongside the cron, as `AdHocIngestion` and `SubscriptionMonitor` already do. It writes its own `Javdb_Manual_<UTC time>.csv` so it never appends to the cron's `Javdb_TodayTitle_<date>.csv`.
+- `WeeklyDedup` and `RcloneManager` share the `rclone-manager` group so two inventory scans never race. Operator rule: do not dispatch `RcloneManager` while one of these runs is active and the Sunday `WeeklyDedup` is pending, or the pending run is cancelled. Check the Actions list for scheduled runs that ended `cancelled`.
+
+### Backfill Batches (DailyIngestion dispatch)
+
+A manual `DailyIngestion` dispatch with `backfill_after_id` set runs a **backfill batch** instead of the index scan. It exports zero-torrent movies via `apps.cli.ops.backfill_hrefs` and passes them to the spider with `--href-file`. Everything else is the normal Daily pipeline: same rules, same qBittorrent category. It uses the manual-dispatch concurrency rules above: it serialises with other dispatches and, with `STORAGE_BACKEND=d1`, may run alongside the scheduled cron.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `backfill_after_id` | (empty) | Empty = normal daily run. Otherwise process movies with `MovieHistory.Id` greater than this value; start at `0` |
+| `backfill_limit` | `300` | Movies per batch |
+| `backfill_since` | `2026-09-07` | Only movies updated on/after this date |
+| `href_list` | (empty) | Explicit detail pages to revisit instead of an exported batch: `<href> <video_code>` pairs separated by newlines or `;`. Takes precedence over `backfill_after_id`. Used for targeted recovery (e.g. BFR-051) |
+
+How to run it:
+
+- Each run writes its own `Javdb_Backfill_after<ID>_<UTC time>.csv`. An `href_list` run writes `Javdb_Recovery_<UTC time>.csv`.
+- The run summary prints the next `backfill_after_id` to use. Dispatch again with that value.
+- Stop when the summary says nothing is left.
+
 ### AdHocIngestion Workflow
 
 Triggered only by **manual dispatch** (workflow_dispatch). Requires a target URL input.
@@ -275,8 +306,11 @@ Go to **Actions > JavDB Ad-Hoc Ingestion Pipeline > Run workflow** and fill in:
 
 `SubscriptionMonitor.yml` runs daily at **14:00 UTC** and can also be triggered
 manually. It reads active `ActorSubscription` rows from D1, scrapes each actor
-through the existing AdHoc spider path, and writes genuinely new releases into
-the `NewWorks` feed.
+through the existing AdHoc spider path, uploads each actor's CSV to
+qBittorrent (category `TORRENT_CATEGORY_ADHOC`, `QB_*_ADHOC` credentials with
+fallback to `QB_*`), commits the session only after a successful upload, and
+writes genuinely new releases into the `NewWorks` feed. A failed qBittorrent
+upload rolls that session back and fails the job.
 
 Manual inputs:
 
@@ -331,13 +365,14 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `QBFileFilter.yml` | Cron (2h after daily ingestion) | Filter small files from recently added torrents |
 | `PurgeMissingFiles.yml` | Daily cron / manual dispatch | Delete `missingFiles` torrents from both qB instances: stop + recheck each, then delete the entry (with files only when content shrank past 50% and residue ≤ 100MB). Inputs: `dry_run`, `min_age_hours` (default 22) |
 | `ReconcileLibrary.yml` | Hourly cron / manual dispatch | Run ADR-033 closed-loop passes: acquisition outcomes against live qB state + ownership ledger (gdrive/qb/pikpak/nas) + consumption signal from media servers |
-| `SubscriptionMonitor.yml` | Daily cron / manual dispatch | Scrape followed actors through the AdHoc path and write the New Works feed |
+| `SubscriptionMonitor.yml` | Daily cron / manual dispatch | Scrape followed actors through the AdHoc path, upload to qBittorrent, and write the New Works feed |
 | `WeeklyDedup.yml` | Weekly cron | Rclone deduplication |
 | `RollbackD1.yml` | Manual dispatch | Manual session rollback |
 | `StaleSessionCleanup.yml` | Daily cron | Auto-cleanup sessions stuck > 48h |
-| `AuditArchive.yml` | Weekly cron | Prune audit rows older than 30 days |
 | `CFBypassProbe.yml` | Manual dispatch / scoped branch push | Read-only diagnostic sweep over the proxy pool's CloudFlare bypass tier. Inputs: `proxies`, `limit`, `target`, `verbose`, `bench`, `ports`, `runner` |
+| `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass. Inputs: `only`, `delay`, `runner` |
 | `Migration.yml` | Manual dispatch | Database migration runner |
+| `BackfillTorrentQuality.yml` | Manual dispatch | BFR-052 one-off: re-fetch detail pages to fill TorrentHistory `ResolutionType` / `FileCount` in batches. Dry run unless `dry_run=false` + `confirm_production=I-UNDERSTAND`. Inputs: `after_id`, `limit`, `max_batches`, `since`, `no_proxy` |
 | `TestIngestion.yml` | Push / PR / manual dispatch | Smoke-test the full ingestion path; rollback runs on cleanup |
 | `build-rust-extension.yml` | On push/PR | Build Rust wheel for CI |
 | `unit-tests.yml` | On push/PR | Impact-based test selection |
@@ -351,6 +386,11 @@ runs every hour and invokes:
 STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
 ```
 
+It reads the primary qBittorrent instance and, when `QB_URL_ADHOC` is set, the
+optional ad-hoc instance. Its qB connection policy comes from the repository
+Variables `QB_VERIFY_TLS` and `QB_ALLOW_INSECURE_HTTP`; `REQUEST_TIMEOUT` is
+forwarded to both clients.
+
 `--pass all` runs all three passes in sequence:
 
 1. **Acquisition pass** — reads live qBittorrent state and updates
@@ -362,6 +402,10 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
    from "disk temporarily unavailable", so deleting on the strength of a state
    snapshot risks destroying content that is still on disk. Deletion belongs to
    `PurgeMissingFiles.yml`, which stops and rechecks each torrent first.
+   Observations already read are retained as positive evidence. If any
+   configured qB read is incomplete, the pass does not infer `stalled` or
+   `failed` from absence; it preserves the positive evidence, reports the
+   incomplete acquisition, and exits `2`.
 2. **Ownership pass** — collects ownership observations from four sources and
    upserts them into `OwnershipLedger`:
    - `gdrive` — projects the existing `RcloneInventory` table (no extra rclone
@@ -387,9 +431,9 @@ STORAGE_BACKEND=d1 python3 -m apps.cli.ops.reconcile --pass all --json
 
 The whole workflow always runs on the `self-hosted` runner because qBittorrent
 is typically reachable only from the operator's network.
-The generated `config.py` reads `TORRENT_CATEGORY` and `TORRENT_CATEGORY_ADHOC`
-from repository variables, so the default scan follows the same qB categories
-used by the uploader.
+The acquisition pass scans every qB category on each instance (outcomes are
+keyed by hash, and AdHoc runs may use `顶级` or a custom category), so a live
+torrent is never inferred absent because of its category.
 
 Manual dispatch inputs:
 
@@ -397,6 +441,7 @@ Manual dispatch inputs:
 |---|---|---|
 | `stalled_after_days` | `7` | Positive integer. Active outcomes unseen for this many days become `stalled`; after 2x this window they become `failed`. |
 | `dry_run` | `false` | Compute transitions and print JSON without writing rows. |
+| `repair_failed_live` | `off` | One-off repair run instead of the passes. `dry-run` prints how many `failed` outcomes are live in qB; `apply` resets them to `stalled` on D1 so the next hourly run re-tracks them. |
 
 ### CFBypassProbe Workflow
 
@@ -432,6 +477,25 @@ values above.
 
 See the [CLI Reference](../developer/cli-reference.md#cf-bypass-probe-cli) for
 what each mode reports.
+
+### ProxyLoginProbe Workflow
+
+`ProxyLoginProbe.yml` runs `apps.cli.ops.login_probe`: the real JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy.
+
+- Per proxy it reports whether the login passed, the login page's status and `server` / `cf-mitigated` headers, and the login error message.
+- A failed login POST reports its own `cf-mitigated` value: `none` means the 403 came from JavDB's origin rather than a Cloudflare block.
+- Read-only: the cookie is discarded; nothing is written to config, D1 or the login-state DO. Results land in the job summary.
+- Each dispatch performs up to 3 login attempts per probed proxy on the JavDB account, so use `only` to probe a few at a time.
+
+Manual dispatch inputs:
+
+| Input | Default | Purpose |
+|---|---|---|
+| `only` | `''` | Comma-separated proxy names. Empty = every proxy in `PROXY_POOL`. |
+| `delay` | `20` | Seconds between proxies. |
+| `runner` | `ubuntu-latest` | Runner type: `ubuntu-latest` or `self-hosted`. Use the tier `DailyIngestion` runs on. |
+
+It needs the same secrets and variables as the daily login: `PROXY_POOL_JSON`, `JAVDB_USERNAME`, `JAVDB_PASSWORD`, and the `CF_BYPASS_*` variables. See the [CLI Reference](../developer/cli-reference.md#proxy-login-probe-cli).
 
 ### Media Servers secret {#media-servers-secret}
 

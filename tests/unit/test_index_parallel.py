@@ -516,3 +516,39 @@ def test_parse_all_daily_mode_opens_the_full_window_up_front(monkeypatch, tmp_pa
     backend = _FakeBackend([_fake_result(1, "h1"), _fake_result(2, "h2")])
     _run_index_fetch(monkeypatch, tmp_path, backend, custom_url=None, parse_all=True, end_page=0)
     assert backend.submitted_at_result[0] == 16  # max(len(PROXY_POOL) * 2, 4)
+
+
+def _login_failed_result(page_num: int, *, login_exhausted: bool) -> _FakeResult:
+    task = EngineTask(url=f"page-{page_num}", meta={"page_num": page_num})
+    task.login_exhausted = login_exhausted
+    return _FakeResult(success=False, error="all_proxies_failed", worker_name="w1", task=task)
+
+
+def test_cookie_mode_login_exhausted_page_aborts_the_run(monkeypatch, tmp_path):
+    """BFR-052: the parallel ad-hoc path must fail like the sequential one
+    when login gave up, instead of finishing green with no entries."""
+    from javdb.spider.fetch.fallback import AdhocLoginFailedError
+
+    backend = _FakeBackend([_login_failed_result(1, login_exhausted=True)])
+    with pytest.raises(AdhocLoginFailedError):
+        _run_index_fetch(
+            monkeypatch, tmp_path, backend,
+            custom_url="https://javdb.com/actors/EvkJ", parse_all=False, end_page=3,
+        )
+    assert backend.shutdown_called is True
+    assert backend.export_called is True
+
+
+def test_cookie_mode_plain_page_failure_does_not_abort(monkeypatch, tmp_path):
+    backend = _FakeBackend([_login_failed_result(1, login_exhausted=False)])
+    result = _run_index_fetch(
+        monkeypatch, tmp_path, backend,
+        custom_url="https://javdb.com/actors/EvkJ", parse_all=False, end_page=1,
+    )
+    assert result["all_index_results_phase1"] == []
+
+
+def test_daily_mode_ignores_login_exhausted_flag(monkeypatch, tmp_path):
+    backend = _FakeBackend([_login_failed_result(1, login_exhausted=True)])
+    result = _run_index_fetch(monkeypatch, tmp_path, backend, custom_url=None, parse_all=False, end_page=1)
+    assert result["all_index_results_phase1"] == []

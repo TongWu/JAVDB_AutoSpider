@@ -45,7 +45,7 @@ def test_history_manager_batch_update_last_visited_binds_session(monkeypatch):
         def __init__(self, *, db_path=None, session_id=None):
             captured["session_id"] = session_id
 
-        def batch_update_last_visited(self, hrefs):
+        def batch_update_last_visited(self, hrefs, video_codes=None):
             return len(list(hrefs))
 
     monkeypatch.setattr(hm, "HistoryRepo", FakeRepo)

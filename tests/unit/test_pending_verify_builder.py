@@ -24,7 +24,6 @@ from javdb.storage.sessions.pending_verify import (
     F_STATS_READ_ERROR,
     F_TORRENTS_DELETED,
     F_TORRENTS_UPSERTED,
-    F_WORKER_STAGE_ROLLBACK_FAILED,
     F_WRITE_MODE,
     build_pending_verify_record,
 )
@@ -70,7 +69,7 @@ def test_build_commit_session_record_merges_shared_core_and_shadow_result(
     assert record[F_TORRENTS_UPSERTED] == 8
     assert record[F_TORRENTS_DELETED] == 0
     assert record[F_MOVIES_UPSERTED] == 2
-    assert record[F_WORKER_STAGE_ROLLBACK_FAILED] == 0
+    assert "worker_stage_rollback_failed" not in record
     assert record[F_STATS_READ_ERROR] is False
     assert record[F_SHADOW_AUDIT_ENABLED] is True
     assert record[F_DERIVED_RECOMPUTE_DRIFT] == 1
@@ -156,7 +155,6 @@ def test_build_rollback_record_merges_counts_extras_and_error(
         stats={"pending_residual_count": 8},
         commit_attempts=0,
         commit_duration_ms=55,
-        worker_stage_rollback_failed=9,
         rollback_extras={
             F_ROLLBACK_MODE: "rollback_pending",
             F_CLEANUP_PATH_MISMATCH_COUNT: 1,
@@ -176,7 +174,6 @@ def test_build_rollback_record_merges_counts_extras_and_error(
     assert record[F_TORRENTS_UPSERTED] == 5
     assert record[F_TORRENTS_DELETED] == 6
     assert record[F_MOVIES_UPSERTED] == 7
-    assert record[F_WORKER_STAGE_ROLLBACK_FAILED] == 9
     assert record[F_CLEANUP_PATH_MISMATCH_COUNT] == 1
     assert record[F_SHADOW_AUDIT_ENABLED] is False
     assert record[F_DERIVED_RECOMPUTE_DRIFT] == 0

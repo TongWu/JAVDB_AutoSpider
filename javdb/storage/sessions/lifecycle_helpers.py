@@ -152,11 +152,13 @@ class SessionPreState:
     pending sessions count); the commit CLI so it can route pending
     sessions through ``db_commit_session_history`` before the status
     flip. ``write_mode`` defaults to ``'audit'`` when the lookup fails,
-    matching the historical fallback in both CLIs.
+    matching the historical fallback in both CLIs; ``read_failed`` flags
+    that case so callers gating a mutation on it can refuse instead.
     """
 
     write_mode: str
     status: Optional[str]
+    read_failed: bool = False
 
 
 def read_session_pre_state(session_id: str) -> SessionPreState:
@@ -173,7 +175,7 @@ def read_session_pre_state(session_id: str) -> SessionPreState:
             "db_get_session_status(%s) failed: %s; "
             "falling back to write_mode='audit'", session_id, exc,
         )
-        return SessionPreState(write_mode="audit", status=None)
+        return SessionPreState(write_mode="audit", status=None, read_failed=True)
     if not state:
         return SessionPreState(write_mode="audit", status=None)
     return SessionPreState(write_mode=state[0], status=state[1])

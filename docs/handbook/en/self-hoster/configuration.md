@@ -54,8 +54,8 @@ Controls how the uploader connects to the qBittorrent Web UI and adds torrents.
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `QB_URL` | `str` | `''` | Full URL of the qBittorrent Web UI including scheme, e.g. `https://192.168.1.100:8080`. If the scheme is omitted the app tries HTTPS first then retries HTTP automatically. |
-| `QB_ALLOW_INSECURE_HTTP` | `bool` | `False` | Set to `True` when `QB_URL` uses plain `http://`. Required for validation; `config_generator` sets this automatically when generating from an HTTP URL. |
-| `QB_VERIFY_TLS` | `bool` | `True` | Whether to verify TLS certificates when connecting to qBittorrent. Set to `False` for self-signed certificates. |
+| `QB_ALLOW_INSECURE_HTTP` | `bool` | `False` | Set to `True` when either configured qB URL uses plain `http://`. Required for validation; `config_generator` sets this automatically when generating from either HTTP URL. For `ReconcileLibrary.yml` GitHub Actions, set repository Variable `QB_ALLOW_INSECURE_HTTP`; the workflow passes it as `VAR_QB_ALLOW_INSECURE_HTTP` to generated runtime configuration. |
+| `QB_VERIFY_TLS` | `bool` | `True` | Whether to verify TLS certificates when connecting to qBittorrent. Set to `False` for self-signed certificates. For `ReconcileLibrary.yml` GitHub Actions, set repository Variable `QB_VERIFY_TLS`; the workflow passes it as `VAR_QB_VERIFY_TLS` to generated runtime configuration. Leave it unset to retain `True`. |
 | `QB_USERNAME` | `str` | `''` | qBittorrent Web UI username. |
 | `QB_PASSWORD` | `str` | `''` | qBittorrent Web UI password. |
 
@@ -63,7 +63,7 @@ Controls how the uploader connects to the qBittorrent Web UI and adds torrents.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `TORRENT_CATEGORY` | `str` | `'JavDB'` | Category assigned to torrents added in daily mode. |
+| `TORRENT_CATEGORY` | `str` | `'Daily Ingestion'` | Category assigned to torrents added in daily mode. |
 | `TORRENT_CATEGORY_ADHOC` | `str` | `'Ad Hoc'` | Category assigned to torrents added in ad-hoc mode. |
 | `TORRENT_SAVE_PATH` | `str` | `''` | Custom download save path. Leave empty to use the qBittorrent default. |
 | `AUTO_START` | `bool` | `True` | Start torrents immediately after adding. Set to `False` to add in paused state. |
@@ -72,8 +72,17 @@ Controls how the uploader connects to the qBittorrent Web UI and adds torrents.
 ### Adhoc Instance (Optional)
 
 A dedicated second qBittorrent instance for ad-hoc scraping. When configured,
-`pikpak_bridge` scans both the primary and adhoc instances. The adhoc instance
-is limited to the "Ad Hoc" category only.
+`pikpak_bridge` and the acquisition reconciliation pass scan both the primary
+and adhoc instances. Reconciliation scans every selected category on each
+configured instance; it does not limit the adhoc instance to the "Ad Hoc"
+category. If either configured instance cannot be constructed, logged in, or
+read, reconciliation exits `2`, preserves successful observations, and skips
+all absence-based `stalled` / `failed` inference for that pass.
+
+`QB_ALLOW_INSECURE_HTTP` applies to both qB URLs and defaults to `False`.
+Generated configuration enables it when either configured URL explicitly uses
+`http://`; an explicit `QB_ALLOW_INSECURE_HTTP=False` remains authoritative and
+will reject an HTTP endpoint instead of silently weakening the secure policy.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
@@ -85,7 +94,7 @@ is limited to the "Ad Hoc" category only.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `REQUEST_TIMEOUT` | `int` | `30` | Timeout in seconds for qBittorrent API requests. |
+| `REQUEST_TIMEOUT` | `int` | `30` | Timeout in seconds for qBittorrent API requests. For `ReconcileLibrary.yml` GitHub Actions, set repository Variable `REQUEST_TIMEOUT`; the workflow passes it as `VAR_REQUEST_TIMEOUT` to generated runtime configuration. |
 | `DELAY_BETWEEN_ADDITIONS` | `int` | `1` | Delay in seconds between consecutive torrent additions. |
 
 ---
@@ -297,7 +306,7 @@ Controls page range and filtering thresholds for the scraping phases.
 | `PAGE_END` | `int` | `10` | Last page number to scrape (inclusive). In daily mode this is a **floor**, not a ceiling — see `PAGE_SCAN_DYNAMIC`. |
 | `PAGE_SCAN_DYNAMIC` | `bool` | `True` | Keep scanning past `PAGE_END` while pages still carry today/yesterday new-torrent badges, so a heavy day is not truncated ([ADR-057](https://github.com/TongWu/JAVDB_AutoSpider_CICD/blob/main/docs/design/ADR-057-Dynamic-Daily-Index-Pagination/ADR-057-dynamic-daily-index-pagination.md)). Set `False` for a plain fixed range. Inert for ad-hoc URLs, `--all`, `--ignore-release-date` and `IGNORE_RELEASE_DATE_FILTER`. |
 | `PAGE_SCAN_MAX` | `int` | `30` | Hard ceiling for the dynamic scan. Reaching it logs a warning, because the day's new torrents may have been cut short. |
-| `PAGE_SCAN_STOP_AFTER` | `int` | `2` | How many consecutive pages with no new-torrent badges end the scan. Pages that fail to load don't count as empty, but the same number of consecutive unreadable pages also ends it. |
+| `PAGE_SCAN_STOP_AFTER` | `int` | `2` | How many consecutive pages with no new-torrent badges end the scan. Pages that fail to load don't count as empty, but the same number of consecutive unreadable pages also ends it. In daily mode any page left unreadable fails the run (BFR-052). |
 | `PHASE2_MIN_RATE` | `float` | `4.0` | Minimum user rating for a movie to qualify in Phase 2 (high-rated non-subtitle entries). |
 | `PHASE2_MIN_COMMENTS` | `int` | `100` | Minimum comment count for a movie to qualify in Phase 2. |
 | `DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST` | `list[str]` | `['western_studio_date']` | Daily-only family blacklist applied after index parsing and sentinel accounting. The parser still recognizes these families, and ad-hoc ingestion bypasses this blacklist. In GitHub Actions, set repo Variable `DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST_JSON` to a JSON array such as `[]` to opt out of the static default. |
@@ -460,6 +469,32 @@ The system uses three separate SQLite databases for concurrency and isolation.
 Configuration for the PikPak cloud download bridge. The bridge reads magnet
 links from qBittorrent and submits them as offline downloads to PikPak.
 
+A qBittorrent torrent (and its files) is deleted only after PikPak reports the
+offline task complete. Every accepted task is first recorded in `PikpakHistory`
+as `submitted` (with the task id), before anything is paused or deleted in
+qBittorrent. Until the task completes the torrent stays paused; each later bridge run re-checks it — complete →
+delete from qBittorrent and mark `success`, failed → resume the torrent and mark
+`failed`. A task still not complete 7 days after submission is treated as failed
+(torrent resumed), and that torrent is not submitted to PikPak again; it stays in
+qBittorrent. The exception is an expiry recorded while the PikPak task list could
+not be read, or with an empty task phase: that torrent is submitted (and paused) once more on the next run. Re-adding the same torrent does not change this. To retry, append a newer `PikpakHistory` row for the hash (for example `TransferStatus` `failed`, `ErrorMessage` `manual retry`); deleting the expiry row instead would revive the older `submitted` row, which only expires again. Any failed submission also resumes the torrent, so nothing is
+left paused without a pending PikPak task.
+
+Once the qBittorrent copy is deleted, the torrent's `AcquisitionOutcome` row
+becomes `offloaded` (not `completed`). A PikPak-only copy does not release a
+pending dedup purge: the old GDrive folder is purged only once the replacement
+appears in the rclone inventory (and is confirmed on the remote). Until the
+D1 migration `2026_11_22_acquisition_outcome_offloaded_state.sql` is applied,
+D1 rejects `offloaded`; the bridge then revokes the row's completion instead
+(clears `completed_at`; a `completed` row becomes `failed`). Only a failed
+revoke fails the bridge (exit 1). If both writes fail (e.g. D1 unreachable),
+the purge gate still ignores the row: a torrent whose latest `PikpakHistory`
+row is `submitted` or `success`, or that ever reached `success` (its qB copy
+was deleted), never counts as a completed replacement. This
+backstop only sees `PikpakHistory` rows visible in D1: in non-strict dual mode a
+`submitted` row that reached only SQLite is not covered (dual mode is for
+migration validation, not for real purges).
+
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `PIKPAK_EMAIL` | `str` | `''` | PikPak account email. |
@@ -479,7 +514,7 @@ Settings for Google Drive inventory scanning and duplicate file cleanup.
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `RCLONE_CONFIG_BASE64` | `str` | `''` | Base64-encoded `rclone.conf` content. Generate with: `base64 -w0 ~/.config/rclone/rclone.conf`. |
-| `RCLONE_FOLDER_PATH` | `str` | `'gdrive:/...'` | Remote root path in `remote:path` format, e.g. `'gdrive:/Movies/JAV-Sync'` or `'gdrive:'` for the remote root. |
+| `RCLONE_FOLDER_PATH` | `str` | `'gdrive:/...'` | Library root in `remote:path` format, e.g. `'gdrive:/Movies/JAV-Sync'`. A folder is required: unset or a bare `'gdrive:'` is rejected. When `--root-path` is passed (WeeklyDedup / RcloneManager `root_path`), it must name the same remote and folder (slashes ignored), or the run exits 1. The purge executors (`--execute`, inventory purge) exit 1 before purging anything when this folder is missing on the remote. WeeklyDedup and RcloneManager use this variable when `root_path` is left empty (the default). |
 
 ### Dedup
 
@@ -560,6 +595,79 @@ For self-hosting **without Docker**, put the Web API / Admin Console values in
 | `READONLY_USERNAME` | `str` | *(none)* | Optional read-only user username. |
 | `READONLY_PASSWORD` | `str` | *(none)* | Optional read-only user password. |
 | `SECRETS_ENCRYPTION_KEY` | `str` | *(none)* | Fernet key for encrypting sensitive config values at rest. Generate with: `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. |
+
+#### Saved API overrides and local task launches
+
+The API saves only fields explicitly changed through its configuration endpoint
+in `reports/api_config_store.json`; it never regenerates `config.py`. The file
+uses a versioned explicit-override envelope (`version`, `overrides`, and
+optional `legacy`). If the next sparse API save encounters an older unversioned
+dense snapshot, it retains that snapshot under `legacy` but activates only the
+fields changed by that save. This deliberately stops ambiguous old snapshots
+from silently overriding `config.py` in a child; it does not discard their
+stored values. A present unsupported `version` is not legacy: the API validates
+the store before `Popen`, and an opted-in child's `cfg()` raises a sanitized
+error rather than falling back to `config.py` or defaults. Readers and writers
+reject that store without modifying its bytes. To keep a previously API-managed
+deployment bootable, the API
+can read only its declared authentication keys (`API_SECRET_KEY`, administrator
+or read-only names, passwords, and password hashes) from `legacy` as a
+read-only fallback. Those values and unrelated dense defaults are never
+promoted into child `overrides`. Encrypted supported authentication values use
+the same `SECRETS_ENCRYPTION_KEY` Fernet semantics as child configuration; an
+invalid key or ciphertext fails closed rather than falling through as a value.
+Only a genuinely absent explicitly selected store takes the documented sparse
+fallback. Once the selected path exists, an OS read failure, invalid JSON, a
+non-mapping top-level value, or a version-1 `overrides` or `legacy` member that
+is present but not a mapping is a corrupt store: parent launch validation and
+an opted-in child both raise the
+same sanitized stable error before reading `config.py` or defaults, and the
+source bytes remain untouched.
+`cfg()` reads that store only when the process is explicitly given
+`JAVDB_API_CONFIG_STORE_PATH`. This limits store-first precedence to a
+pipeline or spider child launched by the Python API; manual CLIs and the API
+process continue to read `config.py` unless they explicitly opt in. Fields
+not saved through the API — including custom fields outside the API schema —
+continue to come from `config.py`.
+
+An opted-in child resolves one store snapshot when it first calls `cfg()` and
+uses that snapshot for the rest of its process lifetime, so related reads never
+mix two store generations. Its core runtime-config accessor uses the same
+snapshot when no application provider exists; a lazy cookie synchronization
+therefore cannot install a live store reader and change network settings during
+that job. A later API-launched job is a new process and reads the current
+generation.
+
+Every Python child launched by the API, including the public
+`POST /api/jobs/spider` route, pipeline tasks, and health-check/login CLIs,
+receives only the protected store path, not a configuration snapshot or secret
+values in its command line. An owner-only cross-process lock covers every complete
+read-modify-write transaction, including API configuration changes, direct
+cookie saves, and a child refresh; sparse updates cannot overwrite one another.
+On POSIX the lock uses `flock`; on Windows it uses `msvcrt` byte-range locking.
+If neither platform primitive is available, writes fail closed rather than
+acknowledging an unsafe update. The store is written atomically with owner-only
+permissions. A non-empty invalid
+`SECRETS_ENCRYPTION_KEY` rejects only sensitive fields added or replaced by the
+current request, rather than creating an unreadable child-only ciphertext.
+Unrelated sparse saves preserve existing plaintext, legacy entries, and opaque
+encrypted ciphertext. An entry is encrypted whenever it contains an `enc` key,
+not only when that payload is truthy: malformed falsy payloads remain opaque
+and byte-exact through an unrelated sparse save, and the next opted-in child
+continues to fail closed. This local Python-launch contract does not change the separate Worker backend,
+storage backend selection, API auth precedence (`env > config.py > override
+store > default`), or the API configuration-response redaction policy.
+
+If an API-spawned parallel pipeline or spider refreshes its JavDB session,
+the coordinator updates either durable cookie sink (`config.py` and its
+explicit store override) through the protected sparse write only after every
+fixed login-verification page succeeds. A failed verification clears the
+current-run handlers and never persists the rejected cookie, so a later child
+cannot reload it ahead of a repaired `config.py`.
+A manually launched CLI without `JAVDB_API_CONFIG_STORE_PATH` continues to
+update only `config.py`. If a permitted store write fails, the successful login
+logs a sanitized diagnostic but still installs and returns the new cookie for
+the active run, retaining the existing `config.py` update/direct-cookie fallback.
 
 #### Docker Cron Schedules
 
