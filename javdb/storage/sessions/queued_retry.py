@@ -48,7 +48,7 @@ def _lock():
     import hashlib
     import tempfile
     directory = os.path.abspath(os.path.dirname(retry_file_path("_")))
-    key = hashlib.sha1(directory.encode("utf-8")).hexdigest()[:16]
+    key = hashlib.sha256(directory.encode("utf-8")).hexdigest()[:16]
     return locked_store(Path(tempfile.gettempdir()) / f"javdb-queued-retry-{key}")
 
 

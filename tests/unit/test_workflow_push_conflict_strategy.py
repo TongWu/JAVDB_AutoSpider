@@ -137,6 +137,10 @@ def _union_merge_stems() -> list[str]:
     return stems
 
 
+@pytest.mark.skipif(
+    not (REPO_ROOT / ".gitattributes").exists(),
+    reason=".gitattributes is stripped from the public mirror",
+)
 @pytest.mark.parametrize("workflow_name", INGESTION_WORKFLOWS)
 def test_forced_rebase_warning_does_not_flag_union_files(workflow_name):
     # merge=union overrides -X theirs, so union files cannot lose a concurrent
