@@ -368,6 +368,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `SubscriptionMonitor.yml` | Daily cron / manual dispatch | Scrape followed actors through the AdHoc path, upload to qBittorrent, and write the New Works feed |
 | `WeeklyDedup.yml` | Weekly cron | Rclone deduplication |
 | `RollbackD1.yml` | Manual dispatch | Manual session rollback |
+| `RestoreRunReports.yml` | Manual dispatch | Commit a failed run's reports from its encrypted artifact (Commit Results only runs on success). Only DailyIngestion/AdHocIngestion runs from the branch it is dispatched on are accepted, and it refuses while an ingestion run on that branch is still queued or running; files changed on the branch since that run's commit are skipped, and the D1 outbox/drift logs are never restored. Input: `run_id` |
 | `StaleSessionCleanup.yml` | Daily cron | Auto-cleanup sessions stuck > 48h |
 | `CFBypassProbe.yml` | Manual dispatch / scoped branch push | Read-only diagnostic sweep over the proxy pool's CloudFlare bypass tier. Inputs: `proxies`, `limit`, `target`, `verbose`, `bench`, `ports`, `runner` |
 | `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass. Inputs: `only`, `delay`, `runner` |

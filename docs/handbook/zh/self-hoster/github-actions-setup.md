@@ -358,6 +358,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `SubscriptionMonitor.yml` | 每日定时 / 手动触发 | 通过 AdHoc 路径抓取已关注演员、上传到 qBittorrent 并写入 New Works feed |
 | `WeeklyDedup.yml` | 每周定时 | Rclone 去重 |
 | `RollbackD1.yml` | 手动触发 | 手动会话回滚 |
+| `RestoreRunReports.yml` | 手动触发 | 从失败 run 的加密附件中恢复报告并提交（Commit Results 只在成功时运行）。只接受与触发分支相同分支上的 DailyIngestion/AdHocIngestion run，且该分支上仍有排队或运行中的 ingestion run 时会拒绝执行；自该 run 所用提交之后分支上已改动过的文件会被跳过，D1 恢复队列和漂移日志不会被恢复。输入：`run_id` |
 | `StaleSessionCleanup.yml` | 每日定时 | 自动清理超过 48 小时的卡住会话 |
 | `CFBypassProbe.yml` | 手动触发 / 指定分支 push | 对代理池的 CloudFlare 绕过层做只读诊断扫描。输入：`proxies`、`limit`、`target`、`verbose`、`bench`、`ports`、`runner` |
 | `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过。输入：`only`、`delay`、`runner` |
