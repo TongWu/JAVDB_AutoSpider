@@ -127,6 +127,10 @@ _TRANSIENT_ERROR_KEYWORDS = (
     # spurious drift advisory and SQLite ↔ D1 diverge on Pending* rows.
     # See ADR-009.
     "connection lost",
+    # Edge auth blip: CF intermittently returns HTTP 401 + code 10000
+    # "Authentication error" for a valid token (2026-12-18 commit_session
+    # failure). A truly bad token still fails after the bounded retries.
+    "authentication error",
 )
 
 # Substrings indicating the export-lock case specifically. Backoff for these is
