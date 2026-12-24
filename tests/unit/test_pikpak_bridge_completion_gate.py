@@ -17,6 +17,7 @@ import pytest
 import javdb.integrations.pikpak.bridge.service as svc
 
 HASH = "a" * 40
+_REAL_LOAD_EXPIRED = svc.load_expired_pikpak_hashes  # the ``bridge`` fixture stubs it
 TORRENT = {
     "hash": HASH,
     "name": "Stalled torrent",
@@ -319,7 +320,7 @@ def test_load_expired_reads_csv_history_in_csv_mode(monkeypatch, tmp_path):
     assert svc.load_expired_pikpak_hashes() == {"h1"}
 
 
-def test_load_expired_fails_open_on_read_error(monkeypatch):
+def test_load_expired_reports_unreadable_history(monkeypatch):
     class BrokenRepo:
         def load_pikpak_history(self):
             raise RuntimeError("d1 down")
@@ -329,8 +330,56 @@ def test_load_expired_fails_open_on_read_error(monkeypatch):
     monkeypatch.setattr(config, "use_sqlite", lambda: True)
     monkeypatch.setattr(ops_repo, "OperationsRepo", BrokenRepo)
 
-    assert svc.load_expired_pikpak_hashes() == set()
+    assert svc.load_expired_pikpak_hashes() is None  # not "nothing is blocked"
     assert svc.load_submitted_pikpak_tasks() == {}
+
+
+# Without the history the bridge cannot tell which torrents must not go to
+# PikPak again, so it submits nothing new and reports the run as failed.
+@pytest.mark.parametrize("batch_mode", [True, False])
+def test_unreadable_history_submits_nothing(bridge, monkeypatch, batch_mode):
+    monkeypatch.setattr(svc, "load_expired_pikpak_hashes", lambda: None)
+
+    result = bridge(batch_mode)
+
+    assert FakePikPak.instances_downloads == []
+    qb = FakeQB.last
+    assert (qb.deleted, qb.stopped, qb.started) == ([], [], [])
+    assert bridge.history == []
+    assert len(result["errors"]) == 1
+
+
+# The file was removed on PikPak: submitting the torrent again would only fill
+# the PikPak drive a second time.
+@pytest.mark.parametrize("message, skipped", [
+    ("File deleted", True),
+    ("Task connection timeout, unable to be added", False),
+    (None, False),
+])
+def test_only_a_deleted_pikpak_file_blocks_resubmission(bridge, monkeypatch, message, skipped):
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", datetime.now())})
+    FakePikPak.list_pages = [
+        {"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_ERROR, "message": message}]},
+    ]
+
+    bridge()
+
+    # Handed back to qB and recorded, never deleted.
+    qb = FakeQB.last
+    assert (qb.deleted, qb.started) == ([], [[HASH]])
+    [(_, status, error_msg)] = bridge.history
+    assert status == "failed"
+
+    # The next run reads that row back.
+    monkeypatch.setattr(svc, "_latest_pikpak_history_rows", lambda: {
+        HASH: {"TorrentHash": HASH, "TransferStatus": status, "ErrorMessage": error_msg},
+    })
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {})
+    monkeypatch.setattr(svc, "load_expired_pikpak_hashes", _REAL_LOAD_EXPIRED)
+
+    bridge()
+
+    assert FakePikPak.instances_downloads == ([] if skipped else [TORRENT["magnet_uri"]])
 
 
 # A hash whose PikPak task expired is handed back to qB for good: re-submitting
