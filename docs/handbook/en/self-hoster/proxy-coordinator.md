@@ -1405,31 +1405,69 @@ change a proxy's address, update its entry there too.
 GitHub does not show stored secrets, so you need your own copy of the
 `PROXY_POOL_JSON` value.
 
-1. Save that value as `proxy_pool.json` and import it:
+Do this after the Worker is deployed and `PROXY_POOL_ENCRYPTION_KEY` is set
+(22.2). You need `jq` and `python3`.
+
+1. Save that value as `proxy_pool.json` and convert it to strict JSON. The file
+   can be JSON or the `PROXY_POOL` list from `config.py`, with or without
+   `PROXY_POOL =`. The last command prints the names in order; entries that are
+   commented out are left out. `install` makes the new file readable by you only.
 
 ```bash
-jq -c '.[] | .https //= ""' proxy_pool.json | while read -r entry; do
+install -m 600 /dev/null proxy_pool.converted.json
+python3 - proxy_pool.json > proxy_pool.converted.json <<'PY'
+import ast, json, sys
+text = open(sys.argv[1], encoding="utf-8").read().strip()
+try:
+    pool = json.loads(text)
+except ValueError:
+    pool = ast.literal_eval(ast.parse(text).body[-1].value)
+json.dump(pool, sys.stdout, ensure_ascii=False, indent=2)
+PY
+jq -r '.[].name' proxy_pool.converted.json
+```
+
+2. Set the Worker address and the main token. `PROXY_REGISTER_TOKEN` cannot
+   change existing entries, so do not use it here. Write
+   the address without a slash at the end. After `read`, paste
+   `PROXY_COORDINATOR_TOKEN` and press Enter; nothing is shown.
+
+```bash
+export PROXY_COORDINATOR_URL='https://your-worker-address'
+read -rs PROXY_COORDINATOR_TOKEN
+```
+
+3. Import the proxies:
+
+```bash
+jq -c '.[] | .https //= ""' proxy_pool.converted.json | while read -r entry; do
   curl --fail-with-body -sS -X POST "$PROXY_COORDINATOR_URL/proxy_pool" \
     -H "Authorization: Bearer $PROXY_COORDINATOR_TOKEN" \
     -H 'Content-Type: application/json' --data "$entry" ||
     { echo "stopped at $(jq -r .name <<<"$entry")"; break; }
+  echo
 done
 ```
 
-   The loop stops at the first rejected entry. Fix it and run the loop again.
+   A new proxy answers with `"status":"created"`. The loop stops at the first rejected entry. Fix it and run the loop again.
    Each run sends every entry, and the values in the file replace those in the
    roster, including changes made in the dashboard. `.https //= ""` makes an
    entry without `https` use its `http` address, even if the roster had another.
 
-2. Check the names and their order in the dashboard. `LOGIN_PROXY_NAME` refers
-   to a proxy by name.
-3. Delete the `PROXY_POOL_JSON` secret.
-4. Run `TestIngestion`. The config step must log
+4. Check the names, their order and the count in the dashboard.
+   `LOGIN_PROXY_NAME` refers to a proxy by name.
+5. Move `proxy_pool.converted.json` somewhere safe: a rollback needs it. Delete
+   `proxy_pool.json`. Both files hold passwords in plain text, so never commit
+   them.
+6. Delete the `PROXY_POOL_JSON` secret.
+7. Run `TestIngestion`. The config step must log
    `from the coordinator roster` with the expected number of proxies.
 
 ### 22.5 Rollback
 
-Set the `PROXY_POOL_JSON` secret again. The next run uses it.
+Set the `PROXY_POOL_JSON` secret to the content of `proxy_pool.converted.json`.
+The next run uses it. The secret must be strict JSON: with the Python list from
+`config.py`, runs that need a proxy fail.
 
 ### 22.6 Troubleshooting
 

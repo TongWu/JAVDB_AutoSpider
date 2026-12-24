@@ -1343,29 +1343,62 @@ jq -n --arg name "$PROXY_NAME" --arg http "$PROXY_URL" '{name: $name, http: $htt
 
 GitHub 不会显示已保存的 secret，因此你需要自己保存的 `PROXY_POOL_JSON` 内容。
 
-1. 把内容保存为 `proxy_pool.json` 并导入：
+请在部署 Worker 并设置 `PROXY_POOL_ENCRYPTION_KEY`（22.2）之后操作。需要 `jq` 和 `python3`。
+
+1. 把内容保存为 `proxy_pool.json`，并转换成标准 JSON。文件可以是 JSON，也可以是
+   `config.py` 中的 `PROXY_POOL` 列表，带不带 `PROXY_POOL =` 都行。
+   最后一条命令按顺序输出代理名称，被注释掉的条目不会出现。
+   `install` 让新文件只有你自己可读。
 
 ```bash
-jq -c '.[] | .https //= ""' proxy_pool.json | while read -r entry; do
+install -m 600 /dev/null proxy_pool.converted.json
+python3 - proxy_pool.json > proxy_pool.converted.json <<'PY'
+import ast, json, sys
+text = open(sys.argv[1], encoding="utf-8").read().strip()
+try:
+    pool = json.loads(text)
+except ValueError:
+    pool = ast.literal_eval(ast.parse(text).body[-1].value)
+json.dump(pool, sys.stdout, ensure_ascii=False, indent=2)
+PY
+jq -r '.[].name' proxy_pool.converted.json
+```
+
+2. 设置 Worker 地址和主 token。`PROXY_REGISTER_TOKEN` 不能修改已有条目，不要在这里使用。
+   地址末尾不要带斜杠。运行 `read` 后粘贴 `PROXY_COORDINATOR_TOKEN` 并回车，屏幕上不会显示内容。
+
+```bash
+export PROXY_COORDINATOR_URL='https://你的-worker-地址'
+read -rs PROXY_COORDINATOR_TOKEN
+```
+
+3. 导入代理：
+
+```bash
+jq -c '.[] | .https //= ""' proxy_pool.converted.json | while read -r entry; do
   curl --fail-with-body -sS -X POST "$PROXY_COORDINATOR_URL/proxy_pool" \
     -H "Authorization: Bearer $PROXY_COORDINATOR_TOKEN" \
     -H 'Content-Type: application/json' --data "$entry" ||
     { echo "stopped at $(jq -r .name <<<"$entry")"; break; }
+  echo
 done
 ```
 
-   遇到第一个被拒绝的条目时循环会停止。修正后重新运行即可。
+   新代理会返回 `"status":"created"`。遇到第一个被拒绝的条目时循环会停止。修正后重新运行即可。
    每次运行都会发送全部条目，文件中的值会覆盖名册里的值，包括在 dashboard 中做的修改。
    `.https //= ""` 让没有 `https` 的条目使用自己的 `http` 地址，即使名册里原来是别的地址。
 
-2. 在 dashboard 中核对名称和顺序。`LOGIN_PROXY_NAME` 通过名称引用代理。
-3. 删除 `PROXY_POOL_JSON` secret。
-4. 运行 `TestIngestion`。生成配置的步骤必须输出
+4. 在 dashboard 中核对名称、顺序和数量。`LOGIN_PROXY_NAME` 通过名称引用代理。
+5. 妥善保存 `proxy_pool.converted.json`，回滚时要用；删除 `proxy_pool.json`。
+   两个文件都含有明文密码，不要提交到 Git。
+6. 删除 `PROXY_POOL_JSON` secret。
+7. 运行 `TestIngestion`。生成配置的步骤必须输出
    `from the coordinator roster`，且代理数量正确。
 
 ### 22.5 回滚
 
-重新设置 `PROXY_POOL_JSON` secret，下一次运行就会使用它。
+把 `PROXY_POOL_JSON` secret 重新设为 `proxy_pool.converted.json` 的内容，下一次运行就会使用它。
+secret 必须是标准 JSON：如果填入 `config.py` 中的 Python 列表，需要代理的任务会失败。
 
 ### 22.6 故障排查
 
