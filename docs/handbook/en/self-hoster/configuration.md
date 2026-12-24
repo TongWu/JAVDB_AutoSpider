@@ -503,11 +503,12 @@ migration validation, not for real purges).
 | `PIKPAK_LOG_FILE` | `str` | `'logs/pikpak_bridge.log'` | Log file path for PikPak bridge operations. |
 | `PIKPAK_REQUEST_DELAY` | `int` | `2` | Delay in seconds between PikPak offline download requests to avoid rate limiting. |
 | `PIKPAK_ROOT_FOLDER` | `str` | `'/Javdb_AutoSpider'` | Root folder on PikPak for offline downloads. Torrents are stored under `{PIKPAK_ROOT_FOLDER}/{qB category}`, e.g. a torrent in qBittorrent category "Ad Hoc" lands in `/Javdb_AutoSpider/Ad Hoc`. Missing folders are auto-created. Override at runtime via `--root-folder` or the GitHub Variable `PIKPAK_ROOT_FOLDER`. |
+| `LTX_ED2K_ENABLED` | `bool` | `False` | Queue LTX releases that JavDB lists only as `ed2k://` links, for [`apps.cli.pikpak.ltx_ed2k`](../developer/cli-reference.md#ltx-ed2k-links). Works only on detail pages fetched while logged in to JavDB. |
 
 ### aMule
 
 Sends `ed2k://` links to aMule through amuleapi, the REST daemon of aMule 3.1+.
-Used only by [`apps.cli.amule.*`](../developer/cli-reference.md#amule).
+Used by [`apps.cli.amule.*`](../developer/cli-reference.md#amule) and, before PikPak, by [LTX ed2k links](../developer/cli-reference.md#ltx-ed2k-links).
 
 | Variable | Type | Default | Description |
 |---|---|---|---|

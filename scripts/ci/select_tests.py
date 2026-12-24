@@ -193,7 +193,7 @@ IMPACT_RULES = (
         "rclone-qb-pikpak-integrations",
         (
             "apps/cli/amule/**",
-            "apps/cli/pikpak/bridge.py",
+            "apps/cli/pikpak/**",
             "apps/cli/qb/file_filter.py",
             "apps/cli/qb/uploader.py",
             "apps/cli/rclone/**",
@@ -208,6 +208,7 @@ IMPACT_RULES = (
             "tests/unit/test_amule_integration.py",
             "tests/unit/test_dedup_checker.py",
             "tests/unit/test_dedup_checker_rust_adapter.py",
+            "tests/unit/test_ltx_ed2k.py",
             "tests/unit/test_pikpak_bridge.py",
             "tests/unit/test_qb_*.py",
             "tests/unit/test_rclone_*.py",

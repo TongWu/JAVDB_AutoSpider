@@ -78,7 +78,7 @@ The system follows a strict preference hierarchy within each category:
 - Any name with a standalone `LTX` is hacked. So are `<code>.restored`, `<code>-uncensored` and `[无码破解]` names. Without a `-UC` style marker, the 字幕 tag decides between `hacked_subtitle` and `hacked_no_subtitle`.
 - Inside a hacked category LTX is picked before the resolution and size comparison. An LTX row that shows no size gets no preference.
 - Subtitles still come first: an ordinary `hacked_subtitle` beats an LTX without subtitles.
-- `ed2k://` rows are still ignored, including LTX ones.
+- `ed2k://` rows never become magnets. When a movie has no LTX magnet, its LTX ed2k link can be queued for aMule and PikPak instead: see [LTX ed2k links](cli-reference.md#ltx-ed2k-links).
 
 ---
 

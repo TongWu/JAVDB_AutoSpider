@@ -321,6 +321,10 @@ jobs:
           VAR_PIKPAK_LOG_FILE: ${{ vars.PIKPAK_LOG_FILE || 'logs/pikpak_bridge.log' }}
           VAR_PIKPAK_REQUEST_DELAY: ${{ vars.PIKPAK_REQUEST_DELAY }}
           VAR_PIKPAK_ROOT_FOLDER: ${{ vars.PIKPAK_ROOT_FOLDER || '/Javdb_AutoSpider' }}
+          # Same test as Step 3b. The aMule login goes into config.py only when it is used.
+          VAR_LTX_ED2K_ENABLED: ${{ vars.LTX_ED2K_ENABLED == 'true' }}
+          VAR_AMULE_API_URL: ${{ vars.LTX_ED2K_ENABLED == 'true' && secrets.AMULE_API_URL || '' }}
+          VAR_AMULE_API_PASSWORD: ${{ vars.LTX_ED2K_ENABLED == 'true' && secrets.AMULE_API_PASSWORD || '' }}
           # Adhoc qBittorrent instance (optional — pikpak_bridge scans both when set)
           VAR_QB_URL_ADHOC: ${{ secrets.QB_URL_ADHOC }}
           VAR_QB_USERNAME_ADHOC: ${{ secrets.QB_USERNAME_ADHOC || secrets.QB_USERNAME }}
@@ -764,6 +768,20 @@ jobs:
         # Exits 1 only on a systemic failure (PikPak login / task list /
         # PikpakHistory write). It works on 3+ day old torrents, so it must not
         # block today's session commit; the email reports it as FAILED.
+        continue-on-error: true
+
+      - name: Step 3b - Submit LTX ed2k links to aMule / PikPak
+        # Off unless the repository variable LTX_ED2K_ENABLED is 'true' (ADR-066).
+        if: ${{ success() && vars.LTX_ED2K_ENABLED == 'true' }}
+        env:
+          SPIDER_SESSION_ID: ${{ steps.spider.outputs.session_id }}
+        run: |
+          set -euo pipefail
+          CMD_ARGS=(python3 -m apps.cli.pikpak.ltx_ed2k)
+          if [ -n "$SPIDER_SESSION_ID" ]; then
+            CMD_ARGS+=(--session-id "$SPIDER_SESSION_ID")
+          fi
+          "${CMD_ARGS[@]}"
         continue-on-error: true
 
       - name: Step 4 - Run Rclone Dedup Executor

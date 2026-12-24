@@ -265,8 +265,12 @@ def db_append_pikpak_history(
     db_path: Optional[str] = None,
     *,
     session_id: Any,
+    if_latest: Optional[str] = None,
 ) -> int:
     """Append a PikPak transfer record.
+
+    *if_latest*: write only while the hash's newest row still has this
+    TransferStatus, checked in the same statement.
 
     *session_id*: tags the row for X3 rollback. Required — callers must
     thread the active session id (or ``None`` when intentionally
@@ -276,16 +280,23 @@ def db_append_pikpak_history(
     write, so the caller does not report a row D1 never stored as saved.
     """
     _ensure_imports()
+    torrent_hash = record.get('TorrentHash', record.get('torrent_hash'))
+    condition, condition_params = "", ()
+    if if_latest is not None:
+        condition = """
+               WHERE (SELECT TransferStatus FROM PikpakHistory
+                      WHERE TorrentHash IN (?, ?) ORDER BY Id DESC LIMIT 1) = ?"""
+        condition_params = (torrent_hash.lower(), torrent_hash.upper(), if_latest)
     with _get_db(db_path or _OPERATIONS_DB_PATH) as conn:
         failures_before = getattr(conn, "d1_failure_count", 0)
         cur = conn.execute(
-            """INSERT INTO PikpakHistory
+            f"""INSERT INTO PikpakHistory
                (TorrentHash, TorrentName, Category, MagnetUri,
                 DateTimeAddedToQb, DateTimeDeletedFromQb,
                 DateTimeUploadedToPikpak, TransferStatus, ErrorMessage,
                 SessionId)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (record.get('TorrentHash', record.get('torrent_hash')),
+               SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{condition}""",
+            (torrent_hash,
              record.get('TorrentName', record.get('torrent_name')),
              record.get('Category', record.get('category')),
              record.get('MagnetUri', record.get('magnet_uri')),
@@ -294,7 +305,7 @@ def db_append_pikpak_history(
              record.get('DateTimeUploadedToPikpak', record.get('uploaded_to_pikpak_date')),
              record.get('TransferStatus', record.get('transfer_status')),
              record.get('ErrorMessage', record.get('error_message')),
-             session_id),
+             session_id, *condition_params),
         )
         if getattr(conn, "d1_failure_count", 0) > failures_before:
             raise RuntimeError("D1 PikpakHistory write failed")

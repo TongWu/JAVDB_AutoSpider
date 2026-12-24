@@ -600,11 +600,16 @@ PIKPAK_REQUEST_DELAY = 2
 # ``PIKPAK_ROOT_FOLDER``.
 PIKPAK_ROOT_FOLDER = "/Javdb_AutoSpider"
 
+# Queue LTX releases that JavDB lists only as ed2k:// links; apps.cli.pikpak.ltx_ed2k
+# submits the queue. JavDB shows these links only to logged-in visitors.
+LTX_ED2K_ENABLED = False
+
 # =============================================================================
 # aMule (ed2k links)
 # =============================================================================
-# REST daemon of aMule 3.1+ (amuleapi), used by apps.cli.amule.*. Must be https://
-# (http:// only for localhost); a trailing /api/v1 is optional. Empty = disabled.
+# REST daemon of aMule 3.1+ (amuleapi), used by apps.cli.amule.* and
+# apps.cli.pikpak.ltx_ed2k. Must be https:// (http:// only for localhost);
+# a trailing /api/v1 is optional. Empty = disabled.
 AMULE_API_URL = ""
 # amuleapi admin password (not the External Connections password).
 AMULE_API_PASSWORD = ""

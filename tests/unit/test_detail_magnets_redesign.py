@@ -4,6 +4,7 @@ Before the fix both parsers matched only ``item columns is-desktop`` and returne
 zero magnets, so every movie logged "No suitable magnet found".
 """
 import os
+import re
 
 import pytest
 
@@ -33,6 +34,25 @@ def test_ed2k_rows_are_not_magnets(parse):
     # qBittorrent rejects ed2k:// (HTTP 409); a 13.85GB ed2k row would
     # otherwise win the size ranking and replace a real magnet.
     assert all(m.href.startswith("magnet:") for m in parse(_html()).magnets)
+
+
+@pytest.mark.parametrize("parse", list(_parsers()))
+def test_ed2k_rows_are_kept_apart(parse):
+    detail = parse(_html())
+    assert [(e.name, e.size, e.file_count, e.timestamp, e.tags) for e in detail.ed2k_links] == [
+        ("ABC-123-LTX-4K60fps.mp4", "13.85GB", 1, "2026-11-20", ["ED2K", "高清"]),
+    ]
+    assert detail.ed2k_links[0].href.startswith("ed2k://|file|ABC-123-LTX-4K60fps.mp4|")
+    assert detail.to_dict()["ed2k_links"][0]["href"] == detail.ed2k_links[0].href
+
+
+@pytest.mark.parametrize("parse", list(_parsers()))
+def test_ed2k_row_without_its_link_is_dropped(parse):
+    # Anonymous visitors get href="/login" in place of the ed2k link.
+    html = re.sub(r'href="ed2k://[^"]*"', 'href="/login"', _html())
+    detail = parse(html)
+    assert detail.ed2k_links == []
+    assert len(detail.magnets) == 2
 
 
 @pytest.mark.parametrize("parse", list(_parsers()))

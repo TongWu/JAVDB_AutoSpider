@@ -81,12 +81,12 @@ def _client() -> AmuleApiClient:
     return AmuleApiClient(cfg("AMULE_API_URL", ""), cfg("AMULE_API_PASSWORD", ""))
 
 
-def _repo():
+def _repo(session_id: Optional[str]):
     from javdb.storage.db import init_db
     from javdb.storage.repos.operations_repo import OperationsRepo
 
     init_db()
-    return OperationsRepo()
+    return OperationsRepo(session_id=session_id)
 
 
 def _is_complete(entry: dict) -> bool:
@@ -96,7 +96,10 @@ def _is_complete(entry: dict) -> bool:
     return entry.get("incomplete") is False
 
 
-def _record(repo, ed2k_hash: str, video_code: str, link: str, status: str, detail: str = "") -> None:
+def _record(
+    repo, ed2k_hash: str, video_code: str, link: str, status: str, detail: str = "",
+    if_latest: Optional[str] = None,
+) -> None:
     # DateTimeUploadedToPikpak stays empty: the PikPak trend chart counts it.
     repo.append_pikpak_history({
         "torrent_hash": ed2k_hash,
@@ -108,10 +111,12 @@ def _record(repo, ed2k_hash: str, video_code: str, link: str, status: str, detai
         "uploaded_to_pikpak_date": "",
         "transfer_status": status,
         "error_message": detail,
-    })
+    }, if_latest=if_latest)
 
 
-def submit_ed2k(link: str, video_code: str) -> AmuleSubmitResult:
+def submit_ed2k(
+    link: str, video_code: str, *, session_id: Optional[str] = None,
+) -> AmuleSubmitResult:
     """Queue one ed2k link in aMule, at most once per ed2k hash. Never raises."""
     link = (link or "").strip()
     ed2k_hash = ed2k_hash_of(link)
@@ -123,7 +128,7 @@ def submit_ed2k(link: str, video_code: str) -> AmuleSubmitResult:
         return AmuleSubmitResult("failed", ed2k_hash, "database storage is off, cannot track it")
 
     try:
-        repo = _repo()
+        repo = _repo(session_id)
         previous = repo.latest_pikpak_status(ed2k_hash)
     except Exception as exc:
         # Without the history a repeat cannot be ruled out, so nothing is sent.
@@ -183,7 +188,9 @@ def _is_stalled(client: AmuleApiClient, row: dict) -> bool:
     return isinstance(last_received, (int, float)) and last_received <= cutoff
 
 
-def read_status(*, save: bool = False) -> tuple[dict, list[AmuleDownload]]:
+def read_status(
+    *, save: bool = False, session_id: Optional[str] = None,
+) -> tuple[dict, list[AmuleDownload]]:
     """Return aMule's connection status and its downloads.
 
     Links aMule took from this project stay listed: ``missing`` when aMule no longer
@@ -200,7 +207,7 @@ def read_status(*, save: bool = False) -> tuple[dict, list[AmuleDownload]]:
     connection = client.status()
     queue = {d["hash"].lower(): d for d in client.downloads()}
 
-    repo = _repo() if use_db_storage() else None
+    repo = _repo(session_id) if use_db_storage() else None
     latest: dict[str, dict] = {}
     tracked = set()
     if repo is not None:
@@ -224,7 +231,9 @@ def read_status(*, save: bool = False) -> tuple[dict, list[AmuleDownload]]:
             continue
         complete = _is_complete(entry) if entry else recorded == STATUS_SUCCESS
         if complete and save and recorded == STATUS_SUBMITTED:
-            _record(repo, ed2k_hash, row["TorrentName"], row["MagnetUri"], STATUS_SUCCESS)
+            # PikPak may have taken the link over since the history was read.
+            _record(repo, ed2k_hash, row["TorrentName"], row["MagnetUri"], STATUS_SUCCESS,
+                    if_latest=STATUS_SUBMITTED)
         if complete:
             state = "completed"
         elif entry is None:

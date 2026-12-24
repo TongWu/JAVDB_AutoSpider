@@ -381,6 +381,16 @@ class OperationsRepo:
         from javdb.storage.db._db_operations import db_load_pikpak_history
         return db_load_pikpak_history(db_path=self._db_path)
 
+    def load_ed2k_history(self) -> List[dict]:
+        """PikpakHistory rows of ed2k links (PikPak and aMule), oldest first."""
+        from javdb.storage.db import get_db, OPERATIONS_DB_PATH
+
+        with get_db(self._db_path or OPERATIONS_DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT * FROM PikpakHistory WHERE MagnetUri LIKE 'ed2k://%' ORDER BY Id"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def latest_pikpak_status(self, torrent_hash: str) -> Optional[str]:
         """TransferStatus of the newest PikpakHistory row for a hash, any case."""
         from javdb.storage.db import get_db, OPERATIONS_DB_PATH
@@ -400,14 +410,19 @@ class OperationsRepo:
         *,
         session_id: Any = None,
         payload: Optional[dict] = None,
+        if_latest: Optional[str] = None,
     ) -> int:
-        """Append one PikpakHistory row tagged with ``session_id``."""
+        """Append one PikpakHistory row tagged with ``session_id``.
+
+        With ``if_latest``, only while the hash's newest row has that status.
+        """
         from javdb.storage.db._db_operations import db_append_pikpak_history
         row = record if record is not None else payload
         if row is None:
             raise TypeError("append_pikpak_history requires record or payload")
         return db_append_pikpak_history(
             row, session_id=self._resolve_session(session_id), db_path=self._db_path,
+            if_latest=if_latest,
         )
 
     def list_pikpak_history(

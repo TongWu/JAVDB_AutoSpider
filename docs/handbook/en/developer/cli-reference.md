@@ -19,6 +19,7 @@ python3 -m apps.cli.<command> [options]
 - [Purge Missing Files](#purge-missing-files) (`apps.cli.qb.purge_missing_files`)
 - [Torrent Quality Evidence](#torrent-quality-evidence) (`apps.cli.qb.quality_evidence`)
 - [PikPak Bridge](#pikpak-bridge) (`apps.cli.pikpak.bridge`)
+- [LTX ed2k Links](#ltx-ed2k-links) (`apps.cli.pikpak.ltx_ed2k`)
 - [aMule](#amule) (`apps.cli.amule.submit`, `apps.cli.amule.status`)
 - [Migration CLI](#migration-cli) (`apps.cli.db.migration`)
 - [Login CLI](#login-cli) (`apps.cli.login`)
@@ -483,13 +484,43 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 
 ---
 
+## LTX ed2k Links
+
+**Module:** `apps.cli.pikpak.ltx_ed2k`
+
+Submits LTX releases that JavDB lists only as `ed2k://` links to [aMule](#amule), and to PikPak offline download as a fallback. qBittorrent is not involved.
+
+With `LTX_ED2K_ENABLED` on, the spider queues the link of each movie that has no LTX magnet. JavDB shows ed2k links only to logged-in visitors, so a page fetched without the login session queues nothing. `DailyIngestion.yml` runs this command after the PikPak Bridge when the repository variable `LTX_ED2K_ENABLED` is `true`.
+
+Each run first records how earlier downloads ended, then submits up to 20 links, oldest first. aMule gets each link first. PikPak (`{root}/LTX ed2k`) takes it when aMule rejects it, or has received no data for it for 14 days. If aMule is not configured, PikPak gets every link. Links that were only sent by hand with `apps.cli.amule.submit`, and never queued by the spider, do not go to PikPak.
+
+- While aMule cannot be reached, the links stay queued for the next run.
+- A link that failed on PikPak is retried there after 7 days, 3 tries in all. A PikPak task that is still unfinished after 7 days counts as failed. Once another link of the same movie is queued, the failed one is not retried.
+- When PikPak is full, the links stay queued for the next run.
+- A link whose file was deleted on PikPak is not submitted again.
+
+State is kept in `PikpakHistory` (statuses `queued`, `submitted`, `success`, `failed`; category `LTX ed2k`). aMule downloads use the `amule_*` statuses and category `aMule`.
+
+### Arguments
+
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--dry-run` | List what would be submitted; send and write nothing | `False` |
+| `--session-id` | Report session ID recorded on the `PikpakHistory` rows | `None` |
+| `--root-folder` | PikPak root folder; files go under `{root}/LTX ed2k` | `PIKPAK_ROOT_FOLDER` from config |
+
+Exit code `1` means the history, aMule, the PikPak login or the PikPak task list failed. A single rejected link is only recorded. The log is `logs/ltx_ed2k.log`.
+
+---
+
 ## aMule
 
 **Modules:** `apps.cli.amule.submit`, `apps.cli.amule.status`
 
 Sends `ed2k://` links to aMule and reads their state back. Needs `AMULE_API_URL`
 and `AMULE_API_PASSWORD` ([configuration](../self-hoster/configuration.md#amule)).
-Not part of the daily run. In GitHub Actions, use the manual workflow `AmuleLink.yml`.
+The daily run submits through [LTX ed2k Links](#ltx-ed2k-links). For a single link in
+GitHub Actions, use the manual workflow `AmuleLink.yml`.
 
 ```bash
 # Read-only: connection state, free space, downloads

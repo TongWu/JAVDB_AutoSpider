@@ -568,7 +568,8 @@ def save_to_pikpak_history(torrent_info, transfer_status, error_msg=None,
 
 def _latest_pikpak_history_rows():
     """Return ``{torrent_hash: latest PikpakHistory row}``, or ``None`` when
-    the history cannot be read."""
+    the history cannot be read. ed2k rows (ADR-066) are left out: they have no
+    torrent in qBittorrent."""
     from javdb.infra.config import use_sqlite
 
     try:
@@ -592,7 +593,7 @@ def _latest_pikpak_history_rows():
 
     latest = {}
     for row in rows:
-        if row.get('TorrentHash'):
+        if row.get('TorrentHash') and not (row.get('MagnetUri') or '').startswith('ed2k://'):
             latest[row['TorrentHash']] = row
     return latest
 

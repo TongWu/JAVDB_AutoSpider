@@ -444,11 +444,12 @@ qBittorrent 副本删除后，该种子的 `AcquisitionOutcome` 行变为 `offlo
 | `PIKPAK_LOG_FILE` | `str` | `'logs/pikpak_bridge.log'` | PikPak 桥接操作的日志文件路径。 |
 | `PIKPAK_REQUEST_DELAY` | `int` | `2` | PikPak 离线下载请求之间的延迟（秒），以避免触发频率限制。 |
 | `PIKPAK_ROOT_FOLDER` | `str` | `'/Javdb_AutoSpider'` | PikPak 离线下载的根文件夹。种子存储在 `{PIKPAK_ROOT_FOLDER}/{qB category}` 下，例如 qBittorrent 分类为 "Ad Hoc" 的种子存放在 `/Javdb_AutoSpider/Ad Hoc`。缺失的文件夹会自动创建。可在运行时通过 `--root-folder` 或 GitHub Variable `PIKPAK_ROOT_FOLDER` 覆盖。 |
+| `LTX_ED2K_ENABLED` | `bool` | `False` | 把 JavDB 上只有 `ed2k://` 链接的 LTX 资源排入队列，供 [`apps.cli.pikpak.ltx_ed2k`](../developer/cli-reference.md#ltx-ed2k-链接) 提交。只对登录 JavDB 状态下抓取的详情页有效。 |
 
 ### aMule
 
 通过 amuleapi（aMule 3.1 起自带的 REST 服务）把 `ed2k://` 链接交给 aMule。
-仅由 [`apps.cli.amule.*`](../developer/cli-reference.md#amule) 使用。
+由 [`apps.cli.amule.*`](../developer/cli-reference.md#amule) 使用；[LTX ed2k 链接](../developer/cli-reference.md#ltx-ed2k-链接) 也会先交给它，再考虑 PikPak。
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|

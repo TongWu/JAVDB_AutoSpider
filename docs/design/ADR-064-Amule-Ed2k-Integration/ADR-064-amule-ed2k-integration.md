@@ -96,7 +96,7 @@ release a GDrive folder for deletion.
 | Phase | Ships | Deferred |
 | --- | --- | --- |
 | 1 (this ADR) | `submit_ed2k()`, `apps.cli.amule.submit`, `apps.cli.amule.status`, manual workflow `AmuleLink.yml` | n/a |
-| 2 | n/a | Calling `submit_ed2k()` from the daily run, after one real link is accepted and visible in aMule. The PikPak fallback also needs `status --save` to append `amule_success` only if the newest row is still `amule_submitted`, in one statement |
+| 2 ([ADR-066](../ADR-066-LTX-Ed2k-Queue/ADR-066-ltx-ed2k-queue.md)) | The daily run calls `submit_ed2k()` when `LTX_ED2K_ENABLED` is on, with PikPak as fallback. `status --save` appends `amule_success` only if the newest row is still `amule_submitted`, in one statement | Switching it on; the conditions are under "Before switching it on" in ADR-066 |
 
 ## References
 

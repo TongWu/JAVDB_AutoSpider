@@ -52,8 +52,8 @@ GitHub Actions 部署提供：
 | `GPT_API_KEY` | GPT 验证码识别器的 API 密钥 | `sk-...` |
 | `PIKPAK_EMAIL` | PikPak 账户邮箱 | |
 | `PIKPAK_PASSWORD` | PikPak 账户密码 | |
-| `AMULE_API_URL` | amuleapi 地址，仅 `AmuleLink.yml` 使用（可选） | `https://amule.example.com` |
-| `AMULE_API_PASSWORD` | amuleapi 管理员密码，仅 `AmuleLink.yml` 使用（可选） | |
+| `AMULE_API_URL` | amuleapi 地址，供 `AmuleLink.yml` 和 `LTX_ED2K_ENABLED` 使用（可选） | `https://amule.example.com` |
+| `AMULE_API_PASSWORD` | amuleapi 管理员密码，供 `AmuleLink.yml` 和 `LTX_ED2K_ENABLED` 使用（可选） | |
 
 ### 可选 Secrets（Cloudflare D1 存储后端）
 
@@ -207,6 +207,7 @@ GitHub Actions 部署提供：
 | `PIKPAK_LOG_FILE` | `logs/pikpak_bridge.log` | PikPak 桥接日志路径 |
 | `PIKPAK_REQUEST_DELAY` | `2` | PikPak API 调用间隔（秒） |
 | `PIKPAK_ROOT_FOLDER` | `/Javdb_AutoSpider` | PikPak 离线下载根文件夹 |
+| `LTX_ED2K_ENABLED` | `false` | 设为 `true` 后，`DailyIngestion.yml` 会把只有 ed2k 链接的 LTX 资源排队并提交到 aMule，由 PikPak 兜底 |
 
 ### Rclone Variables
 

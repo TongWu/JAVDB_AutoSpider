@@ -83,7 +83,7 @@ D8. **与种子流程隔离。** 不调用 qBittorrent，不写 `TorrentHistory`
 | 阶段 | 交付内容 | 推迟内容 |
 | --- | --- | --- |
 | 1（本 ADR） | `submit_ed2k()`、`apps.cli.amule.submit`、`apps.cli.amule.status`、手动 workflow `AmuleLink.yml` | 不适用 |
-| 2 | 不适用 | 在每日任务中调用 `submit_ed2k()`；前提是有一条真实链接被 aMule 接受并可见。接入 PikPak 兜底前，`status --save` 还必须在同一条语句中确认最新一行仍是 `amule_submitted`，才能追加 `amule_success` |
+| 2（[ADR-066](../ADR-066-LTX-Ed2k-Queue/ADR-066-ltx-ed2k-queue.zh.md)） | `LTX_ED2K_ENABLED` 打开时，每日任务调用 `submit_ed2k()`，由 PikPak 兜底。`status --save` 只在最新一行仍是 `amule_submitted` 时才追加 `amule_success`，两者在同一条语句中完成 | 打开开关；条件见 ADR-066 的"打开开关之前" |
 
 ## 参考 (References)
 

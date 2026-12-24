@@ -78,7 +78,7 @@ Phase 2 针对没有字幕标签但满足质量条件的电影。处理规则：
 - 文件名中有独立的 `LTX` 即归为破解；`<番号>.restored`、`<番号>-uncensored` 和 `[无码破解]` 命名同样归为破解。没有 `-UC` 一类标记时，由「字幕」标签决定归入 `hacked_subtitle` 还是 `hacked_no_subtitle`。
 - 在同一破解类别内，LTX 先于分辨率和体积比较胜出。未显示体积的 LTX 不享受优先。
 - 字幕仍然优先：普通的 `hacked_subtitle` 胜过无字幕的 LTX。
-- `ed2k://` 行仍会被忽略，包括 LTX。
+- `ed2k://` 行不会成为磁力。影片没有 LTX 磁力时，它的 LTX ed2k 链接可以改为排队交给 aMule 和 PikPak：见 [LTX ed2k 链接](cli-reference.md#ltx-ed2k-链接)。
 
 ---
 

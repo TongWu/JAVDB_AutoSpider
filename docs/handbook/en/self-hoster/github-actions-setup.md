@@ -52,8 +52,8 @@ The `config_generator` CLI (`python3 -m apps.cli.ops.config_generator --github-a
 | `GPT_API_KEY` | API key for the GPT captcha solver | `sk-...` |
 | `PIKPAK_EMAIL` | PikPak account email | |
 | `PIKPAK_PASSWORD` | PikPak account password | |
-| `AMULE_API_URL` | amuleapi address, only for `AmuleLink.yml` (optional) | `https://amule.example.com` |
-| `AMULE_API_PASSWORD` | amuleapi admin password, only for `AmuleLink.yml` (optional) | |
+| `AMULE_API_URL` | amuleapi address, for `AmuleLink.yml` and `LTX_ED2K_ENABLED` (optional) | `https://amule.example.com` |
+| `AMULE_API_PASSWORD` | amuleapi admin password, for `AmuleLink.yml` and `LTX_ED2K_ENABLED` (optional) | |
 
 ### Optional Secrets (Cloudflare D1 Storage Backend)
 
@@ -209,6 +209,7 @@ Python API or call external indexer aggregation.
 | `PIKPAK_LOG_FILE` | `logs/pikpak_bridge.log` | PikPak bridge log path |
 | `PIKPAK_REQUEST_DELAY` | `2` | Delay in seconds between PikPak API calls |
 | `PIKPAK_ROOT_FOLDER` | `/Javdb_AutoSpider` | PikPak root folder for offline downloads |
+| `LTX_ED2K_ENABLED` | `false` | `true` makes `DailyIngestion.yml` queue LTX releases that exist only as ed2k links and submit them to aMule, with PikPak as fallback |
 
 ### Rclone Variables
 

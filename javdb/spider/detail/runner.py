@@ -10,7 +10,7 @@ from typing import List, Optional, Set, Tuple
 from urllib.parse import urljoin
 
 from javdb.infra.logging import get_logger
-from javdb.infra.config import cfg, use_sqlite
+from javdb.infra.config import cfg, use_db_storage, use_sqlite
 from javdb.storage import db as _db
 from javdb.storage.db import get_db
 from javdb.storage.history_manager import (
@@ -21,6 +21,7 @@ from javdb.storage.repos.content_filter_repo import ContentFilterRepo
 from javdb.storage.repos.history_repo import HistoryRepo
 from javdb.storage.repos.metadata_repo import MetadataRepo
 from javdb.infra.csv_writer import write_csv
+from javdb.integrations.pikpak.ltx_ed2k import queue_ltx_ed2k
 from javdb.proxy.coordinator.movie_claim_client import (
     DEFAULT_CLAIM_TTL_MS,
     MovieClaimUnavailable,
@@ -533,6 +534,8 @@ def process_detail_entries(
             )
             _capture_enabled = False
 
+    _queue_ltx_ed2k = bool(cfg("LTX_ED2K_ENABLED", False)) and not dry_run and use_db_storage()
+
     total_entries = len(entries)
     if cancel_event is not None and cancel_event.is_set():
         logger.info("Phase %d detail processing cancelled before dispatch", phase)
@@ -970,6 +973,10 @@ def process_detail_entries(
                 actor_updates.append(outcome.actor_update)
             if outcome.row is not None:
                 phase_rows.append(outcome.row)
+
+            # ADR-066: independent of the magnet outcome above; never raises.
+            if _queue_ltx_ed2k and movie_detail is not None:
+                queue_ltx_ed2k(movie_detail, entry.get('video_code') or '', session_id)
 
             # ADR-024 IMP-10: additive runner-up capture (gated; never raises into ingestion path).
             # global_cap is a RUN-WIDE budget: pass the remaining headroom each movie

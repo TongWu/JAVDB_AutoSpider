@@ -19,6 +19,7 @@ python3 -m apps.cli.<command> [options]
 - [清理丢失文件种子](#清理丢失文件种子)（`apps.cli.qb.purge_missing_files`）
 - [种子质量证据](#种子质量证据)（`apps.cli.qb.quality_evidence`）
 - [PikPak Bridge](#pikpak-bridge)（`apps.cli.pikpak.bridge`）
+- [LTX ed2k 链接](#ltx-ed2k-链接)（`apps.cli.pikpak.ltx_ed2k`）
 - [aMule](#amule)（`apps.cli.amule.submit`、`apps.cli.amule.status`）
 - [Migration CLI](#migration-cli)（`apps.cli.db.migration`）
 - [Login CLI](#login-cli)（`apps.cli.login`）
@@ -482,13 +483,43 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 
 ---
 
+## LTX ed2k 链接
+
+**模块：** `apps.cli.pikpak.ltx_ed2k`
+
+把 JavDB 上只有 `ed2k://` 链接的 LTX 资源提交到 [aMule](#amule)，由 PikPak 离线下载兜底，不经过 qBittorrent。
+
+启用 `LTX_ED2K_ENABLED` 后，爬虫会为每部没有 LTX 磁力的影片把链接排入队列。JavDB 只对已登录的访客显示 ed2k 链接，所以没有带登录 session 抓取的页面不会排队。仓库变量 `LTX_ED2K_ENABLED` 为 `true` 时，`DailyIngestion.yml` 会在 PikPak Bridge 之后运行此命令。
+
+每次运行先记录之前下载的结果，再提交最多 20 条链接，最早的优先。每条链接先交给 aMule。aMule 拒绝，或连续 14 天没有收到该文件的数据时，由 PikPak（`{root}/LTX ed2k`）接手。未配置 aMule 时，所有链接都交给 PikPak。只用 `apps.cli.amule.submit` 手动提交过、爬虫从未排队的链接不会转给 PikPak。
+
+- aMule 无法访问期间，链接留在队列中等下次运行。
+- 在 PikPak 上失败的链接 7 天后在 PikPak 重试，总共 3 次机会。7 天后仍未完成的 PikPak 任务算作失败。同一影片排入新链接后，失败的旧链接不再重试。
+- PikPak 空间已满时，链接留在队列中等下次运行。
+- 文件已在 PikPak 上被删除的链接不会再次提交。
+
+状态保存在 `PikpakHistory` 中（状态为 `queued`、`submitted`、`success`、`failed`；分类为 `LTX ed2k`）。aMule 的下载使用 `amule_*` 状态，分类为 `aMule`。
+
+### 参数
+
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `--dry-run` | 列出将要提交的链接；不发送也不写入 | `False` |
+| `--session-id` | 记录在 `PikpakHistory` 行上的报告 session ID | `None` |
+| `--root-folder` | PikPak 根文件夹；文件存入 `{root}/LTX ed2k` | config 中的 `PIKPAK_ROOT_FOLDER` |
+
+退出码 `1` 表示读写历史、访问 aMule、PikPak 登录或读取 PikPak 任务列表失败。单条链接被拒绝只会记录下来。日志是 `logs/ltx_ed2k.log`。
+
+---
+
 ## aMule
 
 **模块：** `apps.cli.amule.submit`、`apps.cli.amule.status`
 
 把 `ed2k://` 链接交给 aMule，并读回下载状态。需要 `AMULE_API_URL` 和
 `AMULE_API_PASSWORD`（见[配置](../self-hoster/configuration.md#amule)）。
-不属于每日任务。在 GitHub Actions 中请使用手动 workflow `AmuleLink.yml`。
+每日任务通过 [LTX ed2k 链接](#ltx-ed2k-链接) 提交。在 GitHub Actions 中提交单条链接，
+请使用手动 workflow `AmuleLink.yml`。
 
 ```bash
 # 只读：连接状态、剩余空间、下载列表

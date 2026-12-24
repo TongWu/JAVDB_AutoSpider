@@ -437,6 +437,7 @@ def get_config_map(github_actions_mode: bool = False) -> List[Tuple[str, str, Ca
         ('PIKPAK_LOG_FILE', 'PIKPAK_LOG_FILE', get_env, 'logs/pikpak_bridge.log', 'PIKPAK CONFIGURATION'),
         ('PIKPAK_REQUEST_DELAY', 'PIKPAK_REQUEST_DELAY', get_env_int, 2, 'PIKPAK CONFIGURATION'),
         ('PIKPAK_ROOT_FOLDER', 'PIKPAK_ROOT_FOLDER', get_env, '/Javdb_AutoSpider', 'PIKPAK CONFIGURATION'),
+        ('LTX_ED2K_ENABLED', 'LTX_ED2K_ENABLED', get_env_bool, False, 'PIKPAK CONFIGURATION'),
         # aMule Configuration
         ('AMULE_API_URL', 'AMULE_API_URL', get_env, '', 'AMULE CONFIGURATION'),
         ('AMULE_API_PASSWORD', 'AMULE_API_PASSWORD', get_env, '', 'AMULE CONFIGURATION'),
