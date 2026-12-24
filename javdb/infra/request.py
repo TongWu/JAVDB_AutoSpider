@@ -1184,7 +1184,8 @@ class RequestHandler:
                       use_cookie: bool = False, session: Optional[requests.Session] = None,
                       proxy_name: Optional[str] = None,
                       validate_html: bool = True,
-                      timeout: float = 30) -> Tuple[Optional[str], bool, bool]:
+                      timeout: float = 30,
+                      session_cookie: Optional[str] = None) -> Tuple[Optional[str], bool, bool]:
         """
         Fetch directly without CF bypass. Uses browser-like headers.
         
@@ -1198,8 +1199,9 @@ class RequestHandler:
             ProxyBannedError: if the returned HTML matches a ban page pattern
         """
         headers = self.BROWSER_HEADERS.copy()
-        if use_cookie and self.config.javdb_session_cookie:
-            headers['Cookie'] = f'_jdb_session={self.config.javdb_session_cookie}'
+        cookie = session_cookie or self.config.javdb_session_cookie
+        if use_cookie and cookie:
+            headers['Cookie'] = f'_jdb_session={cookie}'
         
         html_content = None
         error = None
@@ -1346,7 +1348,7 @@ class RequestHandler:
     def get_page(self, url: str, session: Optional[requests.Session] = None, use_cookie: bool = False,
                  use_proxy: bool = False, module_name: str = 'unknown', max_retries: int = 3,
                  use_cf_bypass: bool = False, validate_html: bool = True,
-                 timeout: float = 30) -> Optional[str]:
+                 timeout: float = 30, session_cookie: Optional[str] = None) -> Optional[str]:
         """
         Fetch a webpage with proper headers, age verification bypass, and proxy pool support.
         
@@ -1372,6 +1374,8 @@ class RequestHandler:
             max_retries: Maximum number of retries with different proxies (only for proxy pool mode)
             use_cf_bypass: Whether to use CF bypass service (set by fallback mechanism)
             validate_html: Whether to apply JavDB-oriented ban/Turnstile/age checks
+            session_cookie: Cookie for this call only, in place of the configured one
+                (direct mode only; needs use_cookie)
             
         Returns:
             HTML content as string, or None if failed
@@ -1444,6 +1448,7 @@ class RequestHandler:
                 proxy_name=proxy_name,
                 validate_html=validate_html,
                 timeout=timeout,
+                session_cookie=session_cookie,
             )
         except ProxyBannedError as e:
             logger.debug(f"[{module_name}] Proxy '{e.proxy_name}' banned: {e.reason}")
@@ -1731,7 +1736,8 @@ class RequestHandler:
                           module_name: str, max_retries: int, proxies: Optional[Dict],
                           use_proxy_pool_mode: bool, proxy_name: str,
                           validate_html: bool = True,
-                          timeout: float = 30) -> Optional[str]:
+                          timeout: float = 30,
+                          session_cookie: Optional[str] = None) -> Optional[str]:
         """Handle page fetching without CF bypass (direct mode)."""
         retry_count = 0
         log_ctx = self._log_ctx(module_name, proxy_name)
@@ -1746,6 +1752,7 @@ class RequestHandler:
                 use_cookie, session, proxy_name=proxy_name,
                 validate_html=validate_html,
                 timeout=timeout,
+                session_cookie=session_cookie,
             )
             
             if success:

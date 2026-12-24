@@ -95,3 +95,5 @@
 - [ ] 运行中途由登录状态轮询器继承的 cookie，仍可能被一个在途的直连请求作废：该请求发出时没带 cookie，返回了登录墙。修法是给每个请求记下发出时的会话版本，版本不一致时跳过 DO 作废。这个窄窗口由 CodeRabbit 在 PR #353 合并后指出；启动时的继承不受影响。
 - [ ] DO 登录租约 TTL 为 60 秒且不续期，而一次带重试的登录可能更久，其他 runner 可能因此同时登录。已在 [ADR-063](../ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.zh.md) D8 中规划。
 - [ ] CI 运行中 `secrets.JAVDB_SESSION_COOKIE` 为空，所以每次运行都依赖 DO 里的 cookie。需要决定是否在那里保留一个种子 cookie。
+- [x] 当时的修复假定 cookie 绑定在登录它的代理上（BFR-001），所以只让该代理发送。2026-12-24 的探测（[PR #366](https://github.com/TongWu/JAVDB_AutoSpider_CICD/pull/366)）用同一个会话在全部 14 个代理上都拿到了已登录页面，因此新增 `SHARE_LOGIN_SESSION`（默认开启），让所有详情页 worker 在直连请求中发送它。仍然只有登录代理会登录。
+- [x] 绕过服务登录墙的修复当时只覆盖了 `WorkerContext.fetch`。详情页走的是 `FetchEngine.simple`，它仍把这种登录墙当作会话失效并重新登录。现在两条路径规则一致。

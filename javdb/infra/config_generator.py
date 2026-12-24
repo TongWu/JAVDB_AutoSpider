@@ -356,6 +356,7 @@ def get_config_map(github_actions_mode: bool = False) -> List[Tuple[str, str, Ca
             'PROXY CONFIGURATION',
         ),
         ('LOGIN_PROXY_NAME', 'LOGIN_PROXY_NAME', get_env, '', 'PROXY CONFIGURATION'),
+        ('SHARE_LOGIN_SESSION', 'SHARE_LOGIN_SESSION', get_env_bool, True, 'JAVDB LOGIN CONFIGURATION'),
         # Login retry / verification
         ('LOGIN_ATTEMPTS_PER_PROXY_LIMIT', 'LOGIN_ATTEMPTS_PER_PROXY_LIMIT', get_env_int, 6, 'JAVDB LOGIN CONFIGURATION'),
         ('LOGIN_MAX_FAILURES_BEFORE_PROXY_SWITCH', 'LOGIN_MAX_FAILURES_BEFORE_PROXY_SWITCH', get_env_int, 3, 'JAVDB LOGIN CONFIGURATION'),

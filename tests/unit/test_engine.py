@@ -1684,11 +1684,13 @@ class TestLoggedInWorkerSendsCookie:
 
         worker = SimpleNamespace(
             use_cookie=False,
+            _share_login_session=False,
             worker_id=3,
             _coordinator=SimpleNamespace(logged_in_worker_id=logged_in_worker_id),
             _handler=MagicMock(),
         )
         worker._holds_login_session = lambda: _EngineWorker._holds_login_session(worker)
+        worker._shared_session_cookie = lambda url: _EngineWorker._shared_session_cookie(worker, url)
         _EngineWorker._fetch_html(worker, "https://javdb.com/v/x", False)
         return worker._handler.get_page.call_args.kwargs["use_cookie"]
 
@@ -1697,6 +1699,144 @@ class TestLoggedInWorkerSendsCookie:
 
     def test_other_workers_keep_use_cookie_false(self):
         assert self._fetch(logged_in_worker_id=1) is False
+
+
+class TestSharedLoginSession:
+    """SHARE_LOGIN_SESSION: every worker's direct requests carry the owner's cookie."""
+
+    URL = 'https://javdb.com/v/x'
+
+    def _workers(self, share=True, owner_cookie="OLD"):
+        from javdb.spider.fetch import fetch_engine as fe
+
+        @_engine_patches
+        def build(*_mocks):
+            backend = fe.ParallelFetchBackend(
+                process_fn=lambda ctx, task: None, share_login_session=share,
+            )
+            with patch.object(fe._EngineWorker, 'start'):
+                backend.start()
+            return backend
+
+        backend = build()
+        owner, other = backend._workers
+        backend._coordinator.logged_in_worker_id = owner.worker_id
+        owner._handler.config.javdb_session_cookie = owner_cookie
+        sent = []
+        for w in (owner, other):
+            w._handler.get_page.side_effect = lambda url, w=w, **kw: sent.append(
+                kw['use_cookie'] and (kw['session_cookie'] or w._handler.config.javdb_session_cookie))
+        return backend._coordinator, owner, other, sent
+
+    def test_other_worker_sends_the_owners_cookie_and_follows_a_new_login(self):
+        _, owner, other, sent = self._workers()
+        other._fetch_html(self.URL, False)
+        owner._handler.config.javdb_session_cookie = "NEW"
+        other._fetch_html(self.URL, False)
+        assert sent == ["OLD", "NEW"]
+
+    def test_borrowed_cookie_never_replaces_the_workers_own(self):
+        coordinator, _, other, sent = self._workers()
+        other.use_cookie = True  # ad hoc run: this worker may also send its own cookie
+        other._handler.config.javdb_session_cookie = "OWN"
+        other._fetch_html(self.URL, False)
+        coordinator.logged_in_worker_id = None
+        other._fetch_html(self.URL, False)
+        coordinator.logged_in_worker_id = other.worker_id
+        other._fetch_html(self.URL, False)
+        assert sent == ["OLD", "OWN", "OWN"]
+
+    @pytest.mark.parametrize('url', [
+        'https://evil.example/v/x',
+        'http://javdb.com/v/x',
+        'https://javdb.com.evil.example/v/x',
+        'https://javdb.com@evil.example/v/x',
+    ])
+    def test_never_shared_with_another_origin(self, url):
+        _, _, other, sent = self._workers()
+        other._fetch_html(url, False)
+        assert sent == [False]
+
+    def test_stale_cookie_is_not_shared_until_replaced(self):
+        coordinator, owner, other, sent = self._workers()
+        task = SimpleNamespace(url=self.URL, entry_index='1/1', meta={}, failed_proxies=set())
+        # A worker may fetch while the remote invalidate call is still running.
+        with patch.object(coordinator, '_invalidate_do_state_if_owned',
+                          side_effect=lambda: other._fetch_html(self.URL, False)), \
+                patch.object(coordinator, '_login_and_verify_with_lease',
+                             return_value=(False, None, True)):  # parked behind a peer's login
+            coordinator.handle_login_required(
+                owner, task, 'ABC-001', queue_module.Queue(), queue_module.Queue())
+        assert coordinator.logged_in_worker_id == owner.worker_id
+        other._fetch_html(self.URL, False)
+        owner._handler.config.javdb_session_cookie = "NEW"
+        other._fetch_html(self.URL, False)
+        assert sent == [False, False, "NEW"]
+
+    @pytest.mark.parametrize('verified', [True, False])
+    def test_new_login_is_shared_only_after_verification(self, verified):
+        from javdb.spider.fetch import login_coordinator as lc
+
+        coordinator, owner, other, sent = self._workers()
+
+        def verify(*_args, **_kwargs):  # another worker fetches while it runs
+            other._fetch_html(self.URL, False)
+            return verified
+
+        with patch.object(coordinator, '_do_login_for_proxy', return_value=(True, 'NEW', None)), \
+                patch.object(coordinator, '_persist_accepted_cookie', side_effect=lambda c: c), \
+                patch.object(lc, 'LOGIN_VERIFICATION_URLS', ['/users']), \
+                patch.object(lc, 'verify_login_via_fixed_pages', side_effect=verify), \
+                patch.object(lc, '_sync_refreshed_cookie_to_explicit_api_store', return_value=True), \
+                patch.object(lc, '_publish_login_state_to_do'), \
+                patch.object(lc, 'PROCESS_LOGIN_LEDGER'):
+            coordinator._login_and_verify(owner)
+        other._fetch_html(self.URL, False)
+        assert sent == [False, "NEW" if verified else False]
+
+    def test_bypass_requests_stay_without_it(self):
+        _, _, other, sent = self._workers()
+        other._fetch_html(self.URL, True)
+        assert sent == [False]
+
+    def test_stops_when_nobody_is_logged_in(self):
+        coordinator, _, other, sent = self._workers()
+        other._fetch_html(self.URL, False)
+        coordinator.logged_in_worker_id = None
+        other._fetch_html(self.URL, False)
+        assert sent == ["OLD", False]
+
+    def test_no_cookie_to_share(self):
+        _, _, other, sent = self._workers(owner_cookie='')
+        other._fetch_html(self.URL, False)
+        assert sent == [False]
+
+    def test_switched_off(self):
+        _, owner, other, sent = self._workers(share=False)
+        other._fetch_html(self.URL, False)
+        owner._fetch_html(self.URL, False)
+        assert sent == [False, "OLD"]
+
+    def test_request_layer_sends_the_per_call_cookie(self):
+        from javdb.infra.request import RequestConfig, RequestHandler
+
+        handler = RequestHandler(config=RequestConfig(javdb_session_cookie='OWN'))
+        handler.use_curl_cffi = False
+        sent = []
+        handler._do_request = lambda url, headers, *a, **kw: (
+            sent.append(headers.get('Cookie')) or ('<html>' + 'x' * 10000, None))
+        for cookie in ('SHARED', None):
+            handler.get_page('https://javdb.com/v/x', use_cookie=True,
+                             max_retries=1, session_cookie=cookie)
+        assert sent == ['_jdb_session=SHARED', '_jdb_session=OWN']
+
+    @pytest.mark.parametrize('enabled', [True, False])
+    def test_detail_backend_follows_the_setting(self, monkeypatch, enabled):
+        from javdb.spider.detail import parallel_mode
+
+        monkeypatch.setattr(parallel_mode, 'SHARE_LOGIN_SESSION', enabled)
+        backend = parallel_mode.build_parallel_detail_backend(use_cookie=False)
+        assert backend._share_login_session is enabled
 
 
 class TestBypassLoginWallForLoggedInWorker:
@@ -1720,6 +1860,39 @@ class TestBypassLoginWallForLoggedInWorker:
         ctx, worker = self._ctx(True, [self.LOGIN_HTML, self.PAGE_HTML])
         assert ctx.fetch("https://javdb.com/v/x") == self.PAGE_HTML
         assert [c.args[1] for c in worker._fetch_html.call_args_list] == [True, False]
+
+    def _run_simple(self, holds_session, bypass_first, pages):
+        """The same rule on the FetchEngine.simple cascade, which detail pages use."""
+        from javdb.spider.fetch.fetch_engine import EngineTask, FetchEngine
+
+        ctx, worker = self._ctx(holds_session, pages)
+        worker._should_prefer_bypass.return_value = bypass_first
+        worker._queue_pressure = 'normal'
+        engine = FetchEngine.simple(parse_fn=lambda html, task: html)
+        task = EngineTask(url="https://javdb.com/v/x", entry_index="1/1")
+        return engine._process_fn(ctx, task), worker
+
+    def test_simple_cascade_retries_direct_for_the_logged_in_worker(self):
+        result, worker = self._run_simple(True, True, [self.LOGIN_HTML, self.PAGE_HTML])
+        assert result == self.PAGE_HTML
+        assert [c.args[1] for c in worker._fetch_html.call_args_list] == [True, False]
+
+    def test_simple_cascade_bypass_fallback_wall_is_not_a_stale_session(self):
+        result, _ = self._run_simple(True, False, [None, self.LOGIN_HTML])
+        assert result is None
+
+    @pytest.mark.parametrize('bypass_first, pages', [(True, 1), (False, 2)])
+    def test_simple_cascade_still_raises_for_other_workers(self, bypass_first, pages):
+        from javdb.spider.fetch.fetch_engine import LoginRequired
+
+        with pytest.raises(LoginRequired):
+            self._run_simple(False, bypass_first, [None, self.LOGIN_HTML][-pages:])
+
+    def test_simple_cascade_direct_wall_is_a_stale_session(self):
+        from javdb.spider.fetch.fetch_engine import LoginRequired
+
+        with pytest.raises(LoginRequired):
+            self._run_simple(True, False, [self.LOGIN_HTML])
 
     def test_other_workers_still_raise_login_required(self):
         import pytest

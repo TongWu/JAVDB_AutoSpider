@@ -342,6 +342,7 @@ custom-URL scraping (e.g. actor pages, user watchlists).
 | `JAVDB_USERNAME` | `str` | `''` | JavDB email or username. |
 | `JAVDB_PASSWORD` | `str` | `''` | JavDB password. |
 | `JAVDB_SESSION_COOKIE` | `str` | `''` | JavDB `_jdb_session` cookie value. Can be set manually from browser DevTools (*Application > Cookies*) or auto-updated by the login script. |
+| `SHARE_LOGIN_SESSION` | `bool` | `True` | Parallel detail workers all send the login session's cookie on direct detail-page requests. `False`: only the worker that owns the login does. On GitHub Actions, set the repository variable of the same name. See [JavDB Login](javdb-login.md#sharing-the-session-across-proxies). |
 
 ### GPT-Based Captcha Solving
 

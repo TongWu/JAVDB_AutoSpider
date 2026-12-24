@@ -107,6 +107,10 @@ LOGIN_PROXY_NAME = (
     _raw_login_proxy_name.strip() if isinstance(_raw_login_proxy_name, str) and _raw_login_proxy_name.strip() else None
 )
 
+# Every parallel detail worker sends the login session's cookie, not only the
+# worker that owns the login.
+SHARE_LOGIN_SESSION = cfg('SHARE_LOGIN_SESSION', True)
+
 # Login retry policy
 LOGIN_ATTEMPTS_PER_PROXY_LIMIT = cfg('LOGIN_ATTEMPTS_PER_PROXY_LIMIT', 6)
 LOGIN_MAX_FAILURES_BEFORE_PROXY_SWITCH = cfg('LOGIN_MAX_FAILURES_BEFORE_PROXY_SWITCH', 3)

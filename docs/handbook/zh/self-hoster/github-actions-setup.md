@@ -181,6 +181,7 @@ GitHub Actions 部署提供：
 | `CF_BYPASS_VIA_PROXY` | `False` | 经由各自的 proxy 隧道转发到 `127.0.0.1:{port}` 来访问绕过服务 |
 | `CF_BYPASS_PORT_MAP_JSON` | `{}` | 按 proxy 覆盖端口的 JSON，例如 `{"10.0.0.5": 9001}`。目前没有任何工作流设置它 |
 | `LOGIN_PROXY_NAME` | （空） | 设置：只允许该代理登录（硬绑定）。留空：自动选择（[ADR-063](../../../design/ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.zh.md)） |
+| `SHARE_LOGIN_SESSION` | `True` | 所有并行详情页 worker 都发送登录会话的 cookie。`False`：只有持有登录的 worker 发送。见 [JavDB 登录](javdb-login.md#在多个代理间共享会话) |
 
 ### Proxy Coordinator Variables
 

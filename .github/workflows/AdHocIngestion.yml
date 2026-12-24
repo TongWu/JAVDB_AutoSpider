@@ -290,6 +290,7 @@ jobs:
           VAR_PROXY_QBITTORRENT_ENABLED: ${{ (inputs.proxy_qbittorrent || inputs.proxy_uploader) && 'true' || 'false' }}
           VAR_PROXY_PIKPAK_ENABLED: ${{ inputs.proxy_pikpak && 'true' || 'false' }}
           VAR_LOGIN_PROXY_NAME: ${{ vars.LOGIN_PROXY_NAME || '' }}
+          VAR_SHARE_LOGIN_SESSION: ${{ vars.SHARE_LOGIN_SESSION || 'True' }}
           VAR_CF_BYPASS_SERVICE_PORT: ${{ vars.CF_BYPASS_SERVICE_PORT || '8000' }}
           VAR_CF_BYPASS_ENABLED: ${{ vars.CF_BYPASS_ENABLED || 'True' }}
           # BFR-024: every proxy's bypass service binds to loopback only

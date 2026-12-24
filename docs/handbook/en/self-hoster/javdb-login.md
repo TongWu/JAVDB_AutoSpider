@@ -209,6 +209,25 @@ Leave it empty for automatic selection
 - The Worker must be deployed first; against an older Worker the spider still
   works but never learns about blocks.
 
+### Sharing the session across proxies
+
+With `SHARE_LOGIN_SESSION = True` (the default), every parallel detail worker
+sends the current login session's cookie, so all of them get logged-in detail
+pages.
+
+- Only direct detail-page requests carry it. Index pages and the CF bypass
+  service are unchanged.
+- Logging in is unchanged: only the login proxy logs in. A login wall seen by
+  another worker is still handed to the worker that owns the login, which alone
+  can declare the session stale.
+- After a re-login, the other workers use the new cookie from their next request.
+- One session was tested across 14 proxies at the daily pace on 2026-12-24. All
+  402 requests came back logged in. Sharing over several days is not proven yet.
+
+If sessions start expiring much sooner, or bans and challenges rise, turn it off:
+set the repository variable `SHARE_LOGIN_SESSION` to `False` (GitHub Actions), or
+`SHARE_LOGIN_SESSION = False` in `config.py`. The next run picks it up.
+
 ## Manual Cookie Extraction
 
 If auto login fails, extract the cookie manually:

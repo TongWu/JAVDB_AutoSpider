@@ -233,6 +233,10 @@ PROXY_COORDINATOR_TOKEN = ''
 # process, and one alert email when every proxy is blocked (not sent on a dry
 # run or once the run's login budget is spent).
 LOGIN_PROXY_NAME = ''
+# Parallel detail workers all send the login session's cookie on direct requests,
+# so every worker gets logged-in detail pages (needed for ed2k links). Logging in
+# is unaffected. False: only the worker that owns the login sends it.
+SHARE_LOGIN_SESSION = True
 
 # MovieClaim per-day mutex activation (P1-B / P2-E auto-toggle).
 # Three-state semantics; case-insensitive, leading/trailing whitespace ignored:

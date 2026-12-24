@@ -306,6 +306,7 @@ PROXY_POOL = [
 | `JAVDB_USERNAME` | `str` | `''` | JavDB 邮箱或用户名。 |
 | `JAVDB_PASSWORD` | `str` | `''` | JavDB 密码。 |
 | `JAVDB_SESSION_COOKIE` | `str` | `''` | JavDB `_jdb_session` cookie 值。可从浏览器开发者工具（*Application > Cookies*）手动设置，或由登录脚本自动更新。 |
+| `SHARE_LOGIN_SESSION` | `bool` | `True` | 所有并行详情页 worker 在直连详情页时都发送登录会话的 cookie。`False`：只有持有登录的 worker 发送。在 GitHub Actions 上设置同名的仓库变量即可。见 [JavDB 登录](javdb-login.md#在多个代理间共享会话)。 |
 
 ### 基于 GPT 的验证码识别
 

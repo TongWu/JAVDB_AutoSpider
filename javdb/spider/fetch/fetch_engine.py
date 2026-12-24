@@ -589,6 +589,7 @@ class _EngineWorker(threading.Thread):
         completed_entries: Optional[set] = None,
         completed_lock: Optional[threading.Lock] = None,
         runtime=None,
+        share_login_session: bool = False,
     ):
         super().__init__(
             daemon=True,
@@ -616,6 +617,7 @@ class _EngineWorker(threading.Thread):
         self.login_queue = login_queue
         self.total_workers = total_workers
         self.use_cookie = use_cookie
+        self._share_login_session = share_login_session
         self._process_fn = process_fn
         self.all_workers = all_workers
         self._coordinator = coordinator
@@ -773,9 +775,16 @@ class _EngineWorker(threading.Thread):
     # -- fetch helpers -------------------------------------------------------
 
     def _fetch_html(self, url: str, use_cf: bool) -> Optional[str]:
+        # The bypass service cannot carry a cookie, so only direct requests share it.
+        shared_cookie = None if use_cf else self._shared_session_cookie(url)
         return self._handler.get_page(
             url,
-            use_cookie=self.use_cookie or self._holds_login_session(),
+            use_cookie=(
+                self.use_cookie
+                or self._holds_login_session()
+                or bool(shared_cookie)
+            ),
+            session_cookie=shared_cookie,
             use_proxy=True,
             module_name='spider',
             max_retries=1,
@@ -786,6 +795,24 @@ class _EngineWorker(threading.Thread):
         # The logged-in worker must send its cookie explicitly: one adopted from
         # the DO never passed through this worker's cookie jar (BFR-053).
         return self._coordinator.logged_in_worker_id == self.worker_id
+
+    def _shared_session_cookie(self, url: str) -> Optional[str]:
+        """The logged-in worker's current cookie, or None when there is none to share.
+
+        Read per request, so a re-login reaches every worker. Never stored on this
+        worker: the coordinator writes its handler config when it becomes the owner.
+        """
+        owner_id = self._coordinator.logged_in_worker_id
+        if not self._share_login_session or owner_id == self.worker_id:
+            return None
+        # Detail links come from page HTML and may name another host.
+        if not url.startswith(BASE_URL.rstrip('/') + '/'):
+            return None
+        owner = next((w for w in self.all_workers if w.worker_id == owner_id), None)
+        cookie = owner._handler.config.javdb_session_cookie if owner else None
+        if not cookie or cookie in self._coordinator.unshared_cookies:
+            return None
+        return cookie
 
     def _should_shortcircuit_cf(self) -> bool:
         if self._runtime is not None:
@@ -1479,6 +1506,7 @@ class ParallelFetchBackend(FetchBackend):
         process_fn: ProcessFn,
         *,
         use_cookie: bool = False,
+        share_login_session: bool = False,
         stop_event: Optional[threading.Event] = None,
         sleep_min: Optional[float] = None,
         sleep_max: Optional[float] = None,
@@ -1490,6 +1518,7 @@ class ParallelFetchBackend(FetchBackend):
     ):
         self._process_fn = process_fn
         self._use_cookie = use_cookie
+        self._share_login_session = share_login_session
         self._per_worker_task_limit = max(0, int(per_worker_task_limit))
         self._task_timeout = max(0.0, float(task_timeout))
         self._runtime = runtime or state.get_active_runtime()
@@ -1643,6 +1672,7 @@ class ParallelFetchBackend(FetchBackend):
                 completed_entries=self._completed_entries,
                 completed_lock=self._completed_lock,
                 runtime=self._runtime,
+                share_login_session=self._share_login_session,
             )
             self._workers.append(w)
 
@@ -2093,7 +2123,9 @@ class ParallelFetchBackend(FetchBackend):
             # Bypass-first: sticky window, or a live site-wide challenge
             if worker._should_prefer_bypass():
                 html = ctx.fetch_html(task.url, use_cf=True)
-                if html:
+                # Same rule as WorkerContext.fetch: a bypass login wall says nothing
+                # about the logged-in worker's session, so retry direct (BFR-053).
+                if html and not (is_login_page(html) and worker._holds_login_session()):
                     if is_login_page(html):
                         raise LoginRequired()
                     data = parse_fn(html, task)
@@ -2177,6 +2209,8 @@ class ParallelFetchBackend(FetchBackend):
             html = ctx.fetch_html(task.url, use_cf=True)
             if html:
                 if is_login_page(html):
+                    if worker._holds_login_session():
+                        return None  # bypass carries no cookie; not a stale session
                     raise LoginRequired()
                 data = parse_fn(html, task)
                 if data is not None:
