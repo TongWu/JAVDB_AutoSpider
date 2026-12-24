@@ -62,6 +62,11 @@ def get_uncensored_priority(cat: str) -> int:
     return UNCENSORED_SENSOR_PRIORITY.get(cat, 0)
 
 
+# Appended to AcquisitionOutcome.category for an LTX torrent, so that its
+# completion never reads as the ordinary replacement a GDrive purge waits for.
+LTX_CATEGORY_SUFFIX = '_ltx'
+
+
 # ── Dict key normalizers ────────────────────────────────────────────────
 
 def get_video_code(data: dict, default: str = "") -> str:

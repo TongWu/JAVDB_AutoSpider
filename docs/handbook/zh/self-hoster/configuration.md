@@ -383,7 +383,7 @@ ADR-026 新增了一个只读运维诊断助手，用于失败的 ingestion run 
 |---|---|---|---|
 | `IGNORE_RELEASE_DATE_FILTER` | `bool` | `False` | 为 `True` 时，解析所有带字幕标签的条目，不受发布日期限制。为 `False` 时，仅解析同时具有字幕标签和今天/昨天发布标签的条目。也可通过 CLI 标志 `--ignore-release-date` 设置。 |
 | `INCLUDE_DOWNLOADED_IN_REPORT` | `bool` | `False` | 为 `True` 时，即使影片的所有种子分类已下载（标记为 `[DOWNLOADED PREVIOUSLY]`），仍将其包含在报告中。为 `False` 时，跳过已全部下载的影片。 |
-| `ENABLE_REDOWNLOAD` | `bool` | `False` | 启用洗版模式。启用后，爬虫会检查同分类种子是否显著大于之前下载的版本，并触发重新下载。 |
+| `ENABLE_REDOWNLOAD` | `bool` | `False` | 启用洗版模式。启用后，爬虫会检查同分类种子是否显著大于之前下载的版本，并触发重新下载。普通破解种子遇到 LTX 版本时也会升级，不比较体积。 |
 | `REDOWNLOAD_SIZE_THRESHOLD` | `float` | `0.30` | 洗版的大小增长阈值。`0.30` 表示新种子必须至少比现有种子大 30% 才能触发洗版。仅在 `ENABLE_REDOWNLOAD = True` 时生效。 |
 
 ---

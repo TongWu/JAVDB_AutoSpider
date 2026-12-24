@@ -377,6 +377,14 @@ class AcquisitionOutcomeRepo:
         ):
             raise RuntimeError(f"completion revoke for {qb_hash} did not land")
 
+    def has_category(self, video_code: str, category: str) -> bool:
+        """True when a *category* torrent for *video_code* was ever queued."""
+        return self._read(
+            "SELECT 1 FROM AcquisitionOutcome "
+            "WHERE UPPER(video_code) = UPPER(?) AND category = ? LIMIT 1",
+            [video_code, category],
+        ).fetchone() is not None
+
     def has_completed_since(self, video_code: str, category: str, since: str) -> bool:
         """True when a *category* torrent for *video_code* queued at or after *since* has completed.
 

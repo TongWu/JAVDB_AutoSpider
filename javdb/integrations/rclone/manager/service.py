@@ -1287,6 +1287,9 @@ def _replacement_accepted(
     can still stall forever). A later completed 中字 torrent of the same
     family, or a superseding copy already on GDrive, also counts, so a record
     whose own replacement never arrives is not stuck.
+    An LTX torrent is recorded under its own category, so its completion never
+    counts, and a landed copy that may be that LTX does not either: its footage
+    is AI-generated, so dropping the previous copy stays a manual decision.
     Unknown categories or detect times are held rather than guessed.
     An inventory record (no replacement torrent) needs a live keeper instead,
     looked up in *keeper_factory* (defaults to *inventory_factory*).
@@ -1318,7 +1321,14 @@ def _replacement_accepted(
     repo = repo_factory()
     if any(repo.has_completed_since(video_code, c, since_str) for c in dict.fromkeys(candidates)):
         return True
-    return _landed_replacement(row, inventory_factory(), excluded_paths, landed_out)
+    if not _landed_replacement(row, inventory_factory(), excluded_paths, landed_out):
+        return False
+    from javdb.spider.contracts import LTX_CATEGORY_SUFFIX, is_uncensored_category
+    sensor = row.get('ExistingSensor', row.get('existing_sensor')) or ''
+    return not (is_uncensored_category(sensor) and any(
+        repo.has_category(video_code, c + LTX_CATEGORY_SUFFIX)
+        for c in ('hacked_subtitle', 'hacked_no_subtitle')
+    ))
 
 
 class _NoCompletions:
@@ -1327,6 +1337,10 @@ class _NoCompletions:
     @staticmethod
     def has_completed_since(video_code, category, since) -> bool:
         return False
+
+    @staticmethod
+    def has_category(video_code, category) -> bool:
+        return True  # the unwritten row may be the LTX one
 
 
 _NO_COMPLETIONS = _NoCompletions()
@@ -1378,7 +1392,7 @@ def _filter_accepted_replacements(
 
     # A 'queued' write the uploader handed off still has to reset an older
     # completion of a re-queued hash (BFR-052); until it lands, no completion
-    # releases a purge (a confirmed landed copy still does). A dry run only
+    # releases a purge (a confirmed landed 有码 copy still does). A dry run only
     # looks for pending files: it writes nothing.
     if 'outcomes_trusted' not in inventory_cache:
         inventory_cache['outcomes_trusted'] = (

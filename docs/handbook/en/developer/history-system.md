@@ -73,6 +73,13 @@ The system follows a strict preference hierarchy within each category:
 
 **Pick within a category:** when several magnets fall into the same category, the best quality wins: highest resolution first (8K > 4K > 2K > 1080p > 720p, the higher of what the tags and the file name indicate), then the largest size, then the newest upload date as a tie-break. A name with any hacked marker (`-U`, `-UC`, `.无码破解`, …) is never counted as `subtitle`/`no_subtitle`, even when it carries a 字幕 tag.
 
+**LTX releases:** LTX is an AI-regenerated 无码破解 (JavDB movie tag `LTX破解`). It has no category of its own:
+
+- Any name with a standalone `LTX` is hacked. So are `<code>.restored`, `<code>-uncensored` and `[无码破解]` names. Without a `-UC` style marker, the 字幕 tag decides between `hacked_subtitle` and `hacked_no_subtitle`.
+- Inside a hacked category LTX is picked before the resolution and size comparison. An LTX row that shows no size gets no preference.
+- Subtitles still come first: an ordinary `hacked_subtitle` beats an LTX without subtitles.
+- `ed2k://` rows are still ignored, including LTX ones.
+
 ---
 
 ## Release Date Filtering
@@ -202,6 +209,12 @@ When updating existing records, new torrent types are merged with existing ones:
 ## Re-Download (Torrent Upgrade) Mode
 
 When enabled, the spider checks if a same-category torrent is significantly larger than the previously downloaded one and triggers a re-download.
+
+In the hacked categories LTX outranks size:
+
+- An ordinary hacked torrent in history is upgraded to an LTX one whatever the sizes. The old copy is recognised by the `dn=` name in its stored magnet.
+- An LTX torrent is never replaced by an ordinary one, however large.
+- LTX never gets an old GDrive folder deleted: the spider queues none for it, and an LTX download never releases a folder already queued by an earlier upgrade (only an ordinary torrent completing does). Delete such folders yourself. In `AcquisitionOutcome` an LTX torrent carries the category suffix `_ltx`, e.g. `hacked_subtitle_ltx`. The weekly folder dedup does not know about LTX and still applies its own rules.
 
 ### Configuration
 

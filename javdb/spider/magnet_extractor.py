@@ -16,12 +16,14 @@ from javdb.parsing.magnet_categorize import (
     categorize as extract_magnets,
     collect_runner_ups,
     infer_resolution,
+    is_ltx_name,
 )
 
 __all__ = [
     'extract_magnets',
     'collect_runner_ups',
     'infer_resolution',
+    'is_ltx_name',
     '_parse_size',
     '_sort_key',
     '_python_extract_magnets',

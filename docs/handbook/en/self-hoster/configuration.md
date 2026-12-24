@@ -429,7 +429,7 @@ Controls which movies are included in reports and whether re-download (re-acquir
 |---|---|---|---|
 | `IGNORE_RELEASE_DATE_FILTER` | `bool` | `False` | When `True`, parse all entries with subtitle tags regardless of release date. When `False`, only parse entries that have both subtitle tags AND today/yesterday release tags. Can also be set via CLI flag `--ignore-release-date`. |
 | `INCLUDE_DOWNLOADED_IN_REPORT` | `bool` | `False` | When `True`, include movies in the report even if all torrent categories are already downloaded (marked with `[DOWNLOADED PREVIOUSLY]`). When `False`, skip fully-downloaded movies. |
-| `ENABLE_REDOWNLOAD` | `bool` | `False` | Enable re-download mode (acquiring a higher-quality release of an already-downloaded movie, `洗版`). When enabled, the spider checks if a same-category torrent is significantly larger than the previously downloaded one and triggers a re-download. |
+| `ENABLE_REDOWNLOAD` | `bool` | `False` | Enable re-download mode (acquiring a higher-quality release of an already-downloaded movie, `洗版`). When enabled, the spider checks if a same-category torrent is significantly larger than the previously downloaded one and triggers a re-download. An ordinary hacked torrent is also upgraded to an LTX one, whatever the sizes. |
 | `REDOWNLOAD_SIZE_THRESHOLD` | `float` | `0.30` | Size increase threshold for re-download. `0.30` means a new torrent must be at least 30% larger than the existing one to trigger a re-download. Only applies when `ENABLE_REDOWNLOAD = True`. |
 
 ---

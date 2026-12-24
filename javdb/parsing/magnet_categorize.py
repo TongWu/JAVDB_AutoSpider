@@ -20,11 +20,14 @@ __all__ = [
     'categorize',
     'collect_runner_ups',
     'infer_resolution',
+    'is_ltx_name',
     '_parse_size',
     '_sort_key',
     '_python_categorize',
     'RUST_MAGNET_AVAILABLE',
 ]
+
+import re
 
 from javdb.infra.logging import get_logger
 
@@ -114,12 +117,50 @@ def _parse_size(size_str):
 
 
 def _sort_key(m):
-    """Best-quality-first key (sort with reverse=True): resolution, then size,
-    then the newest upload date as the final tie-break."""
+    """Best-quality-first key (sort with reverse=True): LTX first, then
+    resolution, then size, then the newest upload date as the final tie-break.
+    An LTX row without a size is an unverified upload and gets no preference."""
+    size = _parse_size(m.get('size', ''))
     return (
+        size > 0 and is_ltx_name(m.get('name', '')),
         infer_resolution(m.get('name', ''), m.get('tags', [])) or 0,
-        _parse_size(m.get('size', '')),
+        size,
         m.get('timestamp', ''),
+    )
+
+
+# Hacked naming, matched on the torrent name.
+_HACKED_SUBTITLE_PATTERNS = ('-UC', '-CU', '-C.无码破解', '-U-C', '-C-U')
+_HACKED_NO_SUBTITLE_PATTERNS = ('-U', '.无码破解')
+_LTX_RE = re.compile(r'(?:^|[^a-z])ltx(?:[^a-z]|$)', re.IGNORECASE)
+# The leading digit (end of the video code) keeps titles like "Faith.Restored" out.
+_RESTORED_RE = re.compile(r'[0-9](?:[._-]restored|-uncensored)|\[无码破解\]', re.IGNORECASE)
+
+
+def is_ltx_name(name):
+    """True for an LTX release: AI-regenerated 无码破解, preferred over the ordinary one."""
+    return bool(_LTX_RE.search(name or ''))
+
+
+def _has_subtitle_tag(m):
+    return any('字幕' in tag or 'Subtitle' in tag for tag in m['tags'])
+
+
+def _is_hacked_subtitle(m):
+    name = m['name']
+    if any(p in name for p in _HACKED_SUBTITLE_PATTERNS):
+        return True
+    # LTX / restored / [无码破解] names carry no -UC style marker, so the tag decides.
+    return _has_subtitle_tag(m) and bool(is_ltx_name(name) or _RESTORED_RE.search(name))
+
+
+def _is_hacked(m):
+    name = m['name']
+    return (
+        _is_hacked_subtitle(m)
+        or any(p in name for p in _HACKED_NO_SUBTITLE_PATTERNS)
+        or is_ltx_name(name)
+        or bool(_RESTORED_RE.search(name))
     )
 
 
@@ -128,10 +169,7 @@ def _is_youma_subtitle(m):
 
     Excluding only '.无码破解' let e.g. 'ABC-123-UC.torrent' with a 字幕 tag
     count as 有码中字 as well as 无码破解中字."""
-    return (
-        any('字幕' in tag or 'Subtitle' in tag for tag in m['tags'])
-        and not any(p in m['name'] for p in _HACKED_PATTERNS_ALL)
-    )
+    return _has_subtitle_tag(m) and not _is_hacked(m)
 
 
 # ADR-024 IMP-10: the four production categories, in a stable order.
@@ -141,10 +179,6 @@ _QUALITY_CATEGORIES = (
     "subtitle",
     "no_subtitle",
 )
-
-# Hacked-content name patterns (mirrors _python_categorize exactly).
-_HACKED_SUBTITLE_PATTERNS = ('-UC', '-CU', '-C.无码破解', '-U-C', '-C-U')
-_HACKED_PATTERNS_ALL = ('-UC', '-CU', '-C.无码破解', '-U-C', '-C-U', '-U', '.无码破解')
 
 
 def _bucket_magnets(magnets, index=None):
@@ -157,11 +191,8 @@ def _bucket_magnets(magnets, index=None):
     consumers, guaranteeing runner-ups are categorised exactly as production
     would categorise them.
 
-    Predicates mirror ``_python_categorize`` verbatim:
-    - subtitle: has 字幕/Subtitle tag AND no hacked pattern in name
-    - hacked_subtitle: name contains any of -UC/-CU/-C.无码破解/-U-C/-C-U
-    - hacked_no_subtitle: name contains -U or .无码破解 (but not hacked_subtitle)
-    - no_subtitle: not subtitle and not any hacked pattern
+    Predicates are shared with ``_python_categorize``: ``_is_hacked_subtitle``,
+    ``_is_hacked`` and ``_is_youma_subtitle``.
     Every bucket is ordered best quality first (``_sort_key``).
     """
     # --- subtitle (mirrors _python_categorize) ---
@@ -172,19 +203,15 @@ def _bucket_magnets(magnets, index=None):
     hacked_subtitle = []
     hacked_no_subtitle = []
     for m in magnets:
-        name = m['name']
-        if any(p in name for p in _HACKED_SUBTITLE_PATTERNS):
+        if _is_hacked_subtitle(m):
             hacked_subtitle.append(m)
-        elif '-U' in name or '.无码破解' in name:
+        elif _is_hacked(m):
             hacked_no_subtitle.append(m)
     hacked_subtitle.sort(key=_sort_key, reverse=True)
     hacked_no_subtitle.sort(key=_sort_key, reverse=True)
 
     # --- no_subtitle (mirrors _python_categorize) ---
-    no_subtitle = [
-        m for m in magnets
-        if not _is_youma_subtitle(m) and not any(p in m['name'] for p in _HACKED_PATTERNS_ALL)
-    ]
+    no_subtitle = [m for m in magnets if not _is_youma_subtitle(m) and not _is_hacked(m)]
     no_subtitle.sort(key=_sort_key, reverse=True)
 
     return {
@@ -255,10 +282,9 @@ def _python_categorize(magnets, index=None):
     hacked_subtitle_magnets = []
     hacked_no_subtitle_magnets = []
     for m in magnets:
-        name = m['name']
-        if any(p in name for p in ('-UC', '-CU', '-C.无码破解', '-U-C', '-C-U')):
+        if _is_hacked_subtitle(m):
             hacked_subtitle_magnets.append(m)
-        elif '-U' in name or '.无码破解' in name:
+        elif _is_hacked(m):
             hacked_no_subtitle_magnets.append(m)
 
     if hacked_subtitle_magnets:
@@ -279,10 +305,7 @@ def _python_categorize(magnets, index=None):
         logger.debug(f"{prefix} Found hacked_no_subtitle magnet: {best['name']} (size: {best['size']}, time: {best['timestamp']})")
 
     # --- no_subtitle (best quality first; resolution ranks 4K above 1080p) ---
-    no_subtitle_magnets = [
-        m for m in magnets
-        if not _is_youma_subtitle(m) and not any(p in m['name'] for p in _HACKED_PATTERNS_ALL)
-    ]
+    no_subtitle_magnets = [m for m in magnets if not _is_youma_subtitle(m) and not _is_hacked(m)]
     if no_subtitle_magnets:
         no_subtitle_magnets.sort(key=_sort_key, reverse=True)
         best = no_subtitle_magnets[0]
