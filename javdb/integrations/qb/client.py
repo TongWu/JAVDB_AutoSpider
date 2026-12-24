@@ -38,6 +38,9 @@ logger = get_logger(__name__)
 # (qBittorrent >= 4.4.0).
 WEBAPI_MIN_FOR_STOP_CONDITION = (2, 8, 3)
 
+# Hashes per GET /torrents/info: ~2 KB of URL, well below the usual 8 KB proxy limit.
+HASHES_PER_LOOKUP = 50
+
 
 def webapi_supports_metadata_only(webapi_version: str) -> bool:
     """True iff the qB Web API version supports stopCondition. Fail-closed."""
@@ -539,17 +542,23 @@ class QBittorrentClient:
         return True
 
     def get_torrents_by_hashes(self, hashes: Iterable[str]) -> list:
-        """Return the info rows for the given hashes (qB v4.1+ ``hashes`` filter)."""
+        """Return the info rows for the given hashes (qB v4.1+ ``hashes`` filter).
+
+        Queried in chunks so the URL stays short enough for a reverse proxy.
+        Any failed chunk raises: callers must never mistake a partial result
+        for a complete one.
+        """
         hash_list = [h for h in hashes if h]
-        if not hash_list:
-            return []
-        resp = self.session.get(
-            f"{self.base_url}/api/v2/torrents/info",
-            params={"hashes": "|".join(hash_list)},
-            **self._request_kwargs(),
-        )
-        resp.raise_for_status()
-        return resp.json()
+        rows: list = []
+        for i in range(0, len(hash_list), HASHES_PER_LOOKUP):
+            resp = self.session.get(
+                f"{self.base_url}/api/v2/torrents/info",
+                params={"hashes": "|".join(hash_list[i:i + HASHES_PER_LOOKUP])},
+                **self._request_kwargs(),
+            )
+            resp.raise_for_status()
+            rows.extend(resp.json())
+        return rows
 
     def stop_torrents(self, hashes: Iterable[str]) -> None:
         """Stop (pause) the given torrents.

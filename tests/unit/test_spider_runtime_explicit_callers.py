@@ -688,6 +688,7 @@ def test_attempt_login_refresh_uses_explicit_runtime_login_state(monkeypatch):
     import sys
     import types
 
+    import javdb.spider.auth  # a faked auth.login in sys.modules skips the parent import
     import javdb.spider.fetch.session as session
     import javdb.spider.runtime.state as state
 
