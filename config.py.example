@@ -597,6 +597,15 @@ PIKPAK_REQUEST_DELAY = 2
 PIKPAK_ROOT_FOLDER = "/Javdb_AutoSpider"
 
 # =============================================================================
+# aMule (ed2k links)
+# =============================================================================
+# REST daemon of aMule 3.1+ (amuleapi), used by apps.cli.amule.*. Must be https://
+# (http:// only for localhost); a trailing /api/v1 is optional. Empty = disabled.
+AMULE_API_URL = ""
+# amuleapi admin password (not the External Connections password).
+AMULE_API_PASSWORD = ""
+
+# =============================================================================
 # Rclone Configuration (for Google Drive inventory and dedup)
 # =============================================================================
 

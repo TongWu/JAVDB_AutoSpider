@@ -444,6 +444,21 @@ qBittorrent 副本删除后，该种子的 `AcquisitionOutcome` 行变为 `offlo
 | `PIKPAK_REQUEST_DELAY` | `int` | `2` | PikPak 离线下载请求之间的延迟（秒），以避免触发频率限制。 |
 | `PIKPAK_ROOT_FOLDER` | `str` | `'/Javdb_AutoSpider'` | PikPak 离线下载的根文件夹。种子存储在 `{PIKPAK_ROOT_FOLDER}/{qB category}` 下，例如 qBittorrent 分类为 "Ad Hoc" 的种子存放在 `/Javdb_AutoSpider/Ad Hoc`。缺失的文件夹会自动创建。可在运行时通过 `--root-folder` 或 GitHub Variable `PIKPAK_ROOT_FOLDER` 覆盖。 |
 
+### aMule
+
+通过 amuleapi（aMule 3.1 起自带的 REST 服务）把 `ed2k://` 链接交给 aMule。
+仅由 [`apps.cli.amule.*`](../developer/cli-reference.md#amule) 使用。
+
+| 变量 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `AMULE_API_URL` | `str` | `''` | amuleapi 的地址，例如 `https://amule.example.com`。末尾的 `/api/v1` 可写可不写。必须是 `https://`，只有 localhost 可用 `http://`。 |
+| `AMULE_API_PASSWORD` | `str` | `''` | amuleapi 的**管理员**密码，不是外部连接（EC）密码。 |
+
+- 请使用 aMule 3.2.0 或更高版本：它修复了远程控制端口的安全问题。
+- amuleapi 没有 TLS。请让它只监听 localhost，并在前面放 HTTPS 反向代理或隧道。
+- 不要把外部连接端口（4712）或 amuleweb（4711）暴露到公网。
+- 提交记录写入 `PikpakHistory`，状态为 `amule_submitted`、`amule_success` 或 `amule_failed`，因此 PikPak 队列页面也会列出它们。
+
 ---
 
 ## 13. Rclone / 去重

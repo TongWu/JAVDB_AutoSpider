@@ -52,6 +52,8 @@ The `config_generator` CLI (`python3 -m apps.cli.ops.config_generator --github-a
 | `GPT_API_KEY` | API key for the GPT captcha solver | `sk-...` |
 | `PIKPAK_EMAIL` | PikPak account email | |
 | `PIKPAK_PASSWORD` | PikPak account password | |
+| `AMULE_API_URL` | amuleapi address, only for `AmuleLink.yml` (optional) | `https://amule.example.com` |
+| `AMULE_API_PASSWORD` | amuleapi admin password, only for `AmuleLink.yml` (optional) | |
 
 ### Optional Secrets (Cloudflare D1 Storage Backend)
 
@@ -377,6 +379,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `StaleSessionCleanup.yml` | Daily cron | Auto-cleanup sessions stuck > 48h |
 | `CFBypassProbe.yml` | Manual dispatch / scoped branch push | Read-only diagnostic sweep over the proxy pool's CloudFlare bypass tier. Inputs: `proxies`, `limit`, `target`, `verbose`, `bench`, `ports`, `runner` |
 | `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass. Inputs: `only`, `delay`, `runner` |
+| `AmuleLink.yml` | Manual dispatch | Show aMule downloads, or send one ed2k link and record it in D1. Inputs: `action` (`status` / `submit`), `video_code`, `link`, `save` |
 | `Migration.yml` | Manual dispatch | Database migration runner |
 | `BackfillTorrentQuality.yml` | Manual dispatch | BFR-052 one-off: re-fetch detail pages to fill TorrentHistory `ResolutionType` / `FileCount` in batches. Dry run unless `dry_run=false` + `confirm_production=I-UNDERSTAND`. Inputs: `after_id`, `limit`, `max_batches`, `since`, `no_proxy` |
 | `TestIngestion.yml` | Push / PR / manual dispatch | Smoke-test the full ingestion path; rollback runs on cleanup |

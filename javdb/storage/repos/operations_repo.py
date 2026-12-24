@@ -381,6 +381,19 @@ class OperationsRepo:
         from javdb.storage.db._db_operations import db_load_pikpak_history
         return db_load_pikpak_history(db_path=self._db_path)
 
+    def latest_pikpak_status(self, torrent_hash: str) -> Optional[str]:
+        """TransferStatus of the newest PikpakHistory row for a hash, any case."""
+        from javdb.storage.db import get_db, OPERATIONS_DB_PATH
+
+        # IN on both spellings keeps idx_pikpak_history_hash usable.
+        with get_db(self._db_path or OPERATIONS_DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT TransferStatus FROM PikpakHistory "
+                "WHERE TorrentHash IN (?, ?) ORDER BY Id DESC LIMIT 1",
+                (torrent_hash.lower(), torrent_hash.upper()),
+            ).fetchone()
+        return row["TransferStatus"] if row else None
+
     def append_pikpak_history(
         self,
         record: Optional[dict] = None,

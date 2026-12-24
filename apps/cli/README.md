@@ -17,6 +17,7 @@ Canonical command-line entry points for JAVDB AutoSpider — all user-facing CLI
 | `db/` | Session lifecycle CLIs — rollback, commit, audit-archive, pending-mode health/alert, stale-session cleanup, D1↔SQLite sync. |
 | `qb/` | qBittorrent integration — torrent uploader and small-file filter. |
 | `pikpak/` | PikPak bridge CLI for transferring older torrents. |
+| `amule/` | Send ed2k links to aMule and show its downloads. |
 | `rclone/` | Rclone-backed cloud-storage tools — manager plus JAV-Sync directory cleanup / rename / NFO rewrite. |
 | `notify/` | Email notification sender (pipeline summary). |
 | `ops/` | Operator tooling — fetch-page debugger, health check, config generator, OpenAPI dump, bake-metric checks, hot-path profiler. |

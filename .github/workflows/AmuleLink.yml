@@ -1,0 +1,92 @@
+name: aMule Link
+
+# Manual access to the operator's aMule through its REST daemon (ADR-064):
+# show the downloads, or send one ed2k link. No ingestion workflow calls aMule.
+# Submissions are recorded in D1 PikpakHistory under amule_* statuses.
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'status lists the downloads; submit sends one ed2k link.'
+        required: true
+        default: 'status'
+        type: choice
+        options:
+          - status
+          - submit
+      video_code:
+        description: 'submit only: video code recorded with the link, e.g. SNIS-170.'
+        required: false
+        type: string
+      link:
+        description: 'submit only: the ed2k://|file|...|/ link.'
+        required: false
+        type: string
+      save:
+        description: 'status only: record finished downloads as amule_success in D1.'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: amule-link
+  cancel-in-progress: false
+
+jobs:
+  amule:
+    name: aMule
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: Production
+    env:
+      TZ: Asia/Singapore
+      STORAGE_BACKEND: d1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Set up Python, venv, dependencies, Rust extension
+        uses: ./.github/actions/setup-python-env
+        with:
+          python-version: '3.11'
+
+      - name: Generate config.py from GitHub Variables and Secrets
+        env:
+          VAR_AMULE_API_URL: ${{ secrets.AMULE_API_URL }}
+          VAR_AMULE_API_PASSWORD: ${{ secrets.AMULE_API_PASSWORD }}
+          VAR_STORAGE_BACKEND: d1
+          VAR_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          VAR_CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          VAR_D1_HISTORY_DB_ID: ${{ secrets.D1_HISTORY_DB_ID }}
+          VAR_D1_REPORTS_DB_ID: ${{ secrets.D1_REPORTS_DB_ID }}
+          VAR_D1_OPERATIONS_DB_ID: ${{ secrets.D1_OPERATIONS_DB_ID }}
+          VAR_LOG_LEVEL: ${{ vars.LOG_LEVEL || 'INFO' }}
+        run: python3 -m apps.cli.ops.config_generator --github-actions --quiet
+
+      - name: Run aMule command
+        env:
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_VIDEO_CODE: ${{ inputs.video_code }}
+          INPUT_LINK: ${{ inputs.link }}
+          INPUT_SAVE: ${{ inputs.save }}
+        run: |
+          set -euo pipefail
+          if [ "$INPUT_ACTION" = "submit" ]; then
+            if [ -z "$INPUT_VIDEO_CODE" ] || [ -z "$INPUT_LINK" ]; then
+              echo "::error::submit needs both video_code and link"
+              exit 1
+            fi
+            python3 -m apps.cli.amule.submit --video-code="$INPUT_VIDEO_CODE" --link="$INPUT_LINK"
+          elif [ "$INPUT_SAVE" = "true" ]; then
+            python3 -m apps.cli.amule.status --save
+          else
+            python3 -m apps.cli.amule.status
+          fi

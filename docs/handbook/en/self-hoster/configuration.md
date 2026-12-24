@@ -503,6 +503,21 @@ migration validation, not for real purges).
 | `PIKPAK_REQUEST_DELAY` | `int` | `2` | Delay in seconds between PikPak offline download requests to avoid rate limiting. |
 | `PIKPAK_ROOT_FOLDER` | `str` | `'/Javdb_AutoSpider'` | Root folder on PikPak for offline downloads. Torrents are stored under `{PIKPAK_ROOT_FOLDER}/{qB category}`, e.g. a torrent in qBittorrent category "Ad Hoc" lands in `/Javdb_AutoSpider/Ad Hoc`. Missing folders are auto-created. Override at runtime via `--root-folder` or the GitHub Variable `PIKPAK_ROOT_FOLDER`. |
 
+### aMule
+
+Sends `ed2k://` links to aMule through amuleapi, the REST daemon of aMule 3.1+.
+Used only by [`apps.cli.amule.*`](../developer/cli-reference.md#amule).
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `AMULE_API_URL` | `str` | `''` | Address of amuleapi, e.g. `https://amule.example.com`. A trailing `/api/v1` is optional. Must be `https://`; `http://` is accepted only for localhost. |
+| `AMULE_API_PASSWORD` | `str` | `''` | amuleapi **admin** password. This is not the External Connections password. |
+
+- Use aMule 3.2.0 or later: it fixes security problems in the remote-control port.
+- amuleapi has no TLS. Keep it on localhost and put an HTTPS reverse proxy or tunnel in front.
+- Do not expose the External Connections port (4712) or amuleweb (4711) to the internet.
+- Submissions are recorded in `PikpakHistory` as `amule_submitted`, `amule_success` or `amule_failed`, so the PikPak queue page lists them too.
+
 ---
 
 ## 13. Rclone / Dedup

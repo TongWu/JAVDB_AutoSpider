@@ -19,6 +19,7 @@ python3 -m apps.cli.<command> [options]
 - [Purge Missing Files](#purge-missing-files) (`apps.cli.qb.purge_missing_files`)
 - [Torrent Quality Evidence](#torrent-quality-evidence) (`apps.cli.qb.quality_evidence`)
 - [PikPak Bridge](#pikpak-bridge) (`apps.cli.pikpak.bridge`)
+- [aMule](#amule) (`apps.cli.amule.submit`, `apps.cli.amule.status`)
 - [Migration CLI](#migration-cli) (`apps.cli.db.migration`)
 - [Login CLI](#login-cli) (`apps.cli.login`)
 - [Rollback CLI](#rollback-cli) (`apps.cli.db.rollback`)
@@ -479,6 +480,48 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 
 - `0`: normal runs, including a run with nothing to process, a dry run, tasks still running on PikPak, and single magnets that PikPak rejected (counted as failed; the torrent stays in qBittorrent and is retried next run). After 3 consecutive `Storage space is not enough` rejections the batch stops: the rest of the torrents are not attempted (no history row, left in qBittorrent for the next run), and the log shows a warning with the PikPak quota.
 - `1`: a systemic failure — PikPak login or token refresh failed, the PikPak offline-task list could not be read, the batch upload hit an unexpected error, `PikpakHistory` could not be read (nothing new is submitted that run), a `PikpakHistory` row could not be written, or the bridge crashed (e.g. the primary qBittorrent login failed). The log ends with `PikPak bridge failed: N error(s)` (or `PikPak bridge failed: unexpected error: ...` for a crash), which marks the pipeline email as FAILED. In `DailyIngestion.yml` / `AdHocIngestion.yml` the step is `continue-on-error`, so the session is still committed. The local `apps.cli.pipeline` also commits the session and logs `PikPak Bridge failed (non-fatal): <reason>` for any bridge failure (non-zero exit, timeout, launch error); that line also marks the email as FAILED.
+
+---
+
+## aMule
+
+**Modules:** `apps.cli.amule.submit`, `apps.cli.amule.status`
+
+Sends `ed2k://` links to aMule and reads their state back. Needs `AMULE_API_URL`
+and `AMULE_API_PASSWORD` ([configuration](../self-hoster/configuration.md#amule)).
+Not part of the daily run. In GitHub Actions, use the manual workflow `AmuleLink.yml`.
+
+```bash
+# Read-only: connection state, free space, downloads
+python3 -m apps.cli.amule.status
+
+# Also record finished downloads as amule_success
+python3 -m apps.cli.amule.status --save
+
+# Send one link; quote it, it contains '|'
+python3 -m apps.cli.amule.submit --video-code SNIS-170 --link 'ed2k://|file|...|/'
+```
+
+| Command | Argument | Description |
+|---------|----------|-------------|
+| `submit` | `--link` | ed2k file link (required) |
+| `submit` | `--video-code` | Video code recorded with the link (required) |
+| `status` | `--save` | Append an `amule_success` row for each submitted file aMule reports as complete |
+| `status` | `--all` | Also list downloads this project did not add; by default only their number is shown |
+
+`submit` prints one result:
+
+| Result | Meaning | Exit code |
+|--------|---------|-----------|
+| `submitted` | aMule accepted the link | `0`, or `1` if its history row was not saved (run it again) |
+| `duplicate` | aMule or PikPak already has it; nothing was sent | `0`, or `1` if its history row was not saved (run it again) |
+| `rejected` | aMule refused the link, or it is not an ed2k file link | `1` |
+| `failed` | Not sent, or the outcome is unknown; safe to run again | `1` |
+
+- `status` shows a submitted file as `missing` when aMule no longer lists it (finished and moved away, or cancelled). It is not sent again.
+- A file already recorded as `amule_success` stays listed as `completed`, even after aMule drops it.
+- `STALLED` marks a submitted file that has received no data for 14 days. It is not set when aMule reports no timestamp. Nothing is paused or deleted.
+- `status` exits `1` when aMule is not configured or cannot be read, or when `--save` is used without database storage.
 
 ---
 

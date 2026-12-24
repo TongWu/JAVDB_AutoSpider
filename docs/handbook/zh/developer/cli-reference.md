@@ -19,6 +19,7 @@ python3 -m apps.cli.<command> [options]
 - [清理丢失文件种子](#清理丢失文件种子)（`apps.cli.qb.purge_missing_files`）
 - [种子质量证据](#种子质量证据)（`apps.cli.qb.quality_evidence`）
 - [PikPak Bridge](#pikpak-bridge)（`apps.cli.pikpak.bridge`）
+- [aMule](#amule)（`apps.cli.amule.submit`、`apps.cli.amule.status`）
 - [Migration CLI](#migration-cli)（`apps.cli.db.migration`）
 - [Login CLI](#login-cli)（`apps.cli.login`）
 - [Rollback CLI](#rollback-cli)（`apps.cli.db.rollback`）
@@ -478,6 +479,48 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 
 - `0`：正常运行，包括没有可处理的种子、dry run、PikPak 任务仍在运行，以及 PikPak 拒绝了单个磁力链接（计为失败；种子留在 qBittorrent 中，下次运行重试）。连续 3 次被拒为 `Storage space is not enough` 时停止本批次：其余种子不再尝试（不写历史记录，留在 qBittorrent 中等下次运行），日志会输出一条警告及 PikPak 配额。
 - `1`：系统性故障——PikPak 登录或 token 刷新失败、无法读取 PikPak 离线任务列表、批量上传遇到意外错误、无法读取 `PikpakHistory`（该次运行不会提交任何新任务）、无法写入 `PikpakHistory` 行，或 bridge 崩溃（例如主 qBittorrent 登录失败）。日志末尾会出现 `PikPak bridge failed: N error(s)`（崩溃时为 `PikPak bridge failed: unexpected error: ...`），使流水线邮件标记为 FAILED。在 `DailyIngestion.yml` / `AdHocIngestion.yml` 中该步骤为 `continue-on-error`，因此 session 仍会被提交。本地 `apps.cli.pipeline` 同样会提交 session，并在 bridge 任何失败（非零退出、超时、启动异常）时记录 `PikPak Bridge failed (non-fatal): <reason>`；这一行同样会使邮件标记为 FAILED。
+
+---
+
+## aMule
+
+**模块：** `apps.cli.amule.submit`、`apps.cli.amule.status`
+
+把 `ed2k://` 链接交给 aMule，并读回下载状态。需要 `AMULE_API_URL` 和
+`AMULE_API_PASSWORD`（见[配置](../self-hoster/configuration.md#amule)）。
+不属于每日任务。在 GitHub Actions 中请使用手动 workflow `AmuleLink.yml`。
+
+```bash
+# 只读：连接状态、剩余空间、下载列表
+python3 -m apps.cli.amule.status
+
+# 同时把已完成的下载记录为 amule_success
+python3 -m apps.cli.amule.status --save
+
+# 提交一条链接；链接含 '|'，必须加引号
+python3 -m apps.cli.amule.submit --video-code SNIS-170 --link 'ed2k://|file|...|/'
+```
+
+| 命令 | 参数 | 说明 |
+|------|------|------|
+| `submit` | `--link` | ed2k 文件链接（必填） |
+| `submit` | `--video-code` | 与链接一起记录的番号（必填） |
+| `status` | `--save` | 对 aMule 报告已完成的每个已提交文件，追加一行 `amule_success` |
+| `status` | `--all` | 同时列出不是本项目添加的下载；默认只显示它们的数量 |
+
+`submit` 会输出一个结果：
+
+| 结果 | 含义 | 退出码 |
+|------|------|--------|
+| `submitted` | aMule 已接受链接 | `0`；如果历史记录没有保存则为 `1`（重新执行即可） |
+| `duplicate` | aMule 或 PikPak 已有该文件，没有发送 | `0`；如果历史记录没有保存则为 `1`（重新执行即可） |
+| `rejected` | aMule 拒绝了链接，或它不是 ed2k 文件链接 | `1` |
+| `failed` | 没有发送，或结果未知；可以安全地重新执行 | `1` |
+
+- 已提交的文件如果 aMule 不再列出（下载完后被移走，或被取消），`status` 会显示 `missing`，不会重新提交。
+- 已记录为 `amule_success` 的文件会一直显示为 `completed`，即使 aMule 已不再列出它。
+- `STALLED` 表示已提交的文件 14 天没有收到数据。aMule 没有报告时间时不会标记。不会暂停或删除任何内容。
+- 未配置 aMule、无法读取，或在未启用数据库存储时使用 `--save`，`status` 以 `1` 退出。
 
 ---
 
