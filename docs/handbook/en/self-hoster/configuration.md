@@ -534,7 +534,7 @@ download" priority inside torrents. For newly added torrents, it waits up to
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `QB_FILE_FILTER_MIN_SIZE_MB` | `int` | `100` | Minimum file size in MB. Files smaller than this threshold are set to "do not download" priority. |
+| `QB_FILE_FILTER_MIN_SIZE_MB` | `int` | `100` | Minimum file size in MB. Files smaller than this threshold are set to "do not download" priority, except external subtitle files. |
 | `QB_FILE_FILTER_LOG_FILE` | `str` | `'logs/qb_file_filter.log'` | Log file path for the file filter script. |
 
 ### Torrent Quality Evidence (ADR-024)

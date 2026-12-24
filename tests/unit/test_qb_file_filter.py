@@ -1070,6 +1070,42 @@ class TestAllSmallTorrentLeftUntouched:
         assert stats['errors'] == 0
 
 
+class TestSubtitlesKept:
+    """External subtitles are tiny but wanted: never filter or delete them."""
+
+    @patch('javdb.integrations.qb.file_filter.service.get_torrent_files')
+    @patch('javdb.integrations.qb.file_filter.service.set_file_priority', return_value=True)
+    @patch('javdb.integrations.qb.file_filter.service.delete_local_file', return_value=(True, 1024))
+    def test_subtitles_survive_filter_and_delete(self, mock_delete, mock_set_priority, mock_get_files):
+        mock_get_files.return_value = [
+            {'name': 'A/movie.mp4', 'size': 2 * 1024 ** 3, 'priority': 1, 'progress': 1.0},
+            {'name': 'A/movie.srt', 'size': 60_000, 'priority': 1, 'progress': 1.0},
+            {'name': 'A/movie.ASS', 'size': 60_000, 'priority': 1, 'progress': 1.0},
+            {'name': 'A/info.nfo', 'size': 1024, 'priority': 1, 'progress': 1.0},
+        ]
+        torrents = [{'hash': 'abc', 'name': 'A', 'added_on': 0, 'save_path': '/downloads'}]
+
+        stats = filter_small_files(MagicMock(), torrents, min_size_mb=50, delete_local_files_flag=True)
+
+        assert mock_set_priority.call_args.args[2] == [3]
+        mock_delete.assert_called_once_with('/downloads/A/info.nfo')
+        assert stats['files_filtered'] == 1
+        assert stats['files_kept'] == 3
+
+    @patch('javdb.integrations.qb.file_filter.service.get_torrent_files')
+    @patch('javdb.integrations.qb.file_filter.service.set_file_priority')
+    def test_subtitle_does_not_let_small_videos_be_deselected(self, mock_set_priority, mock_get_files):
+        mock_get_files.return_value = [
+            {'name': 'clip.mp4', 'size': 40 * 1024 * 1024, 'priority': 1},
+            {'name': 'clip.srt', 'size': 60_000, 'priority': 1},
+        ]
+
+        stats = filter_small_files(MagicMock(), [{'hash': 'abc', 'name': 'Clip', 'added_on': 0}], min_size_mb=50)
+
+        mock_set_priority.assert_not_called()
+        assert stats['files_filtered'] == 0
+
+
 def _cli_options(**kw):
     from javdb.integrations.qb.file_filter.options import QbFileFilterOptions
     base = dict(min_size_mb=50, days=2, categories=['Daily Ingestion'])

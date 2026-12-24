@@ -473,7 +473,7 @@ Google Drive 库存扫描和重复文件清理的设置。
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `QB_FILE_FILTER_MIN_SIZE_MB` | `int` | `100` | 最小文件大小（MB）。小于此阈值的文件将被设为"不下载"优先级。 |
+| `QB_FILE_FILTER_MIN_SIZE_MB` | `int` | `100` | 最小文件大小（MB）。小于此阈值的文件将被设为"不下载"优先级，外置字幕文件除外。 |
 | `QB_FILE_FILTER_LOG_FILE` | `str` | `'logs/qb_file_filter.log'` | 文件过滤器脚本的日志文件路径。 |
 
 ### 种子质量证据 (ADR-024)

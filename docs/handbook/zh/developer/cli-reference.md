@@ -331,6 +331,7 @@ python3 -m apps.cli.qb.uploader --mode adhoc --category "Custom Category"
 
 行为说明：
 
+- 外置字幕文件（`.srt`、`.ass`、`.ssa`、`.sub`、`.idx`、`.vtt`、`.smi`）无论大小始终保留：不会被设为不下载，也不会被 `--delete-local-files` 删除。压缩包（如 `.zip`、`.rar`）内的字幕无法识别。
 - 若某个种子所有需要下载的文件都低于阈值，则保持原样不处理（记录一条 WARNING），种子照常下载。
 - 指定分类时，本次运行还会移除这些分类中已完成的种子（保留文件），并像 PikPak bridge 一样将其 hash 在 AcquisitionOutcome 中记为 `completed`。
 - 无法连接 qBittorrent、登录失败或无法读取种子列表时以 `1` 退出。种子列表为空（没有最近的种子）时以 `0` 退出。

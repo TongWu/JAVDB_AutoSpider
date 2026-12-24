@@ -331,6 +331,7 @@ Filters out small files from recently added torrents in qBittorrent. Sets unwant
 
 Behaviour notes:
 
+- External subtitle files (`.srt`, `.ass`, `.ssa`, `.sub`, `.idx`, `.vtt`, `.smi`) are always kept, whatever their size: never deselected and never deleted by `--delete-local-files`. Subtitles inside archives (e.g. `.zip`, `.rar`) are not recognised.
 - A torrent whose wanted files are all below the threshold is left untouched (a WARNING is logged), so it still downloads.
 - With categories set, the run also removes completed torrents of those categories (files kept) and records their hashes as `completed` in AcquisitionOutcome, like the PikPak bridge.
 - Exit code `1` when qBittorrent is unreachable, login fails, or the torrent list cannot be read. An empty list (nothing recent) exits `0`.
