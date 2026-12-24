@@ -76,7 +76,7 @@ class _FlakyCleanupRepo:
 
     def mark_state(
         self, qb_hash, state, *, completed_at=None, last_seen_at=None,
-        state_changed_at=None, keep_states=(),
+        state_changed_at=None, keep_states=(), queued_by=None,
     ):
         if qb_hash == "h1":
             raise RuntimeError("bad hash")
@@ -87,6 +87,7 @@ class _FlakyCleanupRepo:
             last_seen_at=last_seen_at,
             state_changed_at=state_changed_at,
             keep_states=keep_states,
+            queued_by=queued_by,
         )
 
     def get(self, qb_hash):

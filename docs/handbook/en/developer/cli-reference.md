@@ -433,6 +433,10 @@ python3 -m apps.cli.qb.quality_evidence --force --categories '["Daily Ingestion"
 
 Transfers old torrents from qBittorrent to PikPak cloud storage.
 
+Scans `TORRENT_CATEGORY`, `TORRENT_CATEGORY_ADHOC` and `顶级` on the primary qB, and `TORRENT_CATEGORY_ADHOC` and `顶级` on the adhoc qB when `QB_URL_ADHOC` is configured.
+
+Completed torrents in these categories are removed from qBittorrent regardless of `--days`, including ones added outside this project. Their files are kept and are not transferred to PikPak, but they stop seeding.
+
 ### Arguments
 
 | Argument | Description | Default |

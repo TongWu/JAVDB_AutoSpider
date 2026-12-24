@@ -49,3 +49,32 @@ def test_workflow_fallbacks_match_intent():
     assert not re.search(r"vars\.TORRENT_CATEGORY \|\| '(?!Daily Ingestion')", daily)
     adhoc = _read('.github/workflows/AdHocIngestion.yml')
     assert f"vars.TORRENT_CATEGORY_ADHOC || '{ADHOC}'" in adhoc
+
+
+def test_adhoc_qb_target_selects_instance():
+    adhoc = _read('.github/workflows/AdHocIngestion.yml')
+    for field in ('URL', 'USERNAME', 'PASSWORD'):
+        expr = re.search(rf"VAR_QB_{field}: \$\{{\{{ (.+) \}}\}}", adhoc).group(1)
+        # GitHub's &&/|| return operands like Python's and/or.
+        expr = expr.replace('&&', 'and').replace('||', 'or')
+        expr = re.sub(r"(?:inputs|secrets)\.(\w+)", r"\1", expr)
+
+        def pick(target, category, adhoc_secret='adhoc'):
+            return eval(expr, {
+                'qb_target': target, 'qb_category': category,
+                f'QB_{field}': 'primary', f'QB_{field}_ADHOC': adhoc_secret,
+            })
+
+        assert pick('auto', '顶级') == 'primary'
+        assert pick('auto', '') == 'adhoc'
+        assert pick('auto', '', adhoc_secret='') == 'primary'
+        assert pick('primary', '') == 'primary'
+        assert pick('adhoc', '顶级') == 'adhoc'
+
+
+def test_primary_target_requires_full_credentials():
+    # A missing primary credential would otherwise fall back to the adhoc one.
+    adhoc = _read('.github/workflows/AdHocIngestion.yml')
+    guard = re.search(r"HAS_PRIMARY: \$\{\{ (.+) \}\}", adhoc).group(1)
+    for secret in ('QB_URL', 'QB_USERNAME', 'QB_PASSWORD'):
+        assert f"secrets.{secret} != ''" in guard

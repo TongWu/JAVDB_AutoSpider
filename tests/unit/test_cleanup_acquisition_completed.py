@@ -83,7 +83,7 @@ class _FakeQBClient:
             return []
         if list(categories) == list(pikpak_service.CATEGORIES):
             return [{"hash": "primary-hash", "name": "primary done"}]
-        if list(categories) == [pikpak_service.TORRENT_CATEGORY_ADHOC]:
+        if list(categories) == [pikpak_service.TORRENT_CATEGORY_ADHOC, "顶级"]:
             return [{"hash": "adhoc-hash", "name": "adhoc done"}]
         return []
 
@@ -127,13 +127,21 @@ def test_pikpak_bridge_only_pushes_cleanup_outcomes_when_not_dry_run(
     )
 
     assert result["total_torrents"] == 0
+    assert all(call.pop("observed_at") for call in apply_calls)
     assert apply_calls == expected_calls
 
 
+@pytest.mark.parametrize(
+    "adhoc_category, expected_scan",
+    [("Ad Hoc", ("Ad Hoc", "顶级")), ("顶级", ("顶级",))],
+)
 def test_pikpak_bridge_still_scans_adhoc_when_cleanup_outcome_apply_fails(
     monkeypatch,
     caplog,
+    adhoc_category,
+    expected_scan,
 ):
+    monkeypatch.setattr(pikpak_service, "TORRENT_CATEGORY_ADHOC", adhoc_category)
     scan_requests = []
 
     class RecordingQBClient:
@@ -179,5 +187,33 @@ def test_pikpak_bridge_still_scans_adhoc_when_cleanup_outcome_apply_fails(
         )
 
     assert result["total_torrents"] == 0
-    assert ((pikpak_service.TORRENT_CATEGORY_ADHOC,), "downloading") in scan_requests
+    assert (expected_scan, "downloading") in scan_requests
     assert "Failed to apply adhoc cleanup outcomes" in caplog.text
+
+
+def test_cleanup_receipt_does_not_complete_a_hash_requeued_after_the_scan(repo):
+    """The removed qB entry is older than the re-queue, so its completion must
+    not license a dedup purge for the download that is still running."""
+    for qb_hash, queued_at in (("old", "2026-12-24T11:00:00Z"), ("requeued", "2026-12-24T13:00:00Z")):
+        repo.upsert(AcquisitionOutcomeRecord(
+            qb_hash=qb_hash, href="/v/1", state="queued", queued_at=queued_at,
+        ))
+
+    result = reconcile_service.apply_cleanup_completed(
+        {"hashes": ["old", "requeued"], "observed_at": "2026-12-24T12:00:00Z"}, repo=repo,
+    )
+
+    assert repo.get("old").state == "completed"
+    assert repo.get("requeued").state == "queued"
+    assert repo.get("requeued").completed_at is None
+    assert result.marked_completed == 1
+
+
+@pytest.mark.parametrize("queued_at, observed_at, state", [
+    ("2026-12-24T12:00:00Z", "2026-12-24T12:00:00.500000Z", "completed"),
+    ("2026-12-24T12:00:00.500000Z", "2026-12-24T12:00:00Z", "queued"),
+])
+def test_cleanup_receipt_orders_whole_and_fractional_seconds(repo, queued_at, observed_at, state):
+    repo.upsert(AcquisitionOutcomeRecord(qb_hash="h", href="/v/1", state="queued", queued_at=queued_at))
+    reconcile_service.apply_cleanup_completed({"hashes": ["h"], "observed_at": observed_at}, repo=repo)
+    assert repo.get("h").state == state

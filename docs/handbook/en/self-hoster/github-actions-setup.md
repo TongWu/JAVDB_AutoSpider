@@ -300,7 +300,12 @@ Go to **Actions > JavDB Ad-Hoc Ingestion Pipeline > Run workflow** and fill in:
 - **phase**: `all`, `1` (subtitle only), or `2` (non-subtitle only)
 - **history_filter**: Check history before processing
 - **date_filter**: Filter by release date
-- **qb_category**: Custom qBittorrent category (empty = default "Ad Hoc"; `顶级` uses the daily qB credentials)
+- **qb_category**: Custom qBittorrent category (empty = default "Ad Hoc"; see **qb_target** for how it affects the instance)
+- **qb_target**: Which qBittorrent instance downloads the torrents, independent of the category:
+  - `auto` (default): category `顶级` uses the primary instance (`QB_URL`); anything else uses `QB_URL_ADHOC`, or the primary instance when that is unset
+  - `primary`: always use `QB_URL`; the run fails at setup if `QB_URL`, `QB_USERNAME` or `QB_PASSWORD` is unset
+  - `adhoc`: always use `QB_URL_ADHOC`; the run fails at setup if that secret is unset
+  - After the upload, the file filter works on that instance by category, not only on this run's torrents. For **qb_category** and `顶级`, it skips small files in torrents added in the last two days (and deletes their downloaded parts if the runner can reach them), and removes completed torrents of any age while keeping their files
 
 ### SubscriptionMonitor Workflow
 

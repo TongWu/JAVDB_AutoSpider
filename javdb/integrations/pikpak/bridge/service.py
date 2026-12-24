@@ -699,6 +699,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     torrent_qb_map: dict = {}  # torrent_hash -> set[QBittorrentClient]
     for t in torrents:
         torrent_qb_map.setdefault(t['hash'], set()).add(qb)
+    scanned_copies = [(qb, t) for t in torrents]
 
     # Scan adhoc QB instance if configured
     qb_adhoc = None
@@ -718,7 +719,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             logger.warning(f"Failed to connect to adhoc qBittorrent: {e}")
             logger.warning("Continuing with primary QB only")
         else:
-            adhoc_categories = [TORRENT_CATEGORY_ADHOC]
+            adhoc_categories = list(dict.fromkeys([TORRENT_CATEGORY_ADHOC, "顶级"]))
             try:
                 adhoc_cleanup_stats = remove_completed_torrents_keep_files(
                     qb_adhoc, adhoc_categories, dry_run=dry_run, qb_label="Adhoc QB"
@@ -745,6 +746,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             # primary are *not* re-added to ``torrents`` (to avoid double
             # processing), but their adhoc QB is still tracked so deletion
             # after upload cleans up both copies.
+            scanned_copies += [(qb_adhoc, t) for t in adhoc_torrents]
             existing_hashes = {t['hash'] for t in torrents}
             for t in adhoc_torrents:
                 torrent_qb_map.setdefault(t['hash'], set()).add(qb_adhoc)
@@ -767,6 +769,20 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     expired_hashes = load_expired_pikpak_hashes()
     if expired_hashes:
         logger.info(f"{len(expired_hashes)} hashes had a PikPak task expire; they stay in qBittorrent")
+
+    def _is_re_added(t):
+        """Added to qB after the hash was submitted: not that task's copy."""
+        submitted_at = submitted_tasks.get(t['hash'], (None, None))[1]
+        return submitted_at is not None and datetime.fromtimestamp(t['added_on']) >= submitted_at
+
+    re_added: dict = {}  # torrent_hash -> set[QBittorrentClient]
+    for client, t in scanned_copies:
+        if _is_re_added(t):
+            torrent_qb_map[t['hash']].discard(client)
+            re_added.setdefault(t['hash'], set()).add(client)
+    has_newer_copy = set(re_added)
+    unscanned = set()  # hashes with a newer copy only the lookup found
+    replaced = set()  # hashes whose scanned copy was replaced before the lookup
     # Every instance is asked for every submitted hash: a copy paused on one
     # instance must be resumed too. If any lookup fails, no submitted task may
     # be finalized as 'failed' this run (a paused copy could be left behind).
@@ -780,9 +796,34 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             logger.warning(f"Failed to look up submitted PikPak torrents by hash: {e}")
             continue
         for t in found:
+            if _is_re_added(t):
+                has_newer_copy.add(t['hash'])
+                if client not in re_added.get(t['hash'], ()):
+                    unscanned.add(t['hash'])
+                if client in torrent_qb_map.get(t['hash'], ()):
+                    torrent_qb_map[t['hash']].discard(client)
+                    replaced.add(t['hash'])
+                continue
             if t.get('hash') not in torrent_qb_map:
                 torrents.append(t)
             torrent_qb_map.setdefault(t['hash'], set()).add(client)
+
+    for h in has_newer_copy & torrent_qb_map.keys():
+        if torrent_qb_map[h]:
+            continue
+        if submitted_lookup_failed or h in replaced:
+            # The unchecked instance may still hold the task's paused copy, or
+            # the scan is stale: keep the task and leave the newer copies alone
+            # this run.
+            logger.warning(f"Skipping re-added torrent {h} this run: its qB copies could not be confirmed")
+            torrents = [t for t in torrents if t['hash'] != h]
+        else:
+            # Only newer copies are left: treat them like any new torrent.
+            logger.info(f"Torrent {h} was added again after its PikPak submission; ignoring the old task")
+            torrent_qb_map[h] = re_added[h]
+            if h not in unscanned:
+                has_newer_copy.discard(h)  # this run handles every copy
+            del submitted_tasks[h]
 
     old_torrents = [
         t for t in torrents
@@ -924,8 +965,10 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             # (the D1 CHECK rejects 'offloaded' until its migration is applied);
             # only a failed revoke is systemic. CSV-only mode has no
             # AcquisitionOutcome (nor a DB purge gate), like save_to_pikpak_history.
+            # A newer copy still in qB owns the row now, so leave it alone.
             from javdb.infra.config import use_sqlite
-            if use_sqlite() and not _mark_offloaded(torrent['hash']):
+            if (use_sqlite() and torrent['hash'] not in has_newer_copy
+                    and not _mark_offloaded(torrent['hash'])):
                 errors.append(
                     f"AcquisitionOutcome completion revoke failed for {torrent['name']}"
                 )

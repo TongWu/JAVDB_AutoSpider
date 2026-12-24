@@ -137,14 +137,15 @@ class AcquisitionOutcomeRepo:
         state_changed_at: Optional[str] = None,
         expected_state: Optional[str] = None,
         keep_states: tuple[str, ...] = (),
+        queued_by: Optional[str] = None,
     ) -> bool:
         """Update state in place, inserting a minimal row when qb_hash is new.
 
         With *expected_state*, an existing row is only updated while it is still
         in that state (compare-and-set, see :meth:`upsert`). An existing row in
         one of *keep_states* is left untouched, checked in the same statement so
-        a concurrent writer cannot slip in between. Returns whether a row was
-        written.
+        a concurrent writer cannot slip in between. With *queued_by*, so is a row
+        queued after that time. Returns whether a row was written.
 
         Both timestamps only advance when the state actually changes. The caller
         names a target state, not necessarily a transition: the hourly
@@ -167,6 +168,13 @@ class AcquisitionOutcomeRepo:
                 f"AcquisitionOutcome.state NOT IN ({', '.join('?' * len(keep_states))})"
             )
             guard_values.extend(keep_states)
+        if queued_by is not None:
+            # Without the Z, "…00" sorts before "…00.5" as text.
+            conditions.append(
+                "(AcquisitionOutcome.queued_at IS NULL "
+                "OR rtrim(AcquisitionOutcome.queued_at, 'Z') <= rtrim(?, 'Z'))"
+            )
+            guard_values.append(queued_by)
         where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
         cur = self._conn.execute(
             """

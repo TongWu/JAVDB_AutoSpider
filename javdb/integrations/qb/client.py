@@ -19,6 +19,7 @@ Typical usage:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Callable, Iterable, List, Optional, Tuple
 
 import requests
@@ -613,12 +614,14 @@ def remove_completed_torrents_keep_files(
 
     Returns a small stats dict so callers can log/act on it:
         {"scanned": int, "deleted": int, "hashes": list[str]}
+    plus, when torrents were removed, "observed_at": UTC time just before the scan.
     """
     category_list = list(categories) if categories is not None else []
     if not category_list:
         logger.info(f"{qb_label}: no categories provided — skipping cleanup.")
         return {"scanned": 0, "deleted": 0, "hashes": []}
 
+    observed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     completed = qb_client.get_torrents_multiple_categories(
         category_list, torrent_filter="completed"
     )
@@ -645,7 +648,10 @@ def remove_completed_torrents_keep_files(
         f"{qb_label}: removed {len(hashes)} completed torrent(s) from "
         f"client in categories {category_list} (files kept on disk)."
     )
-    return {"scanned": len(completed), "deleted": len(hashes), "hashes": hashes}
+    return {
+        "scanned": len(completed), "deleted": len(hashes), "hashes": hashes,
+        "observed_at": observed_at,
+    }
 
 
 # ---------------------------------------------------------------------------

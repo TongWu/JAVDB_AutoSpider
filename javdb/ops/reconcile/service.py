@@ -132,6 +132,9 @@ def apply_cleanup_completed(stats: dict, *, repo=None) -> ReconcileResult:
                     last_seen_at=now,
                     state_changed_at=now,
                     keep_states=("offloaded",),
+                    # Re-queued after the qB scan: a newer download of this
+                    # hash is running, the removed entry says nothing about it.
+                    queued_by=stats.get("observed_at"),
                 ):
                     continue
                 result.marked_completed += 1

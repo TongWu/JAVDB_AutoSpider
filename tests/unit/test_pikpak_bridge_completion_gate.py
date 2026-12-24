@@ -787,3 +787,155 @@ def test_csv_only_mode_skips_offloaded_mark(bridge, monkeypatch):
     assert FakeQB.last.deleted == [([HASH], True)]
     assert result["successful_count"] == 1
     assert not result["errors"]
+
+
+# The run was interrupted between the qB delete and the 'success' row, then the
+# same hash was added again: the old PikPak task must not delete the new copy.
+@pytest.mark.parametrize("in_scan", [True, False])
+def test_old_submission_does_not_own_a_re_added_torrent(bridge, monkeypatch, in_scan):
+    re_added = dict(TORRENT, added_on=datetime.now().timestamp())
+    monkeypatch.setattr(
+        FakeQB, "get_torrents_multiple_categories",
+        lambda self, c, torrent_filter="downloading": [dict(re_added)] if in_scan else [],
+    )
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", lambda self, hashes: [dict(re_added)])
+    submitted_at = datetime.now() - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", submitted_at)})
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    qb = FakeQB.last
+    assert (qb.deleted, qb.stopped, qb.started) == ([], [], [])
+    assert bridge.history == []
+    assert FakePikPak.instances_downloads == []  # younger than the --days cutoff
+
+
+# The paused copy on one instance is still finalized; the newer copy that was
+# added to the other instance after the submission is left alone.
+def test_old_submission_finalizes_only_its_own_copy(bridge, monkeypatch):
+    clients = {}
+
+    class TwoQB(FakeQB):
+        def __init__(self, candidates, *a, **k):
+            super().__init__()
+            clients[candidates[0]] = self
+            self.torrent = dict(TORRENT)
+            if candidates == ["http://adhoc"]:
+                self.torrent["added_on"] = datetime.now().timestamp()
+
+        def get_torrents_multiple_categories(self, categories, torrent_filter="downloading"):
+            return [dict(self.torrent)]
+
+        def get_torrents_by_hashes(self, hashes):
+            return [dict(self.torrent)]
+
+    monkeypatch.setattr(svc, "QBittorrentClient", TwoQB)
+    monkeypatch.setattr(svc, "QB_URL_ADHOC", "http://adhoc")
+    monkeypatch.setattr(svc, "qb_base_url_candidates", lambda url=None, **k: [url or "http://qb"])
+    submitted_at = datetime.now() - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", submitted_at)})
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    assert clients["http://qb"].deleted == [([HASH], True)]
+    assert clients["http://adhoc"].deleted == []
+    assert bridge.history == [(HASH, "success", None)]
+    assert bridge.offloaded == []  # the outcome row now tracks the newer copy
+
+
+# The unchecked instance may still hold the paused copy: neither drop the old
+# task nor let it act on the newer copy.
+def test_re_added_torrent_waits_while_another_instance_is_unchecked(bridge, monkeypatch):
+    clients = {}
+
+    class TwoQB(FakeQB):
+        def __init__(self, candidates, *a, **k):
+            super().__init__()
+            clients[candidates[0]] = self
+            self.adhoc = candidates == ["http://adhoc"]
+
+        def get_torrents_multiple_categories(self, categories, torrent_filter="downloading"):
+            return [] if self.adhoc else [dict(TORRENT)]
+
+        def get_torrents_by_hashes(self, hashes):
+            if self.adhoc:
+                raise RuntimeError("qB lookup down")
+            return [dict(TORRENT)]
+
+    monkeypatch.setattr(svc, "QBittorrentClient", TwoQB)
+    monkeypatch.setattr(svc, "QB_URL_ADHOC", "http://adhoc")
+    monkeypatch.setattr(svc, "qb_base_url_candidates", lambda url=None, **k: [url or "http://qb"])
+    submitted_at = datetime.fromtimestamp(TORRENT["added_on"]) - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", submitted_at)})
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    qb = clients["http://qb"]
+    assert (qb.deleted, qb.stopped, qb.started) == ([], [], [])
+    assert FakePikPak.instances_downloads == []
+    assert bridge.history == []
+
+
+# Once the old task is dropped, the newer copy follows the ordinary path: its
+# own finished transfer marks the outcome offloaded.
+def test_re_added_torrent_is_offloaded_by_its_own_task(bridge, monkeypatch):
+    submitted_at = datetime.fromtimestamp(TORRENT["added_on"]) - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-0", submitted_at)})
+    FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
+
+    bridge()
+
+    assert FakeQB.last.deleted == [([HASH], True)]
+    assert bridge.offloaded == [HASH]
+
+
+# The paused copy was replaced between the category scan and the hash lookup.
+# qB reports whole seconds, so an equal timestamp also counts as newer.
+@pytest.mark.parametrize("added_after", [timedelta(0), timedelta(hours=1)])
+def test_copy_replaced_after_the_scan_is_left_alone(bridge, monkeypatch, added_after):
+    submitted_at = (datetime.now() - timedelta(days=1)).replace(microsecond=0)
+    replaced = dict(TORRENT, added_on=(submitted_at + added_after).timestamp())
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", lambda self, hashes: [dict(replaced)])
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", submitted_at)})
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    qb = FakeQB.last
+    assert (qb.deleted, qb.stopped, qb.started) == ([], [], [])
+    assert FakePikPak.instances_downloads == []
+    assert bridge.history == []
+
+
+# A newer copy the category scan does not cover survives the transfer, so the
+# outcome row stays with it.
+def test_re_added_copy_outside_the_scan_keeps_its_outcome(bridge, monkeypatch):
+    clients = {}
+
+    class TwoQB(FakeQB):
+        def __init__(self, candidates, *a, **k):
+            super().__init__()
+            clients[candidates[0]] = self
+            self.adhoc = candidates == ["http://adhoc"]
+
+        def get_torrents_multiple_categories(self, categories, torrent_filter="downloading"):
+            return [] if self.adhoc else [dict(TORRENT)]
+
+        def get_torrents_by_hashes(self, hashes):
+            return [dict(TORRENT)]
+
+    monkeypatch.setattr(svc, "QBittorrentClient", TwoQB)
+    monkeypatch.setattr(svc, "QB_URL_ADHOC", "http://adhoc")
+    monkeypatch.setattr(svc, "qb_base_url_candidates", lambda url=None, **k: [url or "http://qb"])
+    submitted_at = datetime.fromtimestamp(TORRENT["added_on"]) - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-0", submitted_at)})
+    FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
+
+    bridge()
+
+    assert clients["http://qb"].deleted == [([HASH], True)]
+    assert clients["http://adhoc"].deleted == []
+    assert bridge.offloaded == []

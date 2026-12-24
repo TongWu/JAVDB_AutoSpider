@@ -196,6 +196,7 @@ class TestRemoveCompletedTorrentsKeepFiles:
         mock_client.delete_torrents.assert_called_once_with(
             ['h1', 'h2'], delete_files=False
         )
+        assert result.pop('observed_at')
         assert result == {
             'scanned': 2,
             'deleted': 2,

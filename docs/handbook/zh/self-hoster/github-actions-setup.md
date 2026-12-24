@@ -298,7 +298,12 @@ GitHub 对**每个并发组只保留一个排队中的运行**；新排队的运
 - **phase**：`all`、`1`（仅字幕）或 `2`（仅非字幕）
 - **history_filter**：处理前检查历史记录
 - **date_filter**：按发布日期过滤
-- **qb_category**：自定义 qBittorrent 分类（空 = 默认 "Ad Hoc"；`顶级` 使用每日 qB 凭据）
+- **qb_category**：自定义 qBittorrent 分类（空 = 默认 "Ad Hoc"；对实例选择的影响见 **qb_target**）
+- **qb_target**：由哪个 qBittorrent 实例下载，与分类互相独立：
+  - `auto`（默认）：分类为 `顶级` 时使用主实例（`QB_URL`）；其他分类使用 `QB_URL_ADHOC`，未设置时使用主实例
+  - `primary`：始终使用 `QB_URL`；`QB_URL`、`QB_USERNAME` 或 `QB_PASSWORD` 未设置时，运行会在 setup 阶段失败
+  - `adhoc`：始终使用 `QB_URL_ADHOC`；未设置该 secret 时，运行会在 setup 阶段失败
+  - 上传完成后，文件过滤会在该实例上按分类处理，不限于本次运行的种子。对 **qb_category** 和 `顶级` 分类：跳过最近两天内添加的种子中的小文件（运行器能访问时，还会删除已下载的部分）；移除所有已完成的种子（不限添加时间），但保留文件
 
 ### SubscriptionMonitor 工作流
 

@@ -86,6 +86,15 @@ on:
         required: false
         default: ''
         type: string
+      qb_target:
+        description: 'qBittorrent instance: auto (顶级 → primary, otherwise adhoc if configured), primary, or adhoc'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - 'auto'
+          - 'primary'
+          - 'adhoc'
       enable_rclone_filter:
         description: 'Enable rclone inventory filter (skip entries already in rclone inventory with 中字)'
         required: false
@@ -216,6 +225,23 @@ jobs:
           echo "Current branch: $CURRENT_BRANCH"
           echo "branch=$CURRENT_BRANCH" >> $GITHUB_OUTPUT
 
+      # The credential expressions below fall back to the other instance when a
+      # secret is empty; an explicit choice must fail instead of misrouting.
+      - name: Validate qBittorrent target
+        env:
+          QB_TARGET: ${{ inputs.qb_target }}
+          HAS_PRIMARY: ${{ secrets.QB_URL != '' && secrets.QB_USERNAME != '' && secrets.QB_PASSWORD != '' }}
+          HAS_ADHOC: ${{ secrets.QB_URL_ADHOC != '' }}
+        run: |
+          if [ "$QB_TARGET" = "primary" ] && [ "$HAS_PRIMARY" != "true" ]; then
+            echo "::error::qb_target=primary requires the QB_URL, QB_USERNAME and QB_PASSWORD secrets."
+            exit 1
+          fi
+          if [ "$QB_TARGET" = "adhoc" ] && [ "$HAS_ADHOC" != "true" ]; then
+            echo "::error::qb_target=adhoc requires the QB_URL_ADHOC secret."
+            exit 1
+          fi
+
       # No setup-python-env here on purpose — see DailyIngestion.yml for the
       # rationale. config_generator is stdlib-only, so the system python3 is
       # enough; the venv + requirements + Rust wheel cost 93s on the fleet for
@@ -224,10 +250,11 @@ jobs:
       - name: Generate config.py from GitHub Variables and Secrets
         env:
           # ============ SECRETS (sensitive: passwords, tokens, IPs) ============
-          # Use Daily/default qB credentials for the "顶级" category; otherwise
-          # prefer dedicated adhoc qB credentials when set.
-          VAR_QB_URL: ${{ inputs.qb_category == '顶级' && secrets.QB_URL || secrets.QB_URL_ADHOC || secrets.QB_URL }}
-          VAR_QB_PASSWORD: ${{ inputs.qb_category == '顶级' && secrets.QB_PASSWORD || secrets.QB_PASSWORD_ADHOC || secrets.QB_PASSWORD }}
+          # qb_target picks the qB instance. 'auto' uses Daily/default qB
+          # credentials for the "顶级" category; otherwise prefers dedicated
+          # adhoc qB credentials when set.
+          VAR_QB_URL: ${{ (inputs.qb_target == 'primary' || (inputs.qb_target != 'adhoc' && inputs.qb_category == '顶级')) && secrets.QB_URL || secrets.QB_URL_ADHOC || secrets.QB_URL }}
+          VAR_QB_PASSWORD: ${{ (inputs.qb_target == 'primary' || (inputs.qb_target != 'adhoc' && inputs.qb_category == '顶级')) && secrets.QB_PASSWORD || secrets.QB_PASSWORD_ADHOC || secrets.QB_PASSWORD }}
           VAR_SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           VAR_PROXY_POOL_JSON: ${{ secrets.PROXY_POOL_JSON }}
           VAR_JAVDB_PASSWORD: ${{ secrets.JAVDB_PASSWORD }}
@@ -236,7 +263,7 @@ jobs:
           # ============ VARIABLES (non-sensitive) ============
           VAR_GIT_REPO_URL: ${{ vars.GIT_REPO_URL }}
           VAR_GIT_BRANCH: ${{ vars.GIT_BRANCH }}
-          VAR_QB_USERNAME: ${{ inputs.qb_category == '顶级' && secrets.QB_USERNAME || secrets.QB_USERNAME_ADHOC || secrets.QB_USERNAME }}
+          VAR_QB_USERNAME: ${{ (inputs.qb_target == 'primary' || (inputs.qb_target != 'adhoc' && inputs.qb_category == '顶级')) && secrets.QB_USERNAME || secrets.QB_USERNAME_ADHOC || secrets.QB_USERNAME }}
           VAR_TORRENT_CATEGORY: ${{ vars.TORRENT_CATEGORY }}
           VAR_TORRENT_CATEGORY_ADHOC: ${{ vars.TORRENT_CATEGORY_ADHOC }}
           VAR_TORRENT_SAVE_PATH: ${{ vars.TORRENT_SAVE_PATH }}

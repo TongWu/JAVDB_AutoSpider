@@ -432,6 +432,10 @@ python3 -m apps.cli.qb.quality_evidence --force --categories '["Daily Ingestion"
 
 将旧种子从 qBittorrent 转移到 PikPak 云存储。
 
+在主 qB 上扫描 `TORRENT_CATEGORY`、`TORRENT_CATEGORY_ADHOC` 和 `顶级`；配置了 `QB_URL_ADHOC` 时，还会在 adhoc qB 上扫描 `TORRENT_CATEGORY_ADHOC` 和 `顶级`。
+
+这些分类中已完成的种子会从 qBittorrent 移除，不受 `--days` 限制，也包括不是由本项目添加的种子。文件会保留且不会转移到 PikPak，但会停止做种。
+
 ### 参数
 
 | 参数 | 说明 | 默认值 |
