@@ -208,7 +208,7 @@ jobs:
           # drift detection and cohort summaries see this run.  Default
           # 'false' preserves single-runner behaviour.
           VAR_RUNNER_REGISTRY_ENABLED: ${{ vars.RUNNER_REGISTRY_ENABLED || 'false' }}
-        run: python3 -m apps.cli.ops.config_generator --github-actions
+        run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool required
 
       - name: Display Test Parameters
         run: |

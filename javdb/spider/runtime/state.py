@@ -1782,7 +1782,8 @@ def _warn_on_proxy_pool_drift(
         )
         logger.warning(
             "proxy_pool_hash drift detected: this runner has %s but cohort is {%s} — "
-            "check PROXY_POOL_JSON across workflows",
+            "check PROXY_POOL_JSON across workflows, or whether the proxy roster "
+            "changed between run starts",
             self_hash, rendered,
         )
 

@@ -98,6 +98,7 @@
   - [20.5 RunnerRegistry Prune 持久化（W2.6）](#205-runnerregistry-prune-持久化w26)
   - [20.6 Stage 时间戳保留（W2.7）](#206-stage-时间戳保留w27)
   - [20.7 心跳 Runner 数量（W2.1）](#207-心跳-runner-数量w21)
+- [22. 代理名册（ADR-065）](#22-代理名册adr-065)
 
 ---
 
@@ -1258,7 +1259,7 @@ Spider 的 `fetch_engine` 当前还没切到走 WorkDistributor 消费，但面�
 **阶段 3 明确不做的**：
 
 - 主动代理健康检查 —— 占用 Free plan 出站流量。
-- KV/D1 后端的代理池注册表（`/add_proxy` / `/remove_proxy`）—— 需 Paid plan。
+- KV/D1 后端的代理池注册表（`/add_proxy` / `/remove_proxy`）—— 需 Paid plan。后来改在 RunnerRegistry DO 中实现，见[第 22 节](#22-代理名册adr-065)。
 - Dashboard 角色分权 —— 当前单一 `DASHBOARD_PASSWORD` 足够。
 - 切换 `fetch_engine` 走 WorkDistributor 消费 —— 独立决策点，面板已就绪即可。
 - GlobalLoginState 主动 cookie 探活 —— 沿用现有的 spider 触发重新登录路径。
@@ -1269,3 +1270,109 @@ Spider 的 `fetch_engine` 当前还没切到走 WorkDistributor 消费，但面�
 - **隐藏 Work queue 面板**：同上，删除 `id="work-stats"` 与 `renderWorkStats`。
 - **回退图表自适应**：恢复 `chartOptions` 中的 `width: 360` 常量并删除 `ResizeObserver` 块。图表回到固定尺寸，移动端可用性下降。
 - **完全回滚**：把 `src/movie_claim_state.ts`、`src/index.ts`、`src/dashboard_html.ts` 回到阶段 3 之前的提交。无 DO 存储变更 —— `handleClaimStats` 是只读方法。
+
+## 22. 代理名册（ADR-065）
+
+coordinator 可以保存代理池，因此增删代理时不再需要修改 `PROXY_POOL_JSON`
+secret。GitHub Actions 在生成 `config.py` 时读取名册。Worker 只保存列表，
+从不连接代理，代理服务器上也不需要额外运行任何程序。
+
+### 22.1 一次运行使用哪个代理池
+
+| `PROXY_POOL_JSON` secret | 代理池 |
+|---|---|
+| 包含代理 | 使用 secret，**忽略名册** |
+| `[]` | 不使用代理 |
+| 未设置，已配置 coordinator | 使用名册 |
+| 未设置，也没有 coordinator | 不使用代理，并输出警告 |
+
+生成配置的步骤会在日志中写明来源，例如
+`Proxy pool: 8 proxies from the coordinator roster`。运行开始后代理池不再变化，
+名册的改动从下一次运行起生效。
+
+如果尝试 3 次仍无法读取名册：
+
+- 抓取和探测类工作流在生成配置的步骤失败，除非这次运行关闭了所有代理开关。只修改 schema 的
+  `Migration` 和按名称解封的 `ProxyUnban` 也会继续。
+- `QBFileFilter`、`RollbackD1` 和 `StaleSessionCleanup` 在没有代理的情况下继续，
+  并输出警告。
+
+### 22.2 设置 Worker secret
+
+先部署 Worker。如果有更新的版本只上传而未部署（例如 Cloudflare 为分支执行的构建），
+`wrangler secret put` 会报错 `the latest version of your Worker isn't currently deployed`。
+
+```bash
+openssl rand -hex 32    # 在密码管理器中保存一份
+wrangler secret put PROXY_POOL_ENCRYPTION_KEY
+
+# 可选。请保存一份，部署脚本需要用到。
+openssl rand -hex 32
+wrangler secret put PROXY_REGISTER_TOKEN
+```
+
+- `PROXY_POOL_ENCRYPTION_KEY` 用于加密保存的代理地址。**丢失或更换后，
+  所有地址都要重新录入。**
+- `PROXY_REGISTER_TOKEN` 供部署脚本使用，只能添加代理，不能做其他操作。
+  不要把 `PROXY_COORDINATOR_TOKEN` 放到代理服务器上。
+
+### 22.3 管理代理
+
+在 dashboard 的**代理名册**面板中可以添加、修改、排序和删除代理。地址始终以
+打码形式显示。修改时，留空的字段保持原值。
+
+在代理的部署脚本中注册代理（可以重复运行）：
+
+```bash
+# 先测试代理，再注册。
+curl -fsS --max-time 20 -x "$PROXY_URL" -o /dev/null https://www.cloudflare.com/cdn-cgi/trace
+jq -n --arg name "$PROXY_NAME" --arg http "$PROXY_URL" '{name: $name, http: $http}' |
+  curl -fsS -X POST "$PROXY_COORDINATOR_URL/proxy_pool" \
+    -H "Authorization: Bearer $PROXY_REGISTER_TOKEN" \
+    -H 'Content-Type: application/json' --data @-
+```
+
+用不同的地址注册已有的名称会返回 `409`，请在 dashboard 中修改。密码中的特殊字符
+需要百分号编码（`@` 写作 `%40`）。名册最多保存 32 个代理。全部请求和响应码见
+[Worker README](https://github.com/TongWu/JAVDB_AutoSpider_Proxycoordinator#proxy-roster-adr-065)。
+
+`CF_BYPASS_PORT_MAP_JSON` 以代理地址而不是名称为键。修改代理地址时，也要更新其中
+对应的条目。
+
+### 22.4 从 secret 切换到名册
+
+GitHub 不会显示已保存的 secret，因此你需要自己保存的 `PROXY_POOL_JSON` 内容。
+
+1. 把内容保存为 `proxy_pool.json` 并导入：
+
+```bash
+jq -c '.[] | .https //= ""' proxy_pool.json | while read -r entry; do
+  curl --fail-with-body -sS -X POST "$PROXY_COORDINATOR_URL/proxy_pool" \
+    -H "Authorization: Bearer $PROXY_COORDINATOR_TOKEN" \
+    -H 'Content-Type: application/json' --data "$entry" ||
+    { echo "stopped at $(jq -r .name <<<"$entry")"; break; }
+done
+```
+
+   遇到第一个被拒绝的条目时循环会停止。修正后重新运行即可。
+   每次运行都会发送全部条目，文件中的值会覆盖名册里的值，包括在 dashboard 中做的修改。
+   `.https //= ""` 让没有 `https` 的条目使用自己的 `http` 地址，即使名册里原来是别的地址。
+
+2. 在 dashboard 中核对名称和顺序。`LOGIN_PROXY_NAME` 通过名称引用代理。
+3. 删除 `PROXY_POOL_JSON` secret。
+4. 运行 `TestIngestion`。生成配置的步骤必须输出
+   `from the coordinator roster`，且代理数量正确。
+
+### 22.5 回滚
+
+重新设置 `PROXY_POOL_JSON` secret，下一次运行就会使用它。
+
+### 22.6 故障排查
+
+| 消息 | 原因和处理 |
+|---|---|
+| `PROXY_COORDINATOR_URL must start with https://` | token 只通过 HTTPS 发送，明文 HTTP 仅限 `localhost` |
+| `the coordinator answered HTTP 401` | GitHub 与 Worker 的 `PROXY_COORDINATOR_TOKEN` 不一致 |
+| `the coordinator answered HTTP 405` | Worker 版本早于此功能，请重新部署 |
+| `the coordinator answered HTTP 503 after 3 attempts` | `PROXY_POOL_ENCRYPTION_KEY` 缺失或已更换。dashboard 会显示需要重新录入的条目 |
+| `the coordinator roster is empty` | 添加代理，或把 `PROXY_POOL_JSON` 设为 `[]` 以不使用代理 |

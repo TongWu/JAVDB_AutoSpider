@@ -94,6 +94,7 @@
   - [18.5 Rollback](#185-rollback)
 - [19. Post-Deploy Smoke Test Script](#19-post-deploy-smoke-test-script)
 - [20. W2: Multi-Runner Hardening (Operational Notes)](#20-w2-multi-runner-hardening-operational-notes)
+- [22. Proxy Roster (ADR-065)](#22-proxy-roster-adr-065)
 
 ---
 
@@ -1313,7 +1314,7 @@ The dashboard surfaces this even though the spider's `fetch_engine` doesn't yet 
 **Explicitly NOT in Phase 3** (deferred):
 
 - Active proactive proxy health checks — would consume Free-plan outbound traffic.
-- KV/D1-backed pool registry for `/add_proxy` / `/remove_proxy` — requires Paid plan.
+- KV/D1-backed pool registry for `/add_proxy` / `/remove_proxy` — requires Paid plan. Since added in the RunnerRegistry DO instead, see [section 22](#22-proxy-roster-adr-065).
 - Role-based dashboard auth — single `DASHBOARD_PASSWORD` is enough for current ops.
 - Switching `fetch_engine` to pull from WorkDistributor — independent decision, panel exists so the data is observable when that switch happens.
 - Active cookie probing in GlobalLoginState — relies on the existing spider-triggered re-login path.
@@ -1324,3 +1325,118 @@ The dashboard surfaces this even though the spider's `fetch_engine` doesn't yet 
 - **Hide the Work queue panel**: same pattern, delete `id="work-stats"` and `renderWorkStats`.
 - **Revert chart sizing**: restore the `width: 360` constant in `chartOptions` and drop the `ResizeObserver` block. Charts go back to fixed-size at the cost of mobile usability.
 - **Full revert**: revert `src/movie_claim_state.ts`, `src/index.ts`, and `src/dashboard_html.ts` to pre-Phase-3 commit. No DO storage changes — the `handleClaimStats` method is read-only.
+
+## 22. Proxy Roster (ADR-065)
+
+The coordinator can store the proxy pool, so you no longer edit the
+`PROXY_POOL_JSON` secret to add or remove a proxy. GitHub Actions runs load the
+roster when they generate `config.py`. The Worker only stores the list. It
+never connects to a proxy, and nothing extra runs on the proxy hosts.
+
+### 22.1 Which Pool a Run Uses
+
+| `PROXY_POOL_JSON` secret | Pool |
+|---|---|
+| Has proxies | The secret. **The roster is ignored** |
+| `[]` | No proxies |
+| Not set, coordinator configured | The roster |
+| Not set, no coordinator | No proxies, with a warning |
+
+The config step logs the source, for example
+`Proxy pool: 8 proxies from the coordinator roster`. A run keeps the pool it
+started with: roster changes apply to the next run.
+
+If the roster cannot be loaded after 3 attempts:
+
+- Scraping and probe workflows fail at the config step, unless the run was
+  started with all its proxy switches off. A `Migration` run that only changes the
+  schema, and `ProxyUnban` for named proxies, also continue.
+- `QBFileFilter`, `RollbackD1` and `StaleSessionCleanup` continue without
+  proxies and log a warning.
+
+### 22.2 Set the Worker Secrets
+
+Deploy the Worker first. `wrangler secret put` fails with
+`the latest version of your Worker isn't currently deployed` while a newer
+version is only uploaded, for example by a Cloudflare build of a branch.
+
+```bash
+openssl rand -hex 32    # keep a copy in your password manager
+wrangler secret put PROXY_POOL_ENCRYPTION_KEY
+
+# Optional. Keep a copy: the deployment scripts need it.
+openssl rand -hex 32
+wrangler secret put PROXY_REGISTER_TOKEN
+```
+
+- `PROXY_POOL_ENCRYPTION_KEY` encrypts the proxy URLs at rest. **If it is lost
+  or changed, every URL must be entered again.**
+- `PROXY_REGISTER_TOKEN` is for deployment scripts. It can add a proxy and
+  nothing else. Never put `PROXY_COORDINATOR_TOKEN` on a proxy host.
+
+### 22.3 Manage Proxies
+
+In the dashboard, use the **Proxy roster** panel to add, edit, reorder and
+delete proxies. URLs are always shown masked. When you edit, a blank field
+keeps its value.
+
+To register a proxy from its deployment script (safe to run again):
+
+```bash
+# Test the proxy first, then register it.
+curl -fsS --max-time 20 -x "$PROXY_URL" -o /dev/null https://www.cloudflare.com/cdn-cgi/trace
+jq -n --arg name "$PROXY_NAME" --arg http "$PROXY_URL" '{name: $name, http: $http}' |
+  curl -fsS -X POST "$PROXY_COORDINATOR_URL/proxy_pool" \
+    -H "Authorization: Bearer $PROXY_REGISTER_TOKEN" \
+    -H 'Content-Type: application/json' --data @-
+```
+
+Registering an existing name with a different URL returns `409`. Change it in
+the dashboard. Percent-encode special characters in the password (`@` is
+`%40`). The roster holds at most 32 proxies. The
+[Worker README](https://github.com/TongWu/JAVDB_AutoSpider_Proxycoordinator#proxy-roster-adr-065)
+lists every request and response code.
+
+`CF_BYPASS_PORT_MAP_JSON` is keyed by proxy address, not by name. When you
+change a proxy's address, update its entry there too.
+
+### 22.4 Switch from the Secret to the Roster
+
+GitHub does not show stored secrets, so you need your own copy of the
+`PROXY_POOL_JSON` value.
+
+1. Save that value as `proxy_pool.json` and import it:
+
+```bash
+jq -c '.[] | .https //= ""' proxy_pool.json | while read -r entry; do
+  curl --fail-with-body -sS -X POST "$PROXY_COORDINATOR_URL/proxy_pool" \
+    -H "Authorization: Bearer $PROXY_COORDINATOR_TOKEN" \
+    -H 'Content-Type: application/json' --data "$entry" ||
+    { echo "stopped at $(jq -r .name <<<"$entry")"; break; }
+done
+```
+
+   The loop stops at the first rejected entry. Fix it and run the loop again.
+   Each run sends every entry, and the values in the file replace those in the
+   roster, including changes made in the dashboard. `.https //= ""` makes an
+   entry without `https` use its `http` address, even if the roster had another.
+
+2. Check the names and their order in the dashboard. `LOGIN_PROXY_NAME` refers
+   to a proxy by name.
+3. Delete the `PROXY_POOL_JSON` secret.
+4. Run `TestIngestion`. The config step must log
+   `from the coordinator roster` with the expected number of proxies.
+
+### 22.5 Rollback
+
+Set the `PROXY_POOL_JSON` secret again. The next run uses it.
+
+### 22.6 Troubleshooting
+
+| Message | Cause and fix |
+|---|---|
+| `PROXY_COORDINATOR_URL must start with https://` | The token is only sent over HTTPS. Plain HTTP works for `localhost` only |
+| `the coordinator answered HTTP 401` | `PROXY_COORDINATOR_TOKEN` differs between GitHub and the Worker |
+| `the coordinator answered HTTP 405` | The Worker is older than this feature. Deploy it |
+| `the coordinator answered HTTP 503 after 3 attempts` | `PROXY_POOL_ENCRYPTION_KEY` is missing or was changed. The dashboard shows which entries to enter again |
+| `the coordinator roster is empty` | Add proxies, or set `PROXY_POOL_JSON` to `[]` to run without them |

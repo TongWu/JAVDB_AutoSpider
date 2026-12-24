@@ -248,6 +248,8 @@ jobs:
       # a step that runs in 0s and primed no cache for run-pipeline (different
       # machine, arch-scoped cache keys).
       - name: Generate config.py from GitHub Variables and Secrets
+        # Also keeps the proxy masks of a paused run from hiding the `paused` output.
+        if: steps.pause_gate.outputs.paused != 'true'
         env:
           # ============ SECRETS (sensitive: passwords, tokens, IPs) ============
           # qb_target picks the qB instance. 'auto' uses Daily/default qB
@@ -343,13 +345,14 @@ jobs:
           # drift detection and cohort summaries see this run.  Default
           # 'false' preserves single-runner behaviour.
           VAR_RUNNER_REGISTRY_ENABLED: ${{ vars.RUNNER_REGISTRY_ENABLED || 'false' }}
-        run: python3 -m apps.cli.ops.config_generator --github-actions
+        run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool required
 
       # (No "pull latest changes" step: this job's workspace is discarded when
       # it ends — only config.py.enc leaves, and it is already rendered above.
       # run-pipeline does its own pull.)
 
       - name: Encrypt config for artifact
+        if: steps.pause_gate.outputs.paused != 'true'
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
@@ -369,6 +372,7 @@ jobs:
           echo "✓ Config encrypted successfully"
 
       - name: Upload encrypted config artifact
+        if: steps.pause_gate.outputs.paused != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: config-encrypted

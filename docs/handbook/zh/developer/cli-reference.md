@@ -1167,6 +1167,15 @@ CI 入口是 `CFBypassProbe.yml`，参见
 python3 -m apps.cli.ops.config_generator --github-actions
 ```
 
+| 参数 | 说明 |
+|---|---|
+| `--output`、`-o` | 输出路径（默认 `config.py`） |
+| `--github-actions` | GitHub Actions 模式（`GIT_PASSWORD` 为空） |
+| `--dry-run` | 只打印配置，不写入文件 |
+| `--quiet`、`-q` | 不打印打码后的配置 |
+| `--proxy-pool required\|optional` | 未设置 `PROXY_POOL_JSON` 时，从 [coordinator 名册](../self-hoster/proxy-coordinator.md#22-代理名册adr-065)读取代理池。失败时，`required` 停止，`optional` 在没有代理的情况下继续 |
+| `--emit-masks` | 只为现有 `--output` 文件中的代理注册 GitHub 日志打码，不写入任何文件 |
+
 ### 行为
 
 - 读取所有 `VAR_*` 环境变量（如 `VAR_QB_URL`、`VAR_QB_USERNAME`）

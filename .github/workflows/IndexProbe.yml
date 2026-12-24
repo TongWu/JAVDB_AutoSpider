@@ -70,6 +70,8 @@ jobs:
           # Proxy (the probe fetches javdb through the spider's proxy pool).
           VAR_PROXY_MODE: ${{ vars.PROXY_MODE }}
           VAR_PROXY_POOL_JSON: ${{ secrets.PROXY_POOL_JSON }}
+          VAR_PROXY_COORDINATOR_URL: ${{ vars.PROXY_COORDINATOR_URL }}
+          VAR_PROXY_COORDINATOR_TOKEN: ${{ secrets.PROXY_COORDINATOR_TOKEN }}
           VAR_PROXY_MODULES_JSON: ${{ vars.PROXY_MODULES_JSON }}
           VAR_PROXY_POOL_MAX_FAILURES: ${{ vars.PROXY_POOL_MAX_FAILURES || 3 }}
           VAR_PROXY_SPIDER_ENABLED: ${{ inputs.proxy_spider && 'true' || 'false' }}
@@ -108,7 +110,7 @@ jobs:
           VAR_PAGE_SCAN_STOP_AFTER: ${{ vars.PAGE_SCAN_STOP_AFTER || '2' }}
           VAR_REPORTS_DIR: ${{ vars.REPORTS_DIR || 'reports' }}
           VAR_LOG_LEVEL: ${{ vars.LOG_LEVEL || 'INFO' }}
-        run: python3 -m apps.cli.ops.config_generator --github-actions
+        run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool ${{ inputs.proxy_spider && 'required' || 'optional' }}
 
       - name: Run index freshness probe
         id: probe

@@ -233,7 +233,7 @@ jobs:
 
       # No setup-python-env here on purpose. config_generator (and the pause
       # gate above) are stdlib-only — javdb/infra/config_generator.py imports
-      # nothing but os/re/json/argparse/typing — so the system python3 is
+      # only standard-library modules — so the system python3 is
       # enough. Building a venv + installing requirements.txt + the Rust wheel
       # cost 23s on ubuntu-latest and 93s on the self-hosted fleet for a step
       # that runs in 0s, and it primed no cache for anyone: run-pipeline lands
@@ -241,6 +241,8 @@ jobs:
       # runner.os/runner.arch. Keep this job dependency-free; if
       # config_generator ever grows a third-party import, add the action back.
       - name: Generate config.py from GitHub Variables and Secrets
+        # Also keeps the proxy masks of a paused run from hiding the `paused` output.
+        if: steps.pause_gate.outputs.paused != 'true'
         env:
           # ============ SECRETS (sensitive: passwords, tokens, IPs) ============
           VAR_QB_URL: ${{ secrets.QB_URL }}
@@ -344,7 +346,7 @@ jobs:
           # drift detection and cohort summaries see this run.  Default
           # 'false' preserves single-runner behaviour.
           VAR_RUNNER_REGISTRY_ENABLED: ${{ vars.RUNNER_REGISTRY_ENABLED || 'false' }}
-        run: python3 -m apps.cli.ops.config_generator --github-actions
+        run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool required
 
       # (No "pull latest changes" step: this job's workspace is discarded when
       # it ends — the only thing that leaves is config.py.enc, which is already
@@ -352,6 +354,7 @@ jobs:
       # since the pause gate runs earlier. run-pipeline does its own pull.)
 
       - name: Encrypt config for artifact
+        if: steps.pause_gate.outputs.paused != 'true'
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
@@ -371,6 +374,7 @@ jobs:
           echo "✓ Config encrypted successfully"
 
       - name: Upload encrypted config artifact
+        if: steps.pause_gate.outputs.paused != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: config-encrypted

@@ -1238,6 +1238,15 @@ Generates `config.py` from environment variables. Used by GitHub Actions workflo
 python3 -m apps.cli.ops.config_generator --github-actions
 ```
 
+| Flag | Description |
+|---|---|
+| `--output`, `-o` | Output path (default `config.py`) |
+| `--github-actions` | GitHub Actions mode (empty `GIT_PASSWORD`) |
+| `--dry-run` | Print the config without writing it |
+| `--quiet`, `-q` | Do not print the masked config |
+| `--proxy-pool required\|optional` | When `PROXY_POOL_JSON` is not set, load the pool from the [coordinator roster](../self-hoster/proxy-coordinator.md#22-proxy-roster-adr-065). On failure, `required` stops and `optional` continues without proxies |
+| `--emit-masks` | Only register GitHub log masks for the proxies in the existing `--output` file; writes nothing |
+
 ### Behavior
 
 - Reads every `VAR_*` env var (e.g. `VAR_QB_URL`, `VAR_QB_USERNAME`)

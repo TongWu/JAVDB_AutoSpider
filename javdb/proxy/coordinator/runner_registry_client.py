@@ -101,8 +101,8 @@ def proxy_pool_summary_for_registry(pool) -> list[dict]:
 
     Returns ``[{id, name}]`` items only. URLs, credentials, and any other
     PROXY_POOL fields are intentionally dropped — the Worker stores the
-    summary in ``proxies_seen`` for dashboard display, and no part of the
-    Worker handles or needs the upstream proxy URL.
+    summary in ``proxies_seen`` for dashboard display. Proxy URLs reach the
+    Worker only through its separate, encrypted roster (ADR-065).
 
     See ADR-004 for the security rationale (no creds cross the
     autospider/Worker boundary).

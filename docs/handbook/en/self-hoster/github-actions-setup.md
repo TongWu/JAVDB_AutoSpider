@@ -44,7 +44,7 @@ The `config_generator` CLI (`python3 -m apps.cli.ops.config_generator --github-a
 | `SMTP_PASSWORD` | SMTP app password | |
 | `EMAIL_FROM` | Sender email address | `you@gmail.com` |
 | `EMAIL_TO` | Recipient email address | `you@gmail.com` |
-| `PROXY_POOL_JSON` | JSON array of proxy objects | `[{"name":"Proxy-1","http":"http://1.2.3.4:7890","https":"http://1.2.3.4:7890"}]` |
+| `PROXY_POOL_JSON` | JSON array of proxy objects. Leave it unset to use the [coordinator's proxy roster](proxy-coordinator.md#22-proxy-roster-adr-065) | `[{"name":"Proxy-1","http":"http://1.2.3.4:7890","https":"http://1.2.3.4:7890"}]` |
 | `JAVDB_USERNAME` | JavDB login email/username | |
 | `JAVDB_PASSWORD` | JavDB login password | |
 | `JAVDB_SESSION_COOKIE` | JavDB `_jdb_session` cookie value (auto-refreshed by login) | |
@@ -504,7 +504,7 @@ Manual dispatch inputs:
 | `delay` | `20` | Seconds between proxies. |
 | `runner` | `ubuntu-latest` | Runner type: `ubuntu-latest` or `self-hosted`. Use the tier `DailyIngestion` runs on. |
 
-It needs the same secrets and variables as the daily login: `PROXY_POOL_JSON`, `JAVDB_USERNAME`, `JAVDB_PASSWORD`, and the `CF_BYPASS_*` variables. See the [CLI Reference](../developer/cli-reference.md#proxy-login-probe-cli).
+It needs the same secrets and variables as the daily login: the proxy pool (`PROXY_POOL_JSON`, or the coordinator roster), `JAVDB_USERNAME`, `JAVDB_PASSWORD`, and the `CF_BYPASS_*` variables. See the [CLI Reference](../developer/cli-reference.md#proxy-login-probe-cli).
 
 ### Media Servers secret {#media-servers-secret}
 

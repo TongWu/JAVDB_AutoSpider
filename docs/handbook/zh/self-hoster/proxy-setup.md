@@ -18,6 +18,9 @@ PROXY_POOL = [
 PROXY_POOL_MAX_FAILURES = 3  # 本会话内封禁前的最大失败次数
 ```
 
+在 GitHub Actions 中，代理池来自 `PROXY_POOL_JSON` secret 或
+[coordinator 的代理名册](proxy-coordinator.md#22-代理名册adr-065)。
+
 ### 池功能
 
 - **自动切换** —— 当一个 proxy 失败时，自动切换到另一个

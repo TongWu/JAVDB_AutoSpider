@@ -44,7 +44,7 @@ GitHub Actions 部署提供：
 | `SMTP_PASSWORD` | SMTP 应用专用密码 | |
 | `EMAIL_FROM` | 发件人邮箱地址 | `you@gmail.com` |
 | `EMAIL_TO` | 收件人邮箱地址 | `you@gmail.com` |
-| `PROXY_POOL_JSON` | Proxy 对象的 JSON 数组 | `[{"name":"Proxy-1","http":"http://1.2.3.4:7890","https":"http://1.2.3.4:7890"}]` |
+| `PROXY_POOL_JSON` | Proxy 对象的 JSON 数组。不设置时使用 [coordinator 的代理名册](proxy-coordinator.md#22-代理名册adr-065) | `[{"name":"Proxy-1","http":"http://1.2.3.4:7890","https":"http://1.2.3.4:7890"}]` |
 | `JAVDB_USERNAME` | JavDB 登录邮箱/用户名 | |
 | `JAVDB_PASSWORD` | JavDB 登录密码 | |
 | `JAVDB_SESSION_COOKIE` | JavDB `_jdb_session` cookie 值（由登录自动刷新） | |
@@ -481,7 +481,7 @@ run 无法回答的问题 —— 因为绕过层上的失败只在 `DEBUG` 级�
 | `delay` | `20` | 代理之间间隔的秒数。 |
 | `runner` | `ubuntu-latest` | Runner 类型：`ubuntu-latest` 或 `self-hosted`。与 `DailyIngestion` 用同一档。 |
 
-它需要与每日登录相同的 secrets 和变量：`PROXY_POOL_JSON`、`JAVDB_USERNAME`、`JAVDB_PASSWORD` 以及 `CF_BYPASS_*` 变量。见 [CLI 参考](../developer/cli-reference.md#代理登录探测-cli)。
+它需要与每日登录相同的 secrets 和变量：代理池（`PROXY_POOL_JSON` 或 coordinator 名册）、`JAVDB_USERNAME`、`JAVDB_PASSWORD` 以及 `CF_BYPASS_*` 变量。见 [CLI 参考](../developer/cli-reference.md#代理登录探测-cli)。
 
 ### 媒体服务器 secret {#media-servers-secret}
 
