@@ -99,16 +99,17 @@ def build_spider_ingestion_plan(
 
     dedup_records: List[DedupRecord] = []
     if enable_dedup and rclone_entries and parsed_movie.video_code:
-        # LTX never queues a GDrive folder for deletion: its footage is
-        # AI-generated, so replacing the previous copy stays a manual decision.
-        ltx_categories = {
-            cat for cat, magnet in parsed_movie.magnet_links.items() if is_ltx_magnet(magnet)
-        }
         torrent_types = {
             'subtitle': bool(parsed_movie.magnet_links.get('subtitle')),
             'hacked_subtitle': bool(parsed_movie.magnet_links.get('hacked_subtitle')),
             'hacked_no_subtitle': bool(parsed_movie.magnet_links.get('hacked_no_subtitle')),
             'no_subtitle': bool(parsed_movie.magnet_links.get('no_subtitle')),
+        }
+        # LTX never queues a GDrive folder for deletion: its footage is
+        # AI-generated, so replacing the previous copy stays a manual decision.
+        # magnet_links also holds sizes and integer file counts, so read only the categories.
+        ltx_categories = {
+            cat for cat in torrent_types if is_ltx_magnet(parsed_movie.magnet_links.get(cat, ''))
         }
         for cat in ltx_categories:
             torrent_types[cat] = False

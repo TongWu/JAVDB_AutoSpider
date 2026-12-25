@@ -8,6 +8,7 @@ sys.path.insert(0, project_root)
 from javdb.pipeline.engine import check_redownload_upgrade
 from javdb.pipeline.models import ParsedMovie
 from javdb.pipeline.planner import build_alignment_upgrade_plan, build_spider_ingestion_plan
+from javdb.spider.magnet_extractor import extract_magnets
 from javdb.spider.services.dedup_types import RcloneEntry
 
 
@@ -227,6 +228,40 @@ def test_build_spider_ingestion_plan_redownload_skips_bigger_or_mismatched_rclon
     assert plan.should_skip is False
     assert plan.redownload_categories == ['no_subtitle']
     assert plan.dedup_records == []
+
+
+def test_build_spider_ingestion_plan_dedups_the_spider_magnet_payload():
+    """The spider's magnet_links also hold integer file counts."""
+    def plan_for(name):
+        return build_spider_ingestion_plan(
+            ParsedMovie(
+                href='/v/abc123',
+                video_code='ABC-123',
+                page_num=1,
+                magnet_links=extract_magnets([{
+                    'href': f'magnet:?xt=urn:btih:{"a" * 40}&dn={name}',
+                    'name': name,
+                    'tags': [],
+                    'size': '5.0GB',
+                    'file_count': 3,
+                    'timestamp': '2026-12-25',
+                }]),
+                entry={'video_code': 'ABC-123', 'rate': '4.8', 'comment_number': '120'},
+            ),
+            history_data={},
+            phase=2,
+            rclone_entries=[
+                RcloneEntry('ABC-123', '无码破解', '无字', '/old/ABC-123', 1, 1, '2026-01-01'),
+            ],
+            enable_dedup=True,
+        )
+
+    ordinary = plan_for('ABC-123-UC.torrent')
+    assert ordinary.new_file_counts == {'hacked_subtitle': 3}
+    assert [r.existing_gdrive_path for r in ordinary.dedup_records] == ['/old/ABC-123']
+    ltx = plan_for('ABC-123-UC-LTX.torrent')
+    assert ltx.new_file_counts == {'hacked_subtitle': 3}
+    assert ltx.dedup_records == []
 
 
 def test_build_alignment_upgrade_plan_emits_upgrade_rows_for_better_category():
