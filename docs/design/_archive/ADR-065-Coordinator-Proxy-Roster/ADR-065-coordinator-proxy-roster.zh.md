@@ -1,6 +1,6 @@
 # ADR-065：由 Coordinator 管理代理名册
 
-**Status:** Accepted
+**Status:** Completed
 **Date:** 2026-12-24
 **Author:** Ted
 **Related Implementation Plans:** [IMP-ADR065-01](IMP-ADR065-01-worker-proxy-roster.md)（Phase 1，Worker）、[IMP-ADR065-02](IMP-ADR065-02-cicd-pool-fetch.md)（Phase 2，CICD）
@@ -15,7 +15,7 @@ Proxy Coordinator 目前并不持有代理池：
 
 - 代理是被动的。coordinator 不会联系代理，代理也不会联系 coordinator，流量由 runner 发出。
 - coordinator 所知的"见过的"代理（`proxies_seen`）只是一份名字列表，由 runner 注册时从 secret 上报。
-- [ADR-004](../_archive/ADR-004-Proxy-Discovery/ADR-004-proxy-discovery-via-runner-pool-upload.zh.md)
+- [ADR-004](../ADR-004-Proxy-Discovery/ADR-004-proxy-discovery-via-runner-pool-upload.zh.md)
   有意不让 URL 和凭据进入 coordinator。
 
 **目标：** 只在一个地方增删改代理，可以在 dashboard 操作，也可以由部署新代理的脚本完成。下一次 run 自动生效。
@@ -193,10 +193,12 @@ jq -n --arg name "$PROXY_NAME" --arg http "$PROXY_URL" '{name: $name, http: $htt
 
 ## 参考
 
-- [ADR-004](../_archive/ADR-004-Proxy-Discovery/ADR-004-proxy-discovery-via-runner-pool-upload.zh.md)：通过 runner 上报发现代理
-- [ADR-063](../ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.zh.md)：自动选择登录代理
+- [ADR-004](../ADR-004-Proxy-Discovery/ADR-004-proxy-discovery-via-runner-pool-upload.zh.md)：通过 runner 上报发现代理
+- [ADR-063](../../ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.zh.md)：自动选择登录代理
 
 ## 状态日志
 
 - 2026-12-24: Proposed。构建者检查后确定：`https` 由 `http` 推导、名册上限 32 个、注册 token 只能追加，以及没有 coordinator 时的行为。
 - 2026-12-24: 负责人批准，已添加实施计划。
+- 2026-12-24: 完成切换。`PROXY_POOL_JSON` secret 已删除，TestIngestion 从名册读取到 14 个代理。
+- 2026-12-25: Completed。DailyIngestion 使用名册中的 14 个代理运行成功。

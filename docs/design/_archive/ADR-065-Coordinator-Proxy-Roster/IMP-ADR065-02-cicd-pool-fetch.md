@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Status:** Implemented; Task 5 (switch over) is open
+**Status:** Completed
 
 **Goal:** Let the workflows take `PROXY_POOL` from the coordinator when the `PROXY_POOL_JSON` secret is absent.
 
@@ -119,7 +119,7 @@
 
 Needs the Worker deployed and this plan merged.
 
-- [ ] **Step 1:** Import the pool, then compare names and order with the current pool (masked output is enough).
-- [ ] **Step 2:** Run ProxyLoginProbe or TestIngestion with the secret still set. Expected log: `from PROXY_POOL_JSON`.
-- [ ] **Step 3:** Delete the `PROXY_POOL_JSON` secret and run TestIngestion. Expected log: `from the coordinator roster`, with the same count, and no proxy address in any job log.
-- [ ] **Step 4:** After the next successful DailyIngestion, set ADR-065 to Completed. To roll back at any point, restore the secret.
+- [x] **Step 1:** Import the pool, then compare names and order with the current pool (masked output is enough).
+- [x] **Step 2:** Run ProxyLoginProbe or TestIngestion with the secret still set. Expected log: `from PROXY_POOL_JSON`.
+- [x] **Step 3:** Delete the `PROXY_POOL_JSON` secret and run TestIngestion. Expected log: `from the coordinator roster`, with the same count, and no proxy address in any job log.
+- [x] **Step 4:** After the next successful DailyIngestion, set ADR-065 to Completed. To roll back at any point, restore the secret.

@@ -2,7 +2,7 @@
 
 **Status**: Completed 2026-05-16 — runner `/register` payload now uploads `proxy_pool`; worker-side `proxies_seen` table + handlers (`/do/proxies_seen`, `/proxies_seen`) shipped in RunnerRegistry DO.
 **Date**: 2026-05-16
-**Partly superseded by**: [ADR-065](../../ADR-065-Coordinator-Proxy-Roster/ADR-065-coordinator-proxy-roster.md) — the Worker now stores proxy URLs, encrypted, in a separate roster. Runners still upload names only.
+**Partly superseded by**: [ADR-065](../ADR-065-Coordinator-Proxy-Roster/ADR-065-coordinator-proxy-roster.md) — the Worker now stores proxy URLs, encrypted, in a separate roster. Runners still upload names only.
 **Deciders**: Proxy Coordinator Dashboard rework
 **Related Implementation Plans**: [IMP-ADR004-01](IMP-ADR004-01-dashboard-phase1-proxy-pool-upload.md) (Phase 1 — runner-side upload, completed 2026-05-16), [IMP-ADR003-01](../ADR-003-Metrics-Pipeline/IMP-ADR003-01-dashboard-phase2-worker-backend.md) (worker backend persistence — schema shipped)
 

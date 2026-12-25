@@ -1,6 +1,6 @@
 # ADR-065: Coordinator-Owned Proxy Roster
 
-**Status:** Accepted
+**Status:** Completed
 **Date:** 2026-12-24
 **Author:** Ted
 **Related Implementation Plans:** [IMP-ADR065-01](IMP-ADR065-01-worker-proxy-roster.md) (Phase 1, Worker), [IMP-ADR065-02](IMP-ADR065-02-cicd-pool-fetch.md) (Phase 2, CICD)
@@ -18,7 +18,7 @@ The Proxy Coordinator does not hold the pool:
   contact it. Runners send the traffic.
 - What the coordinator knows as "seen" proxies (`proxies_seen`) is a list of
   names that runners upload from the secret when they register.
-- [ADR-004](../_archive/ADR-004-Proxy-Discovery/ADR-004-proxy-discovery-via-runner-pool-upload.md)
+- [ADR-004](../ADR-004-Proxy-Discovery/ADR-004-proxy-discovery-via-runner-pool-upload.md)
   deliberately kept URLs and credentials out of the coordinator.
 
 **Goal:** one place to add, change or remove a proxy, from the dashboard or from
@@ -241,10 +241,12 @@ in both languages, and `CONTEXT.md` (term: proxy roster), and add a
 
 ## References
 
-- [ADR-004](../_archive/ADR-004-Proxy-Discovery/ADR-004-proxy-discovery-via-runner-pool-upload.md): proxy discovery through runner uploads
-- [ADR-063](../ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.md): automatic login-proxy selection
+- [ADR-004](../ADR-004-Proxy-Discovery/ADR-004-proxy-discovery-via-runner-pool-upload.md): proxy discovery through runner uploads
+- [ADR-063](../../ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.md): automatic login-proxy selection
 
 ## Status Log
 
 - 2026-12-24: Proposed. A builder check settled derived `https`, the 32-proxy cap, append-only registration, and the no-coordinator case.
 - 2026-12-24: Accepted by the owner; implementation plans added.
+- 2026-12-24: Switched over. The `PROXY_POOL_JSON` secret is deleted; TestIngestion loaded 14 proxies from the roster.
+- 2026-12-25: Completed. DailyIngestion succeeded with the 14 proxies from the roster.
