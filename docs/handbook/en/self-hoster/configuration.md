@@ -513,12 +513,12 @@ links from qBittorrent and submits them as offline downloads to PikPak.
 A qBittorrent torrent (and its files) is deleted only after PikPak reports the
 offline task complete. Every accepted task is first recorded in `PikpakHistory`
 as `submitted` (with the task id), before anything is paused or deleted in
-qBittorrent. Until the task completes the torrent stays paused; each later bridge run re-checks it — complete →
+qBittorrent. Until the task completes the torrent stays paused. The bridge checks new tasks once, 30 seconds after the last submission, and each later run re-checks the rest — complete →
 delete from qBittorrent and mark `success`, failed → resume the torrent and mark
 `failed`. A task still not complete 7 days after submission is treated as failed
 (torrent resumed), and that torrent is not submitted to PikPak again; it stays in
 qBittorrent. The exception is an expiry recorded while the PikPak task list could
-not be read, or with an empty task phase: that torrent is submitted (and paused) once more on the next run. A torrent whose PikPak task failed with `File deleted` (the file was removed on PikPak) is not submitted again either; it stays in qBittorrent. Re-adding the same torrent does not change this. To retry, append a newer `PikpakHistory` row for the hash (for example `TransferStatus` `failed`, `ErrorMessage` `manual retry`); deleting that `failed` row instead would revive the older `submitted` row, which only fails the same way again. Any failed submission also resumes the torrent, so nothing is
+not be read, or with an empty task phase: that torrent is submitted (and paused) once more on the next run. A torrent whose PikPak task failed with `File deleted` (the file was removed on PikPak) is not submitted again either; it stays in qBittorrent. Re-adding the same torrent does not change this. To retry, append a newer `PikpakHistory` row for the hash (for example `TransferStatus` `failed`, `ErrorMessage` `manual retry`); deleting that `failed` row instead would revive the older `submitted` row, which only fails the same way again. A torrent that failed with `Task connection timeout` is not submitted again either: another torrent [replaces it](../developer/history-system.md#dead-torrent-replacement) (database mode only). Any failed submission also resumes the torrent, so nothing is
 left paused without a pending PikPak task.
 A `submitted` task with no copy left in any qBittorrent instance is marked `success` once PikPak reports it complete; one that PikPak does not confirm stays `submitted`. This updates the database only, not the CSV history.
 

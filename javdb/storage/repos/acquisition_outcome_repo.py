@@ -30,6 +30,8 @@ _ACTIVE_STATES = tuple(
     state for state in ACQUISITION_STATES if state not in TERMINAL_STATES
 )
 
+DEAD_AFTER_DAYS = 8  # since the PikPak submission, about 7 days back in qB
+
 
 def _upsert_assignment(column: str) -> str:
     if column in {"completed_at", "landed_at", "state_changed_at"}:
@@ -376,6 +378,58 @@ class AcquisitionOutcomeRepo:
             and (row.state == "completed" or row.completed_at is not None)
         ):
             raise RuntimeError(f"completion revoke for {qb_hash} did not land")
+
+    def list_dead_torrents(self) -> dict[str, str]:
+        """``{hash: upper-case video code or ''}`` of torrents neither PikPak nor
+        qBittorrent could download (ADR-068 D1).
+
+        A failure row has no time of its own, so the age is taken from the
+        submission, one day earlier.
+        """
+        submitted_before = (
+            datetime.now() - timedelta(days=DEAD_AFTER_DAYS)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        rows = self._read(
+            "SELECT f.TorrentHash AS qb_hash, UPPER(COALESCE(a.video_code, '')) AS code "
+            "FROM PikpakHistory f "
+            "LEFT JOIN AcquisitionOutcome a ON a.qb_hash = f.TorrentHash "
+            "WHERE f.TransferStatus = 'failed' "
+            "AND f.ErrorMessage LIKE '%: Task connection timeout%' "
+            "AND f.Id = (SELECT MAX(l.Id) FROM PikpakHistory l WHERE l.TorrentHash = f.TorrentHash) "
+            "AND NOT EXISTS (SELECT 1 FROM PikpakHistory s "
+            "WHERE s.TorrentHash = f.TorrentHash AND s.TransferStatus = 'success') "
+            "AND (SELECT substr(p.ErrorMessage, instr(p.ErrorMessage, ' submitted_at=') + 14) "
+            "FROM PikpakHistory p WHERE p.TorrentHash = f.TorrentHash "
+            "AND p.TransferStatus = 'submitted' ORDER BY p.Id DESC LIMIT 1) <= ? "
+            "AND a.completed_at IS NULL "
+            "AND COALESCE(a.state, '') NOT IN ('completed', 'offloaded')",
+            [submitted_before],
+        ).fetchall()
+        return {row["qb_hash"]: row["code"] for row in rows}
+
+    def obtained_by_video_code(self, video_codes) -> dict[str, str]:
+        """``{upper-case code: queued_at of its newest finished torrent}`` for the
+        *video_codes* we have; ``''`` when no single torrent is known to have
+        finished: the movie is only 'in_library', or a PikPak success may belong
+        to an earlier download of a torrent that was queued again."""
+        codes = sorted({code.upper() for code in video_codes if code})
+        out: dict[str, str] = {}
+        for i in range(0, len(codes), 90):
+            chunk = codes[i:i + 90]
+            rows = self._read(
+                "SELECT code, MAX(queued) AS queued FROM ("
+                "SELECT UPPER(a.video_code) AS code, CASE WHEN a.state IN ('completed', 'offloaded') "
+                "OR a.completed_at >= a.queued_at THEN COALESCE(a.queued_at, '') "
+                "WHEN a.state = 'in_library' OR EXISTS (SELECT 1 FROM PikpakHistory s "
+                "WHERE s.TorrentHash = a.qb_hash AND s.TransferStatus = 'success') "
+                "THEN '' END AS queued "
+                "FROM AcquisitionOutcome a "
+                f"WHERE UPPER(a.video_code) IN ({', '.join(['?'] * len(chunk))})"
+                ") WHERE queued IS NOT NULL GROUP BY code",
+                chunk,
+            ).fetchall()
+            out.update((row["code"], row["queued"]) for row in rows)
+        return out
 
     def has_category(self, video_code: str, category: str) -> bool:
         """True when a *category* torrent for *video_code* was ever queued."""

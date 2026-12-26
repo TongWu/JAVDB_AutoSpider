@@ -519,6 +519,91 @@ def test_process_detail_entries_empty_content_filter_preserves_success_path(monk
     assert backend.ack_calls == [('reported', False), ('reported', False)]
 
 
+def test_process_detail_entries_picks_again_without_dead_torrents(monkeypatch):
+    from javdb.spider.fetch.backend import FetchRuntimeState
+    from javdb.spider.fetch.fetch_engine import EngineResult
+
+    class FakeBackend:
+        def __init__(self):
+            self.tasks = []
+            self.ack_calls = []
+
+        @property
+        def worker_count(self):
+            return 1
+
+        def start(self):
+            return None
+
+        def submit_task(self, task):
+            self.tasks.append(task)
+
+        def mark_done(self):
+            return None
+
+        def runtime_state(self):
+            return FetchRuntimeState(use_proxy=False, use_cf_bypass=False)
+
+        def results(self):
+            for task in self.tasks:
+                yield EngineResult(
+                    task=task,
+                    success=True,
+                    data={
+                        'magnet_links': {'subtitle': 'magnet-1'},
+                        'actor_info': 'Actor',
+                        'actor_gender': '',
+                        'actor_link': '',
+                        'supporting': '',
+                        'movie_detail': page,
+                    },
+                    _ack_callback=lambda status, changed: self.ack_calls.append((status, changed)),
+                )
+
+        def shutdown(self, *, timeout=10):
+            return []
+
+    import javdb.spider.detail.runner as dc
+
+    dead_hash, live_hash = 'a' * 40, 'b' * 40
+    page = SimpleNamespace(magnets=[1], actors=[], get_magnets_as_legacy=lambda: [
+        {'href': f'magnet:?xt=urn:btih:{h}', 'name': 'ABC-123', 'tags': [], 'size': size,
+         'timestamp': '2026-01-01', 'file_count': 1}
+        for h, size in ((dead_hash, '8GB'), (live_hash, '5GB'))
+    ])
+    persist_calls = []
+    monkeypatch.setattr(dc, '_load_content_filter_rules', lambda: [])
+    monkeypatch.setattr(
+        dc,
+        'persist_parsed_detail_result',
+        lambda **kwargs: persist_calls.append(kwargs) or DetailPersistOutcome(
+            status='reported',
+            row={'href': kwargs['entry']['href']},
+            visited_href=kwargs['entry']['href'],
+        ),
+    )
+
+    result = process_detail_entries(
+        backend=FakeBackend(),
+        entries=[
+            make_entry('ABC-123', href='/v/abc123'),
+        ],
+        phase=1,
+        history_data={},
+        history_file='history.csv',
+        csv_path='report.csv',
+        fieldnames=['href'],
+        dry_run=True,
+        use_history_for_saving=False,
+        is_adhoc_mode=False,
+        dead_torrents={dead_hash: 'ABC-123'},
+    )
+
+    [call] = persist_calls
+    assert call['magnet_links']['no_subtitle'] == f'magnet:?xt=urn:btih:{live_hash}'
+    assert result['rows'] == [{'href': '/v/abc123'}]
+
+
 def test_process_detail_entries_content_filter_rule_load_exception_fails_open(monkeypatch):
     from javdb.spider.fetch.backend import FetchRuntimeState
     from javdb.spider.fetch.fetch_engine import EngineResult

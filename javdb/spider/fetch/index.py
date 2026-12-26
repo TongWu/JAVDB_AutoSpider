@@ -84,6 +84,20 @@ def _empty_index_result(
     }
 
 
+def detail_entry(href: str, video_code: str) -> dict:
+    """Index entry for a detail page that is not taken from an index page."""
+    return {
+        'href': href,
+        'video_code': video_code,
+        'page': 0,
+        'actor': '',
+        'rate': '',
+        'comment_number': '',
+        'is_today_release': False,
+        'is_yesterday_release': False,
+    }
+
+
 def load_href_file_entries(path: str) -> list[dict]:
     """Read detail-page entries for an ``--href-file`` (backfill) run.
 
@@ -112,16 +126,7 @@ def load_href_file_entries(path: str) -> list[dict]:
                 )
                 continue
             seen.add(href)
-            entries.append({
-                'href': href,
-                'video_code': video_code,
-                'page': 0,
-                'actor': '',
-                'rate': '',
-                'comment_number': '',
-                'is_today_release': False,
-                'is_yesterday_release': False,
-            })
+            entries.append(detail_entry(href, video_code))
     return entries
 
 

@@ -235,3 +235,12 @@ python3 -m apps.cli.spider --enable-redownload --redownload-threshold 0.50
 ```
 
 In GitHub Actions, re-download is enabled by default for scheduled daily runs and can be toggled via the `enable_redownload` workflow dispatch input.
+
+## Dead Torrent Replacement
+
+A torrent is **dead** when PikPak could not connect to it and qBittorrent has not finished it either, 8 days after it was submitted to PikPak. The spider then tries another torrent of the same movie ([ADR-068](../../../design/ADR-068-Dead-Torrent-Replacement/ADR-068-dead-torrent-replacement.md)). This needs database mode and an rclone inventory.
+
+- **Which movies:** those that are not in the rclone inventory and have no other finished torrent. After 3 replacements the movie is only named in the spider log.
+- **Which torrent:** dead torrents are left out of the page, and the normal rules pick the next one. If there is none, the page is fetched again every 7 days.
+- **When:** scheduled daily runs pass `--replace-dead-torrents`, which adds up to 20 detail pages to Phase 1. Other runs only leave the dead torrents out.
+- **The old torrent** stays in qBittorrent. The PikPak bridge deletes it once a torrent of the same movie that was queued later has finished.

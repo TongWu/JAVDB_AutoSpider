@@ -596,6 +596,9 @@ jobs:
             fi
             echo "🔄 Re-download (洗版) enabled (threshold: ${THRESHOLD:-0.30})"
           fi
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            SPIDER_CMD+=(--replace-dead-torrents)  # ADR-068
+          fi
           ALWAYS_BYPASS_TIME="$INPUT_ALWAYS_BYPASS_TIME"
           if [ -n "$ALWAYS_BYPASS_TIME" ]; then
             if [ "$ALWAYS_BYPASS_TIME" = "0" ]; then

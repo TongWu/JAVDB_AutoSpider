@@ -95,6 +95,7 @@ def bridge(monkeypatch):
     monkeypatch.setattr(svc, "QBittorrentClient", FakeQB)
     monkeypatch.setattr(svc, "QB_URL_ADHOC", "")
     monkeypatch.setattr(svc, "PIKPAK_REQUEST_DELAY", 0)
+    monkeypatch.setattr(svc, "PIKPAK_FINISH_WAIT", 0, raising=False)
     monkeypatch.setattr(svc, "initialize_proxy_helper", lambda *a, **k: None)
     monkeypatch.setattr(svc, "should_proxy_module", lambda *a, **k: False)
     monkeypatch.setattr(svc, "qb_base_url_candidates", lambda *a, **k: ["http://qb"])
@@ -170,6 +171,38 @@ def test_instantly_complete_task_deletes_with_files(bridge, batch_mode, monkeypa
     ]
     assert bridge.history[0][2].startswith("task-1" + svc._SUBMITTED_AT_SEP)
     assert result["successful_count"] == 1
+    assert result["errors"] == []
+
+
+@pytest.mark.parametrize("batch_mode", [True, False])
+def test_task_finished_within_the_run_is_finalized_at_once(bridge, batch_mode):
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    result = bridge(batch_mode)
+
+    assert FakeQB.last.deleted == [([HASH], True)]
+    assert [(h, s) for h, s, _ in bridge.history] == [
+        (HASH, svc.PIKPAK_STATUS_SUBMITTED), (HASH, "success"),
+    ]
+    assert bridge.offloaded == [HASH]
+    assert result["successful_count"] == 1
+    assert result["errors"] == []
+
+
+@pytest.mark.parametrize("phase", [svc.PIKPAK_PHASE_ERROR, "list unreadable"])
+def test_unconfirmed_new_task_waits_for_the_next_run(bridge, monkeypatch, phase):
+    if phase == svc.PIKPAK_PHASE_ERROR:
+        FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": phase}]}]
+    else:
+        async def broken(*a):
+            raise RuntimeError("PikPak down")
+        monkeypatch.setattr(svc, "fetch_pikpak_task_phases", broken)
+
+    result = bridge()
+
+    qb = FakeQB.last
+    assert (qb.deleted, qb.started, qb.stopped) == ([], [], [[HASH]])
+    assert [s for _, s, _ in bridge.history] == [svc.PIKPAK_STATUS_SUBMITTED]
     assert result["errors"] == []
 
 
@@ -349,14 +382,16 @@ def test_unreadable_history_submits_nothing(bridge, monkeypatch, batch_mode):
     assert len(result["errors"]) == 1
 
 
-# The file was removed on PikPak: submitting the torrent again would only fill
-# the PikPak drive a second time.
-@pytest.mark.parametrize("message, skipped", [
-    ("File deleted", True),
-    ("Task connection timeout, unable to be added", False),
-    (None, False),
+# A file removed on PikPak would only fill the drive a second time, and PikPak
+# cannot reach a timed-out torrent (ADR-068; CSV mode keeps resubmitting it).
+@pytest.mark.parametrize("message, db_mode, skipped", [
+    ("File deleted", True, True),
+    ("Task connection timeout, unable to be added", True, True),
+    ("Task connection timeout, unable to be added", False, False),
+    (None, True, False),
 ])
-def test_only_a_deleted_pikpak_file_blocks_resubmission(bridge, monkeypatch, message, skipped):
+def test_final_pikpak_failures_block_resubmission(bridge, monkeypatch, message, db_mode, skipped):
+    monkeypatch.setattr("javdb.infra.config.use_sqlite", lambda: db_mode)
     monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", datetime.now())})
     FakePikPak.list_pages = [
         {"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_ERROR, "message": message}]},
@@ -380,6 +415,56 @@ def test_only_a_deleted_pikpak_file_blocks_resubmission(bridge, monkeypatch, mes
     bridge()
 
     assert FakePikPak.instances_downloads == ([] if skipped else [TORRENT["magnet_uri"]])
+
+
+# ADR-068 D7: the dead torrent goes only once a later torrent has finished.
+@pytest.mark.parametrize("case, deleted", [
+    ("partial data", [([HASH], True)]),
+    ("no data", [([HASH], False)]),
+    ("not replaced", []),
+    ("added after the replacement", []),
+    ("finished itself", []),
+    ("only in library", []),
+    ("dry run", []),
+    ("finished after the scan", []),
+    ("added again after the scan", []),
+])
+def test_replaced_dead_torrent_is_deleted(bridge, monkeypatch, case, deleted):
+    copy = dict(TORRENT, progress=0.4, completed=1000)
+    finished = {"ABC-001": (datetime.now() - timedelta(days=2)).isoformat() + "Z"}
+    if case == "no data":
+        copy["completed"] = 0
+    elif case == "not replaced":
+        finished = {}
+    elif case == "added after the replacement":
+        copy["added_on"] = datetime.now().timestamp()
+    elif case == "finished itself":
+        copy["progress"] = 1
+    elif case == "only in library":
+        finished = {"ABC-001": ""}
+    repo = SimpleNamespace(list_dead_torrents=lambda: {HASH: "ABC-001"},
+                           obtained_by_video_code=lambda codes: finished)
+    monkeypatch.setattr(svc, "open_outcome_repo", lambda: contextlib.nullcontext(repo))
+    monkeypatch.setattr("javdb.infra.config.use_sqlite", lambda: True)
+
+    # qB is asked again right before the delete: the scan may be stale.
+    current = dict(copy)
+    if case == "finished after the scan":
+        current["progress"] = 1
+    elif case == "added again after the scan":
+        current["added_on"] = datetime.now().timestamp()
+    client = FakeQB()
+    client.get_torrents_by_hashes = lambda hashes: [current]
+    svc._delete_replaced_dead_torrents([(client, copy)], dry_run=case == "dry run")
+    assert client.deleted == deleted
+
+
+def test_bridge_cleans_up_before_it_submits(bridge, monkeypatch):
+    seen = []
+    monkeypatch.setattr(svc, "_delete_replaced_dead_torrents",
+                        lambda copies, dry_run: seen.append((len(copies), dry_run)))
+    bridge()
+    assert seen == [(1, False)]
 
 
 # A hash whose PikPak task expired is handed back to qB for good: re-submitting
@@ -529,6 +614,24 @@ def test_submitted_past_deadline_when_phase_query_fails(bridge, monkeypatch):
     assert [(h, s) for h, s, _ in bridge.history] == [(HASH, "failed")]
     # An unreadable PikPak task list is a systemic failure.
     assert any("task list unreadable" in e for e in result["errors"])
+
+
+# The copy was added again, or qB stopped answering, while the bridge waited for
+# the task it had just submitted: the next run decides.
+@pytest.mark.parametrize("lookup", ["added again", "fails"])
+def test_new_task_is_not_finalized_on_an_unconfirmed_copy(bridge, monkeypatch, lookup):
+    def by_hash(self, hashes):
+        if lookup == "fails":
+            raise RuntimeError("qB down")
+        return [dict(TORRENT, added_on=(datetime.now() + timedelta(seconds=1)).timestamp())]
+
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", by_hash)
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    assert FakeQB.last.deleted == []
+    assert [s for _, s, _ in bridge.history] == ["submitted"]
 
 
 @pytest.mark.parametrize("batch_mode", [True, False])

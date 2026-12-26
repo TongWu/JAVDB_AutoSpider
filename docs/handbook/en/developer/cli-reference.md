@@ -1332,6 +1332,7 @@ All arguments accepted by `apps.cli.spider`:
 | `--max-movies-phase2` | int | Limit phase 2 movies (testing) | `None` | `--max-movies-phase2 5` |
 | `--no-rclone-filter` | flag | Disable rclone inventory filter (do not skip entries already in rclone inventory) | `False` | `--no-rclone-filter` |
 | `--href-file` | path | Backfill: process the detail pages listed in the file instead of index pages (daily rules; not with `--url`) | `None` | `--href-file hrefs.tsv` |
+| `--replace-dead-torrents` | flag | Also fetch up to 20 movies whose torrent PikPak could not reach and [pick another torrent](history-system.md#dead-torrent-replacement) (scheduled daily runs). Not with `--phase 2` | `False` | `--replace-dead-torrents` |
 | `--disable-all-filters` | flag | Disable all filters (history, rclone inventory, release date) -- process every entry from index | `False` | `--disable-all-filters` |
 | `--enable-dedup` | flag | Enable rclone dedup detection (compare against rclone inventory) | `False` | `--enable-dedup` |
 | `--enable-redownload` | flag | Enable torrent re-download when a same-category torrent is significantly larger | `ENABLE_REDOWNLOAD` config | `--enable-redownload` |

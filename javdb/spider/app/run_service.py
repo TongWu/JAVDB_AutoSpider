@@ -39,6 +39,11 @@ from javdb.spider.runtime.config import (
     ENABLE_REDOWNLOAD, REDOWNLOAD_SIZE_THRESHOLD,
 )
 from javdb.spider.runtime.context import SpiderRuntime
+from javdb.spider.services.dead_torrents import (
+    MAX_MOVIES_PER_RUN,
+    load_dead_torrents,
+    release_dead_torrents,
+)
 from javdb.spider.services.dedup_store import load_rclone_inventory
 from javdb.spider.app.cli import parse_arguments, OUTPUT_CSV
 from javdb.spider.app.options import SpiderRunOptions, spider_options_from_args
@@ -542,6 +547,12 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
     else:
         logger.info("No rclone inventory data available - rclone skip/dedup disabled")
 
+    # The phase 1 history holds the same records, so both views are released.
+    dead_torrents = load_dead_torrents()
+    dead_entries = release_dead_torrents(
+        parsed_movies_history_phase2, dead_torrents, rclone_inventory,
+    )
+
     if rclone_filter:
         logger.info("RCLONE FILTER: Enabled - will skip entries already in rclone inventory with 中字")
     else:
@@ -642,6 +653,16 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
     index_failure = _index_failure_reason(idx_result, parse_all=parse_all, adhoc=adhoc)
     if index_failure or not adhoc:
         _report_index_guard(idx_result, index_failure)
+
+    if options.replace_dead_torrents:
+        listed = {e['href'] for e in all_index_results_phase1 + all_index_results_phase2}
+        dead_entries = [e for e in dead_entries if e['href'] not in listed][:MAX_MOVIES_PER_RUN]
+        if dead_entries:
+            logger.info(
+                f"Fetching {len(dead_entries)} movies again to replace dead torrents: "
+                f"{', '.join(e['video_code'] for e in dead_entries)}"
+            )
+            all_index_results_phase1 = all_index_results_phase1 + dead_entries
 
     # Create a report session in DB-backed storage (when enabled)
     _session_id = None
@@ -889,6 +910,7 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
             cancel_event=options.cancel_event,
             content_filter_rules=content_filter_rules,
             session_id=result_context.session_id,
+            dead_torrents=dead_torrents,
         )
         use_proxy = p1_result['use_proxy']
         use_cf_bypass = p1_result['use_cf_bypass']
@@ -966,6 +988,7 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
             cancel_event=options.cancel_event,
             content_filter_rules=content_filter_rules,
             session_id=result_context.session_id,
+            dead_torrents=dead_torrents,
         )
         use_proxy = p2_result['use_proxy']
         use_cf_bypass = p2_result['use_cf_bypass']

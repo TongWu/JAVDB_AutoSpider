@@ -36,6 +36,7 @@ from javdb.pipeline.policies import (
     should_skip_recent_yesterday_release,
 )
 from javdb.spider.services.content_filter import Rule, evaluate
+from javdb.spider.services.dead_torrents import drop_dead_magnets
 from javdb.spider.services.dedup_query import should_skip_from_rclone
 from javdb.spider.services.dedup_store import append_dedup_record
 from javdb.spider.services.dedup_types import DedupRecord
@@ -506,6 +507,7 @@ def process_detail_entries(
     cancel_event: Event | None = None,
     content_filter_rules: Optional[list[Rule]] = None,
     session_id: Optional[str] = None,
+    dead_torrents: Optional[dict] = None,
 ) -> dict:
     """Run the shared detail pipeline against a concrete fetch backend.
 
@@ -937,7 +939,9 @@ def process_detail_entries(
                     previous_runtime_state = current_runtime_state
                     continue
 
-            magnet_links = data['magnet_links']
+            magnet_links = drop_dead_magnets(
+                data['magnet_links'], movie_detail, dead_torrents, idx_str,
+            )
             outcome = persist_parsed_detail_result(
                 entry=entry,
                 phase=phase,

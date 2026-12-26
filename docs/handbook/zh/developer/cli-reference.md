@@ -1261,6 +1261,7 @@ python3 -m apps.cli.ops.config_generator --github-actions
 | `--max-movies-phase2` | 整数 | 限制 Phase 2 电影数量（测试用） | `None` | `--max-movies-phase2 5` |
 | `--no-rclone-filter` | 标志 | 禁用 rclone 库存过滤（不跳过已在 rclone 库存中的条目） | `False` | `--no-rclone-filter` |
 | `--href-file` | 路径 | 回填：处理文件中列出的详情页而不是索引页（按每日模式规则；不能与 `--url` 同用） | `None` | `--href-file hrefs.tsv` |
+| `--replace-dead-torrents` | 标志 | 额外抓取最多 20 部 PikPak 无法连接其种子的影片，并[换用其他种子](history-system.md#死种替换)（定时每日运行使用）。不能与 `--phase 2` 同用 | `False` | `--replace-dead-torrents` |
 | `--disable-all-filters` | 标志 | 禁用所有过滤器（历史记录、rclone 库存、发布日期）— 处理索引中的每一个条目 | `False` | `--disable-all-filters` |
 | `--enable-dedup` | 标志 | 启用 rclone 去重检测（与 rclone 库存对比） | `False` | `--enable-dedup` |
 | `--enable-redownload` | 标志 | 当同类别种子显著更大时启用重新下载 | `ENABLE_REDOWNLOAD` 配置值 | `--enable-redownload` |

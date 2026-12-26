@@ -219,6 +219,34 @@ def test_spider_run_loads_content_filter_rules_once_for_both_phases(tmp_path, mo
     assert all(call["content_filter_rules"] is rules for call in process_calls)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_dead_torrent_movies_join_phase_1_only_when_asked(tmp_path, monkeypatch, enabled):
+    from javdb.spider.app import run_service
+
+    monkeypatch.setattr(
+        run_service, "parse_arguments",
+        lambda: _base_args(replace_dead_torrents=enabled, result_json=str(tmp_path / "r.json")),
+    )
+    _patch_lightweight_spider_run(monkeypatch, run_service, tmp_path)
+    listed = "https://example.test/1"  # already on the index page
+    due = [{"href": h, "video_code": h} for h in [listed] + [f"/v/{i}" for i in range(25)]]
+    monkeypatch.setattr(run_service, "load_dead_torrents", lambda: {"h": "A-1"})
+    monkeypatch.setattr(run_service, "release_dead_torrents", lambda *_args: list(due))
+    calls = []
+    process = run_service.process_detail_entries
+    monkeypatch.setattr(run_service, "process_detail_entries",
+                        lambda **kw: calls.append(kw) or process(**kw))
+
+    run_service.main()
+
+    phase1, phase2 = calls
+    expected = [listed] + ([f"/v/{i}" for i in range(20)] if enabled else [])
+    assert [e["href"] for e in phase1["entries"]] == expected
+    assert phase2["entries"] == []
+    # Dead torrents are left out of the page in every run.
+    assert phase1["dead_torrents"] == phase2["dead_torrents"] == {"h": "A-1"}
+
+
 def test_spider_main_writes_partial_result_json_on_failure(tmp_path, monkeypatch):
     import javdb.spider.app.run_service as run_service
 
