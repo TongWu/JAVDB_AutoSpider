@@ -41,6 +41,7 @@ from javdb.infra.masking import (
 )
 from javdb.proxy.policy import should_proxy_module
 from javdb.spider.html_validators import (
+    is_cf_block_page as _is_cf_block_page,
     is_cf_challenge_page as _is_cf_challenge_page,
     is_login_page as _is_login_page,
     is_maintenance_page as _is_maintenance_page,
@@ -1127,6 +1128,10 @@ class RequestHandler:
                     logger.warning(f"[CF Bypass] {context_msg} returned Cloudflare challenge page (size={content_size} bytes)")
                     return html_content, False, True
                 
+                if error is not None:
+                    logger.warning(f"[CF Bypass] {context_msg} returned an HTTP error page (size={content_size} bytes)")
+                    return html_content, False, False
+
                 # Check for age verification modal without content
                 # If age modal exists but no movie-list/video-detail, we need to handle over18 via CF bypass
                 soup = BeautifulSoup(html_content, 'html.parser')
@@ -1180,7 +1185,7 @@ class RequestHandler:
                                         session=session
                                     )
                                     
-                                    if html_content2:
+                                    if html_content2 and error2 is None:
                                         content_size2 = len(html_content2)
                                         logger.debug(f"[CF Bypass] {context_msg}: After over18 bypass, got {content_size2} bytes")
                                         
@@ -1567,7 +1572,12 @@ class RequestHandler:
             f"{log_ctx} CF Bypass initial attempt failed. "
             f"Starting fallback sequence (cooldown: {self.config.fallback_cooldown}s between steps)..."
         )
-        self.cf_bypass_failure_count += 1
+        # A usable small page means the bypass tier worked and the page itself is
+        # short (a missing listing, say): the URL's fault, not this proxy's.
+        # A Cloudflare block page is the exception: it is about this egress IP.
+        bypass_answered = success and not _is_cf_block_page(html_content)
+        if not bypass_answered:
+            self.cf_bypass_failure_count += 1
         if is_turnstile:
             self._record_cf_event(proxy_name, site_wide=True)
         
@@ -1589,6 +1599,7 @@ class RequestHandler:
             force_local=use_local_bypass, use_proxy_bypass=use_proxy_bypass, session=session,
             proxy_name=proxy_name
         )
+        bypass_answered = success and not _is_cf_block_page(html_content)
         if html_content:
             _last_fallback_html = html_content
         if success:
@@ -1704,6 +1715,7 @@ class RequestHandler:
                     use_proxy_bypass=True, session=session,
                     proxy_name=proxy_name
                 )
+                bypass_answered = success and not _is_cf_block_page(html_content)
                 if html_content:
                     _last_fallback_html = html_content
                 if success:
@@ -1776,6 +1788,14 @@ class RequestHandler:
             logger.warning(
                 f"{log_ctx} Bypass service is unreachable on this host — "
                 "skipping ban accounting (proxy fault not established)"
+            )
+            return None
+
+        # A direct fetch after that answer can still return a block page.
+        if bypass_answered and not _is_cf_block_page(_last_fallback_html):
+            logger.warning(
+                f"{log_ctx} Bypass answered with a small page — "
+                "skipping ban accounting (URL-specific, proxy fault not established)"
             )
             return None
 

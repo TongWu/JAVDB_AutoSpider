@@ -89,15 +89,27 @@ def _detail_health_failure(
 
 
 
-def _index_failure_reason(idx_result: dict, *, parse_all: bool) -> str | None:
-    """Why a daily index scan must fail the run before any detail fetch (BFR-052).
+def _index_failure_reason(
+    idx_result: dict, *, parse_all: bool, adhoc: bool = False,
+) -> str | None:
+    """Why an index scan must fail the run before any detail fetch (BFR-052).
 
     Checked in this order so the reason names the root cause. Keys missing
     from *idx_result* mean "not measured" (empty range, page 1 not in the
-    scan) and skip their check. Daily runs only: the caller skips ad-hoc and
-    href-file runs, whose range can legitimately run past the last page.
+    scan) and skip their check. *adhoc* covers ad-hoc and href-file runs, whose
+    range can legitimately run past the last page: they fail only when no page
+    at all could be read, which no longer shows up as a proxy ban (BFR-055).
+    A valid empty page counts as read.
     """
     stop_reason = idx_result.get('page_scan_stop_reason')
+    if adhoc:
+        if (
+            idx_result.get('unread_pages')
+            and not idx_result.get('last_valid_page')
+            and stop_reason != STOP_END_OF_CONTENT
+        ):
+            return 'index_pages_unread'
+        return None
     # --all ends on an empty or unreadable page by design, but an unread page
     # followed by a readable one is a gap in the sweep, not its end.
     if parse_all:
@@ -625,11 +637,11 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
     # BFR-052: a broken daily index fails here, before the report session and
     # any detail fetch exist, so nothing is staged and a rerun starts clean.
     # Ad-hoc listings (actors, makers, series) rarely carry fresh badges, so
-    # neither the failure checks nor the stale-page-1 warning apply to them.
-    if custom_url is None and not options.href_file:
-        _report_index_guard(
-            idx_result, _index_failure_reason(idx_result, parse_all=parse_all),
-        )
+    # only the nothing-could-be-read check applies to them.
+    adhoc = custom_url is not None or bool(options.href_file)
+    index_failure = _index_failure_reason(idx_result, parse_all=parse_all, adhoc=adhoc)
+    if index_failure or not adhoc:
+        _report_index_guard(idx_result, index_failure)
 
     # Create a report session in DB-backed storage (when enabled)
     _session_id = None

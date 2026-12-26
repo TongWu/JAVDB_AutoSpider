@@ -1263,6 +1263,103 @@ class TestCfBypassBanThreshold:
         mock_pool.ban_proxy.assert_called()
 
     @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_small_page_from_a_working_bypass_is_not_a_bypass_failure(self, mock_bypass):
+        """BFR-055: the tier answered, so the small page is about the URL."""
+        mock_bypass.return_value = ('<html>' + 'x' * 1987, True, False)
+        handler, mock_pool = self._make_handler(ban_threshold=4)
+        handler._on_cf_event = MagicMock()
+
+        for _ in range(5):
+            assert handler.get_page(
+                'http://test.com', use_proxy=False,
+                use_cf_bypass=True, module_name='test', max_retries=1,
+            ) is None
+
+        assert handler.cf_bypass_failure_count == 0
+        handler._on_cf_event.assert_not_called()
+        mock_pool.ban_proxy.assert_not_called()
+
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_cloudflare_block_page_still_counts_against_the_proxy(self, mock_bypass):
+        """Error 1020 is about this egress IP, even when the bypass relays it."""
+        mock_bypass.return_value = (
+            '<html><head><title>Attention Required! | Cloudflare</title></head>'
+            '<body>Sorry, you have been blocked</body></html>', True, False)
+        handler, mock_pool = self._make_handler(ban_threshold=4)
+        handler._on_cf_event = MagicMock()
+
+        def fetch():
+            return handler.get_page(
+                'http://test.com', use_proxy=False,
+                use_cf_bypass=True, module_name='test', max_retries=1,
+            )
+
+        assert fetch() is None
+        assert handler.cf_bypass_failure_count == 2
+        handler._on_cf_event.assert_called_once()
+        with pytest.raises(ProxyBannedError):
+            fetch()
+
+    @pytest.mark.parametrize('body', [
+        'Access Denied.', '<div class="empty-message">x</div>',
+    ])
+    @patch.object(RequestHandler, '_do_request')
+    def test_http_error_with_a_body_is_not_a_bypass_answer(self, mock_request, body):
+        """The proxy's own 403 page (squid access denied) is a proxy fault."""
+        mock_request.return_value = (
+            f'<html><body>{body}</body></html>',
+            requests.HTTPError('403 Client Error: Forbidden'))
+        handler, _ = self._make_handler(ban_threshold=4)
+        handler._on_cf_event = MagicMock()
+
+        assert handler.get_page(
+            'http://test.com', use_proxy=False,
+            use_cf_bypass=True, module_name='test', max_retries=1,
+        ) is None
+
+        assert handler.cf_bypass_failure_count == 2
+        handler._on_cf_event.assert_called_once()
+
+    @patch.object(RequestHandler, '_do_request')
+    def test_http_error_on_the_over18_refetch_is_not_a_success(self, mock_request):
+        modal = ('<html><div class="modal is-active over18-modal">'
+                 '<a href="/over18?respond=1">x</a></div></html>')
+        mock_request.side_effect = [
+            (modal, None),
+            ('<html>ok</html>', None),
+            ('<html><div class="empty-message">x</div></html>',
+             requests.HTTPError('403 Client Error: Forbidden')),
+        ]
+        handler, _ = self._make_handler()
+
+        _, success, _ = handler._fetch_with_cf_bypass(
+            'http://test.com', None, 'test', force_local=True)
+
+        assert mock_request.call_count == 3
+        assert success is False
+
+    @patch.object(RequestHandler, '_fetch_direct')
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_direct_block_page_after_a_small_bypass_page_counts(self, mock_bypass, mock_direct):
+        mock_bypass.return_value = ('<html>' + 'x' * 1987, True, False)
+        # A 403 body comes back with success=False.
+        mock_direct.return_value = (
+            '<html><body>Sorry, you have been blocked</body></html>', False, False)
+        handler, mock_pool = self._make_handler(ban_threshold=4)
+        handler.config.proxy_mode = 'single'
+        handler._on_cf_event = MagicMock()
+        mock_pool.get_current_proxy.return_value = {'http': 'http://10.0.0.1:1'}
+
+        assert handler.get_page(
+            'http://test.com', use_proxy=True,
+            use_cf_bypass=True, module_name='test', max_retries=2,
+        ) is None
+
+        mock_direct.assert_called_once()
+        assert handler.cf_bypass_failure_count == 1
+        handler._on_cf_event.assert_called_once()
+
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
     def test_success_resets_counter(self, mock_bypass):
         """A successful CF bypass should reset cf_bypass_failure_count to 0."""
         mock_bypass.return_value = ('<html>' + 'x' * 15000 + '</html>', True, False)

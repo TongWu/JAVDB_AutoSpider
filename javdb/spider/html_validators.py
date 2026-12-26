@@ -101,6 +101,11 @@ def is_cf_challenge_page(html: str) -> bool:
     return any(marker in lowered for marker in _CF_CHALLENGE_MARKERS)
 
 
+def is_cf_block_page(html: str) -> bool:
+    """Detect a Cloudflare block (error 1020), which targets this egress IP."""
+    return bool(html) and "sorry, you have been blocked" in html.lower()
+
+
 def result_to_dict(result: Any) -> dict:
     if hasattr(result, "to_dict"):
         return result.to_dict()

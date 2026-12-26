@@ -547,7 +547,10 @@ class _EngineWorker(threading.Thread):
         self.worker_id = worker_id
         self._per_worker_task_limit = max(0, int(per_worker_task_limit))
         self._per_worker_completed = 0
-        self._consecutive_none_count = 0
+        # ``entry_index`` of every task this proxy returned None for since its
+        # last success. An entry counts toward the soft-ban only once another
+        # proxy has fetched it; see _none_count_against_proxy (BFR-055).
+        self._none_entries: set = set()
         self._none_ban_threshold = 2
         # Tasks this worker has led with the bypass tier because a site-wide
         # challenge is live. Drives the periodic direct probe below.
@@ -978,6 +981,36 @@ class _EngineWorker(threading.Thread):
             self._completed_entries.add(entry_index)
             return True
 
+    def _none_count_against_proxy(self) -> int:
+        """Consecutive Nones on URLs that another proxy went on to fetch.
+
+        A None alone cannot tell a bad proxy from a bad URL. A URL that fails
+        everywhere says nothing about this proxy, so it never counts.
+        """
+        with self._completed_lock:
+            return len(self._none_entries & self._completed_entries)
+
+    def _soft_ban_if_due(self) -> Optional[str]:
+        """Register the soft-ban once the threshold is met; return its reason."""
+        none_count = self._none_count_against_proxy()
+        if none_count < self._none_ban_threshold:
+            return None
+        ban_reason = f"{none_count} consecutive None returns"
+        # This is a local soft-ban signal, not a CF wall / JavDB ban-page
+        # signal, so it intentionally flows through the Worker's generic
+        # fallback TTL.
+        get_ban_manager().add_ban(
+            self.proxy_name,
+            self.proxy_config.get("http") or self.proxy_config.get("https"),
+            ban_reason,
+        )
+        logger.warning(
+            "%s Soft-banned after %d consecutive None returns on "
+            "URLs other proxies fetched",
+            self.proxy_name, none_count,
+        )
+        return ban_reason
+
     def _register_in_flight(self, task: EngineTask) -> None:
         if task._speculative or not task.entry_index:
             return
@@ -1116,12 +1149,21 @@ class _EngineWorker(threading.Thread):
         while True:
             task = self._get_next_task()
             if task is None:
+                # The proof may have arrived with the last result.
+                self._soft_ban_if_due()
                 break
 
             if self._stop_event.is_set():
                 if not task._speculative:
                     self.task_queue.put(task)
                 continue
+
+            ban_reason = self._soft_ban_if_due()
+            if ban_reason:
+                self._handle_proxy_banned(
+                    task, _requeue=not task._speculative, reason=ban_reason,
+                )
+                break
 
             # Speculative tasks whose entry was already completed are stale.
             if task._speculative and self._is_entry_completed(task.entry_index):
@@ -1188,7 +1230,8 @@ class _EngineWorker(threading.Thread):
             try:
                 data = self._process_fn(ctx, task)
                 if data is not None:
-                    self._consecutive_none_count = 0
+                    self._none_entries.clear()
+                    self._handler.reset_cf_bypass_state()
                     # Any success means the pool is still getting through, so
                     # the site-wide-challenge give-up streak starts over.
                     self._reset_site_challenge_requeues()
@@ -1269,37 +1312,14 @@ class _EngineWorker(threading.Thread):
                         )
                         requeue_front(self.task_queue, task)
                         continue
-                    self._consecutive_none_count += 1
+                    self._none_entries.add(task.entry_index)
                     logger.info(
                         "%s Process returned None, re-queued "
                         "(%d/%d proxies, consecutive_none=%d)",
                         _task_worker_ctx(task.entry_index, self.proxy_name),
                         len(task.failed_proxies), self._active_workers,
-                        self._consecutive_none_count,
+                        len(self._none_entries),
                     )
-                    if self._consecutive_none_count >= self._none_ban_threshold:
-                        ban_reason = (
-                            f"{self._consecutive_none_count} consecutive "
-                            "None returns"
-                        )
-                        # This is a local soft-ban signal, not a CF wall /
-                        # JavDB ban-page signal, so it intentionally flows
-                        # through the Worker's generic fallback TTL.
-                        get_ban_manager().add_ban(
-                            self.proxy_name,
-                            self.proxy_config.get("http")
-                            or self.proxy_config.get("https"),
-                            ban_reason,
-                        )
-                        logger.warning(
-                            "%s Soft-banned after %d consecutive None returns",
-                            self.proxy_name, self._consecutive_none_count,
-                        )
-                        self._handle_proxy_banned(
-                            task,
-                            reason=ban_reason,
-                        )
-                        break
                     requeue_front(self.task_queue, task)
             except LoginRequired:
                 if not task._speculative:

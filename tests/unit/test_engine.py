@@ -132,39 +132,141 @@ class TestEngineSimpleMode:
         assert results[0].data == {'title': 'A'}
         assert results[0].task.meta == {'code': 'A'}
 
-    def test_consecutive_none_returns_soft_ban_worker(self):
+    def _run_pool(self, process_fn, urls, *, proxies, handler_cls=_make_handler_stub):
+        """Run *urls* through an engine; return ``({url: result}, ban_mgr)``."""
         from javdb.spider.fetch.fetch_engine import FetchEngine
 
         ban_mgr = _make_ban_manager_stub()
-
-        with patch('javdb.spider.fetch.fetch_engine.RequestHandler', side_effect=_make_handler_stub), \
+        pool = [{'name': n, 'http': f'http://{n}:1', 'https': f'http://{n}:1'} for n in proxies]
+        with patch('javdb.spider.fetch.fetch_engine.RequestHandler', side_effect=handler_cls), \
                 patch('javdb.spider.fetch.fetch_engine.create_proxy_pool_from_config', return_value=MagicMock()), \
                 patch('javdb.spider.fetch.fetch_engine.get_ban_manager', return_value=ban_mgr), \
-                patch('javdb.spider.fetch.fetch_engine.PROXY_POOL', [
-                    {'name': 'proxy-a', 'http': 'http://a:1', 'https': 'http://a:1'},
-                ]), \
+                patch('javdb.spider.fetch.fetch_engine.PROXY_POOL', pool), \
+                patch('javdb.spider.fetch.fetch_engine.TripleWindowThrottle', return_value=MagicMock(**{'wait_if_needed.return_value': 0.0})), \
                 patch('javdb.spider.fetch.fetch_engine.LOGIN_PROXY_NAME', None):
             engine = FetchEngine(
-                process_fn=lambda _ctx, _task: None,
-                use_cookie=False,
-                sleep_min=0.01,
-                sleep_max=0.02,
+                process_fn=process_fn, use_cookie=False, sleep_min=0.01, sleep_max=0.02,
             )
             engine.start()
-            _patch_workers(engine, lambda url, _cf: '<html></html>')
-
-            engine.submit('https://javdb.com/v/none-1', entry_index='none-1')
-            engine.submit('https://javdb.com/v/none-2', entry_index='none-2')
+            for w in engine._workers:
+                w._startup_jitter = 0.01
+            for url in urls:
+                engine.submit(url, entry_index=url)
             engine.mark_done()
-            results = list(engine.results())
+            results = {r.task.url: r for r in engine.results()}
             engine.shutdown()
+        return results, ban_mgr
 
-        ban_mgr.add_ban.assert_called_once_with(
-            'proxy-a',
-            'http://a:1',
-            '2 consecutive None returns',
+    def test_proxy_failing_urls_others_fetch_is_soft_banned(self):
+        """BFR-005: a proxy that is really bad must still be banned."""
+        def process(ctx, task):
+            if ctx.proxy_name == 'dead':
+                return None
+            time.sleep(0.05)
+            return {'ok': True}
+
+        urls = [f'https://javdb.com/v/{i}' for i in range(6)]
+        results, ban_mgr = self._run_pool(process, urls, proxies=['dead', 'good'])
+
+        ban_mgr.add_ban.assert_called_once()
+        name, url, reason = ban_mgr.add_ban.call_args.args
+        assert (name, url) == ('dead', 'http://dead:1')
+        assert reason.endswith('consecutive None returns')
+        assert all(r.success for r in results.values())
+
+    def test_soft_ban_due_with_the_last_result_is_still_registered(self):
+        """The proof can arrive with the last fetch, leaving no task to check on."""
+        last = 'https://javdb.com/v/last'
+
+        def process(ctx, task):
+            if ctx.proxy_name == 'dead':
+                return None
+            # 'dead' already failed one URL that was fetched elsewhere, and
+            # this result, the last one, is the second.
+            dead = next(w for w in ctx._worker.all_workers if w.proxy_name == 'dead')
+            dead._none_entries.update({'earlier', last})
+            dead._mark_entry_completed('earlier')
+            return {'ok': True}
+
+        results, ban_mgr = self._run_pool(process, [last], proxies=['dead', 'good'])
+
+        assert results[last].success
+        ban_mgr.add_ban.assert_called_once()
+        assert ban_mgr.add_ban.call_args.args[0] == 'dead'
+
+    def test_urls_failing_on_every_proxy_ban_nobody(self):
+        """BFR-055: a None shared by the whole pool is the URL's fault."""
+        bad = [f'https://javdb.com/video_codes/bad{i}' for i in range(3)]
+        good = [f'https://javdb.com/actors/good{i}' for i in range(3)]
+
+        results, ban_mgr = self._run_pool(
+            lambda _ctx, task: None if task.url in bad else {'ok': True},
+            bad + good, proxies=['p1', 'p2', 'p3'],
         )
-        assert any(result.error == 'all_proxies_banned' for result in results)
+
+        ban_mgr.add_ban.assert_not_called()
+        assert all(results[u].success for u in good)
+        assert {results[u].error for u in bad} == {'all_proxies_failed'}
+
+    def test_missing_pages_through_the_real_handler_ban_nobody(self):
+        """BFR-055 end to end: the page behind both false-ban paths.
+
+        javdb answers 404 (direct yields nothing) and the bypass service
+        renders the small error page. Neither the soft-ban nor the handler's
+        "CF bypass failed N times" ban may fire, and no ``cf`` event may reach
+        the coordinator, whose Durable Object bans on those by itself.
+        """
+        from javdb.infra.request import RequestHandler
+
+        bad = [f'https://javdb.com/video_codes/bad{i}' for i in range(3)]
+        good = [f'https://javdb.com/actors/good{i}' for i in range(3)]
+        cf_events, pool_bans, bypassed = [], [], []
+
+        def handler_cls(*args, **kwargs):
+            kwargs['on_cf_event'] = cf_events.append
+            handler = RequestHandler(*args, **kwargs)
+            handler.proxy_pool.ban_proxy = lambda *a: pool_bans.append(a)
+            handler._get_proxies_config = lambda *_a: ({'https': 'http://p:1'}, True)
+            handler._fetch_direct = lambda url, *_a, **_k: (
+                (None, False, False) if url in bad else ('<html>' + 'x' * 20000, True, False)
+            )
+            handler.config.between_attempt_sleep = None
+            handler.config.fallback_cooldown = 0
+
+            def bypass(url, *_a, **_k):
+                bypassed.append(url)
+                return '<html>' + 'x' * 1987, True, False
+
+            handler._fetch_with_cf_bypass = bypass
+            return handler
+
+        def process(ctx, task):
+            html = ctx.fetch_html(task.url) or ctx.fetch_html(task.url, use_cf=True)
+            return {'ok': True} if html else None
+
+        results, ban_mgr = self._run_pool(
+            process, bad + good, proxies=['p1', 'p2'], handler_cls=handler_cls,
+        )
+
+        ban_mgr.add_ban.assert_not_called()
+        assert (pool_bans, cf_events) == ([], [])
+        assert sorted(bypassed) == sorted(bad * 4)  # initial + retry, on both proxies
+        assert all(results[u].success for u in good)
+        assert {results[u].error for u in bad} == {'all_proxies_failed'}
+
+    def test_success_resets_the_handlers_bypass_failure_streak(self):
+        """The bypass-failure count spans direct successes unless reset."""
+        handlers = []
+
+        def handler_cls(*args, **kwargs):
+            handlers.append(_make_handler_stub())
+            return handlers[-1]
+
+        self._run_pool(
+            lambda _ctx, _task: {'ok': True}, ['https://javdb.com/v/1'],
+            proxies=['p1'], handler_cls=handler_cls,
+        )
+        handlers[0].reset_cf_bypass_state.assert_called_once_with()
 
     def test_site_wide_cf_challenge_does_not_soft_ban_worker(self):
         """BFR-024: a challenge every proxy sees must not burn the pool.

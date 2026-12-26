@@ -56,7 +56,7 @@ Common issues and their solutions for JAVDB AutoSpider.
 - Compare the tag and actor markup of one detail page with the parsers. A strict rule that drops movies on real data never triggers this.
 
 **Daily spider fails with "Index guard: ..."**
-- A daily run checks its index scan before it fetches any detail page or opens a session, so a failure here stages nothing and a rerun starts clean (BFR-052). Ad-hoc runs (`--url`) and `--href-file` runs are not checked and never get the warning below.
+- A daily run checks its index scan before it fetches any detail page or opens a session, so a failure here stages nothing and a rerun starts clean (BFR-052). Ad-hoc runs (`--url`) and `--href-file` runs fail here only when no index page at all could be read (`index_pages_unread`), for example because the listing URL does not exist (BFR-055). The other checks and the warning below do not apply to them.
 - `index_pages_unread`: an index page in the daily range could not be read after the full proxy / CF-bypass fallback (or the pool died). Under `--all`, only an unread page followed by a readable one fails the run; unread pages at the end of the sweep still end it. Re-run DailyIngestion the same day, before yesterday-badged movies age out.
 - `index_end_of_content`: a daily page looked like the end of the listing (empty `movie-list`, `empty-message` or "No result"). The homepage never ends inside the scan, so this is markup drift or a block page.
 - `index_page1_not_fresh`: page 1 had no cards, or none carried a today/yesterday badge (`今日新種` / `Today` ...). Page 1 lists the newest magnets, so this is badge, tag or card markup drift, not a quiet day.
