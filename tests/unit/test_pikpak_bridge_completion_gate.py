@@ -988,3 +988,89 @@ def test_re_added_copy_outside_the_scan_keeps_its_outcome(bridge, monkeypatch):
     assert clients["http://qb"].deleted == [([HASH], True)]
     assert clients["http://adhoc"].deleted == []
     assert bridge.offloaded == []
+
+
+# Regression: while the hash lookup failed (HTTP 414), completed tasks lost
+# their qB copy but stayed 'submitted', and no later run looked at them again.
+GONE = "b" * 40
+GONE_AT = datetime(2026, 11, 24, 20, 30)
+GONE_ROW = (GONE, "task-gone submitted_at=2026-11-24 20:30:00")
+
+
+@pytest.fixture
+def closed(bridge, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        svc, "_close_submitted_history",
+        lambda submissions, session_id: calls.append(list(submissions)) or len(submissions),
+    )
+    monkeypatch.setattr(
+        svc, "load_submitted_pikpak_tasks", lambda: {GONE: ("task-gone", GONE_AT)},
+    )
+    return calls
+
+
+def _gone_task(phase):
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-gone", "phase": phase}]}]
+
+
+def test_completed_task_without_a_qb_copy_is_closed(bridge, closed):
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    result = bridge()
+
+    assert closed == [[GONE_ROW]]
+    assert FakeQB.last.deleted == []
+    assert result["errors"] == []
+
+
+def test_completed_task_is_closed_when_qb_has_nothing_to_process(bridge, closed, monkeypatch):
+    monkeypatch.setattr(FakeQB, "get_torrents_multiple_categories", lambda self, c, torrent_filter="downloading": [])
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    result = bridge()
+
+    assert closed == [[GONE_ROW]]
+    assert result["errors"] == []
+
+
+@pytest.mark.parametrize("phase", ["PHASE_TYPE_RUNNING", svc.PIKPAK_PHASE_ERROR, None])
+def test_unconfirmed_task_without_a_qb_copy_stays_submitted(bridge, closed, phase):
+    if phase:
+        _gone_task(phase)
+
+    bridge()
+
+    assert closed == []
+
+
+def test_missing_qb_copy_is_not_trusted_after_a_failed_lookup(bridge, closed, monkeypatch):
+    def boom(self, hashes):
+        raise RuntimeError("qB lookup down")
+
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", boom)
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    bridge()
+
+    assert closed == []
+
+
+def test_task_with_a_newer_qb_copy_is_not_closed(bridge, closed, monkeypatch):
+    newer = {**TORRENT, "hash": GONE, "added_on": (datetime.now() + timedelta(hours=1)).timestamp()}
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", lambda self, hashes: [newer])
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    bridge()
+
+    assert closed == []
+
+
+def test_failed_close_is_reported(bridge, closed, monkeypatch):
+    def boom(submissions, session_id):
+        raise RuntimeError("D1 down")
+
+    monkeypatch.setattr(svc, "_close_submitted_history", boom)
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    assert len(bridge()["errors"]) == 1

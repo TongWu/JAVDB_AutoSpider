@@ -312,6 +312,49 @@ def db_append_pikpak_history(
         return cur.lastrowid
 
 
+def db_close_submitted_pikpak_history(
+    submissions: List[Tuple[str, str]],
+    db_path: Optional[str] = None,
+    *,
+    session_id: Any,
+) -> int:
+    """Append a ``success`` row for each ``submitted`` row still newest for its hash.
+
+    *submissions* are ``(TorrentHash, ErrorMessage)`` pairs, with ErrorMessage
+    ``"<task_id> submitted_at=<time>"``: a task submitted later for the same
+    hash is not closed. The new row copies the submitted one; its upload date is
+    that submission time, and the qB deletion date is unknown and stays empty.
+    Returns the number of rows added; raises when D1 did not store them.
+    """
+    _ensure_imports()
+    added = 0
+    CHUNK = 45  # two parameters each; D1 allows 100 per statement
+    with _get_db(db_path or _OPERATIONS_DB_PATH) as conn:
+        failures_before = getattr(conn, "d1_failure_count", 0)
+        for i in range(0, len(submissions), CHUNK):
+            chunk = submissions[i:i + CHUNK]
+            added += conn.execute(
+                f"""INSERT INTO PikpakHistory
+                   (TorrentHash, TorrentName, Category, MagnetUri,
+                    DateTimeAddedToQb, DateTimeDeletedFromQb,
+                    DateTimeUploadedToPikpak, TransferStatus, ErrorMessage,
+                    SessionId)
+                   SELECT TorrentHash, TorrentName, Category, MagnetUri,
+                          DateTimeAddedToQb, '',
+                          substr(ErrorMessage, instr(ErrorMessage, ' submitted_at=') + 14),
+                          'success', '', ?
+                   FROM PikpakHistory AS p
+                   WHERE (TorrentHash, ErrorMessage) IN (VALUES {','.join(['(?, ?)'] * len(chunk))})
+                     AND TransferStatus = 'submitted'
+                     AND NOT EXISTS (SELECT 1 FROM PikpakHistory AS n
+                                     WHERE n.TorrentHash = p.TorrentHash AND n.Id > p.Id)""",
+                (session_id, *(value for pair in chunk for value in pair)),
+            ).rowcount
+        if getattr(conn, "d1_failure_count", 0) > failures_before:
+            raise RuntimeError("D1 PikpakHistory write failed")
+    return added
+
+
 # ── Rollback interface ───────────────────────────────────────────────────
 
 

@@ -647,6 +647,20 @@ def load_expired_pikpak_hashes():
     }
 
 
+def _close_submitted_history(submissions, session_id):
+    """Record ``success`` for ``(hash, ErrorMessage)`` submitted rows; returns the rows added.
+
+    shortcut: DB backend only, the CSV history keeps the 'submitted' rows; also
+    write them there if CSV-only mode ever needs it.
+    """
+    from javdb.infra.config import use_sqlite
+
+    if not use_sqlite():
+        return 0
+    from javdb.storage.repos.operations_repo import OperationsRepo
+    return OperationsRepo(session_id=session_id).close_submitted_pikpak_history(submissions)
+
+
 # --------------------------
 # Main Logic
 # --------------------------
@@ -845,7 +859,14 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     ]
     logger.info(f"Filtered {len(old_torrents)} torrents older than {days} days")
 
-    if not old_torrents:
+    # Submitted tasks with no qB copy left on any instance: an earlier run deleted
+    # it but could not record the success. Not trusted when a lookup failed.
+    without_copy = [] if submitted_lookup_failed else [
+        h for h, (_, submitted_at) in submitted_tasks.items()
+        if submitted_at and h not in torrent_qb_map and h not in has_newer_copy
+    ]
+
+    if not old_torrents and not without_copy:
         logger.info("No torrents to process.")
         return {
             'total_torrents': len(torrents),
@@ -1041,7 +1062,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
         errors.append("PikpakHistory unreadable")
         to_upload = []
     awaiting_check = [t for t in old_torrents if t['hash'] in submitted_tasks]
-    if awaiting_check:
+    if awaiting_check or without_copy:
         logger.info(f"Checking {len(awaiting_check)} previously submitted PikPak tasks...")
         try:
             task_phases = asyncio.run(fetch_pikpak_task_phases(PIKPAK_EMAIL, PIKPAK_PASSWORD))
@@ -1080,6 +1101,23 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                 logger.info(f"PikPak task {task_id} still {phase}: {torrent['name']}")
                 _pause(torrent)  # re-pause in case an earlier pause failed
                 awaiting_pikpak.append(torrent)
+        if without_copy and task_phases is not None:
+            completed = [
+                (h, f"{task_id}{_SUBMITTED_AT_SEP}{submitted_at:%Y-%m-%d %H:%M:%S}")
+                for h in without_copy
+                for task_id, submitted_at in [submitted_tasks[h]]
+                if task_phases.get(task_id, ('',))[0] == PIKPAK_PHASE_COMPLETE
+            ]
+            try:
+                closed = _close_submitted_history(completed, session_id) if completed else 0
+                logger.info(
+                    f"{len(without_copy)} submitted PikPak tasks have no qBittorrent copy: "
+                    f"{closed} completed ones recorded as success, "
+                    f"{len(without_copy) - len(completed)} not confirmed by PikPak and left as is"
+                )
+            except Exception as e:
+                logger.error(f"Failed to record completed PikPak tasks: {e}")
+                errors.append(f"PikpakHistory success backfill failed: {e}")
 
     if batch_mode:
         logger.info("Using batch mode: uploading all torrents in one session")

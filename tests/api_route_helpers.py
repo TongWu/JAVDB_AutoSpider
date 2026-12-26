@@ -8,17 +8,13 @@ from typing import Any
 
 def iter_effective_routes(app: Any) -> Iterator[Any]:
     """Yield concrete routes across FastAPI eager and lazy router internals."""
-
-    def expand(route: Any) -> Iterator[Any]:
-        effective_candidates = getattr(route, "effective_candidates", None)
-        if callable(effective_candidates):
-            for candidate in effective_candidates():
-                yield from expand(candidate)
-            return
-        yield route
-
     for route in app.routes:
-        yield from expand(route)
+        # effective_candidates() holds bare candidates without a path since 0.168.5.
+        effective_route_contexts = getattr(route, "effective_route_contexts", None)
+        if callable(effective_route_contexts):
+            yield from effective_route_contexts()
+        else:
+            yield route
 
 
 def route_paths(app: Any) -> set[str]:

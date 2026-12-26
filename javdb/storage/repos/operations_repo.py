@@ -425,6 +425,14 @@ class OperationsRepo:
             if_latest=if_latest,
         )
 
+    def close_submitted_pikpak_history(self, submissions: List[tuple]) -> int:
+        """Append a ``success`` row for each ``(TorrentHash, ErrorMessage)`` still
+        the newest, ``submitted`` row of its hash."""
+        from javdb.storage.db._db_operations import db_close_submitted_pikpak_history
+        return db_close_submitted_pikpak_history(
+            submissions, session_id=self._resolve_session(None), db_path=self._db_path,
+        )
+
     def list_pikpak_history(
         self,
         limit: int = 50,
