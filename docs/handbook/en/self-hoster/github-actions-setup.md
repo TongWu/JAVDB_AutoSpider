@@ -380,7 +380,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `RestoreRunReports.yml` | Manual dispatch | Commit a failed run's reports from its encrypted artifact (Commit Results only runs on success). Only DailyIngestion/AdHocIngestion runs from the branch it is dispatched on are accepted, and it refuses while an ingestion run on that branch is still queued or running; files changed on the branch since that run's commit are skipped, and the D1 outbox/drift logs are never restored. Input: `run_id` |
 | `StaleSessionCleanup.yml` | Daily cron | Auto-cleanup sessions stuck > 48h |
 | `CFBypassProbe.yml` | Manual dispatch / scoped branch push | Read-only diagnostic sweep over the proxy pool's CloudFlare bypass tier. Inputs: `proxies`, `limit`, `target`, `verbose`, `bench`, `ports`, `runner` |
-| `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass. Inputs: `only`, `delay`, `runner` |
+| `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass, or test sharing the current session without logging in. Inputs: `mode`, `only`, `delay`, `runner` |
 | `AmuleLink.yml` | Manual dispatch | Show aMule downloads, or send one ed2k link and record it in D1. Inputs: `action` (`status` / `submit`), `video_code`, `link`, `save` |
 | `Migration.yml` | Manual dispatch | Database migration runner |
 | `BackfillTorrentQuality.yml` | Manual dispatch | BFR-052 one-off: re-fetch detail pages to fill TorrentHistory `ResolutionType` / `FileCount` in batches. Dry run unless `dry_run=false` + `confirm_production=I-UNDERSTAND`. Inputs: `after_id`, `requests_so_far`, `limit`, `max_batches`, `since`, `no_proxy` |
@@ -491,22 +491,23 @@ what each mode reports.
 
 ### ProxyLoginProbe Workflow
 
-`ProxyLoginProbe.yml` runs `apps.cli.ops.login_probe`: the real JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy.
+In its default `login` mode, `ProxyLoginProbe.yml` runs `apps.cli.ops.login_probe`: the real JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy. The `session-*` modes never log in; see `mode` below. In `login` mode:
 
 - Per proxy it reports whether the login passed, the login page's status and `server` / `cf-mitigated` headers, and the login error message.
 - A failed login POST reports its own `cf-mitigated` value: `none` means the 403 came from JavDB's origin rather than a Cloudflare block.
 - Read-only: the cookie is discarded; nothing is written to config, D1 or the login-state DO. Results land in the job summary.
-- Each dispatch performs up to 3 login attempts per probed proxy on the JavDB account, so use `only` to probe a few at a time.
+- Each `login` dispatch performs up to 3 login attempts per probed proxy on the JavDB account, so use `only` to probe a few at a time.
 
 Manual dispatch inputs:
 
 | Input | Default | Purpose |
 |---|---|---|
-| `only` | `''` | Comma-separated proxy names. Empty = every proxy in `PROXY_POOL`. |
-| `delay` | `20` | Seconds between proxies. |
+| `mode` | `login` | `login` logs in per proxy. `session-sequential` / `session-concurrent` never log in: they run [`session_share_probe`](../developer/cli-reference.md#session-share-probe-cli) with the coordinator's current cookie. |
+| `only` | `''` | `login` mode: comma-separated proxy names. Empty = every proxy in `PROXY_POOL`. |
+| `delay` | `20` | `login` mode: seconds between proxies. |
 | `runner` | `ubuntu-latest` | Runner type: `ubuntu-latest` or `self-hosted`. Use the tier `DailyIngestion` runs on. |
 
-It needs the same secrets and variables as the daily login: the proxy pool (`PROXY_POOL_JSON`, or the coordinator roster), `JAVDB_USERNAME`, `JAVDB_PASSWORD`, and the `CF_BYPASS_*` variables. See the [CLI Reference](../developer/cli-reference.md#proxy-login-probe-cli).
+It needs the same secrets and variables as the daily login: the proxy pool (`PROXY_POOL_JSON`, or the coordinator roster), `JAVDB_USERNAME`, `JAVDB_PASSWORD`, and the `CF_BYPASS_*` variables. The `session-*` modes get no JavDB credentials and always need `PROXY_COORDINATOR_URL` and `PROXY_COORDINATOR_TOKEN`. See the [CLI Reference](../developer/cli-reference.md#proxy-login-probe-cli).
 
 ### Media Servers secret {#media-servers-secret}
 

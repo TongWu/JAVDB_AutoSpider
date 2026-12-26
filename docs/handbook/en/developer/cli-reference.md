@@ -30,6 +30,7 @@ python3 -m apps.cli.<command> [options]
 - [Event Spine Consumer CLI](#event-spine-consumer-cli) (`apps.cli.ops.events`)
 - [Site-Contract Sentinel CLI](#site-contract-sentinel-cli) (`apps.cli.ops.sentinel`)
 - [Proxy Login Probe CLI](#proxy-login-probe-cli) (`apps.cli.ops.login_probe`)
+- [Session Share Probe CLI](#session-share-probe-cli) (`apps.cli.ops.session_share_probe`)
 - [CF Bypass Probe CLI](#cf-bypass-probe-cli) (`apps.cli.ops.cf_bypass_probe`)
 - [Config Generator CLI](#config-generator-cli) (`apps.cli.ops.config_generator`)
 - [Complete Spider Argument Reference](#complete-spider-argument-reference)
@@ -1123,6 +1124,24 @@ Runs the JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy and repo
 ```bash
 python3 -m apps.cli.ops.login_probe --only Milan-ARM1,USEast-VA-Node5
 ```
+
+---
+
+## Session Share Probe CLI
+
+**Module:** `apps.cli.ops.session_share_probe`
+
+Sends the session cookie the coordinator already holds through the `PROXY_POOL` proxies and reports, per proxy, whether JavDB served a logged-in page. It answers whether one session works from several proxies.
+
+- Never logs in, publishes or invalidates login state, or reports proxy health. Requests are direct only, since the bypass service cannot carry the cookie.
+- Each proxy sends at most one request every 28–32 s. An `--stage concurrent` run takes about 20 minutes.
+- Starts only when the runner registry lists no live runner, and stops when one appears. `SubscriptionMonitor.yml` and `BackfillTorrentQuality.yml` do not register, so check for those yourself.
+- Also stops when the session is lost (confirmed once through the proxy that owns the login), on a ban page, when 3 proxies are blocked, or when the login-state version changes.
+- In GitHub Actions, run `ProxyLoginProbe.yml` with `mode` set to `session-sequential` or `session-concurrent`.
+
+| Argument | Description | Default |
+|---|---|---|
+| `--stage` | `sequential`: one request per proxy. `concurrent`: 2, then 5, then all proxies at once, the last step for 25 detail pages each | required |
 
 ---
 

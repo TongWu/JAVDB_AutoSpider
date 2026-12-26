@@ -4,6 +4,10 @@ name: Proxy Login Probe
 # BFR-051: run the JavDB login once through each PROXY_POOL proxy and report
 # which ones pass. Read-only: the cookie is discarded and nothing is written to
 # config, D1 or the login-state DO. Each run logs in once per probed proxy.
+#
+# The session-* modes never log in: they send the cookie the coordinator already
+# holds through the pool, to learn whether one session works from many proxies.
+# They get no JavDB credentials at all.
 
 permissions:
   contents: read
@@ -11,13 +15,22 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'login = log in per proxy; session-* = reuse the shared session, no login'
+        required: false
+        default: 'login'
+        type: choice
+        options:
+          - 'login'
+          - 'session-sequential'
+          - 'session-concurrent'
       only:
-        description: 'Comma-separated proxy names to probe (empty = all)'
+        description: 'Login mode: comma-separated proxy names to probe (empty = all)'
         required: false
         default: ''
         type: string
       delay:
-        description: 'Seconds between proxies'
+        description: 'Login mode: seconds between proxies'
         required: false
         default: '20'
         type: string
@@ -38,7 +51,7 @@ jobs:
   probe:
     name: Probe
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     environment: Production
     env:
       TZ: Asia/Singapore
@@ -55,6 +68,7 @@ jobs:
 
       - name: Install local captcha OCR (ddddocr)
         # Same solver DailyIngestion uses; without it login falls back to the AI solver.
+        if: inputs.mode == 'login'
         continue-on-error: true
         run: pip install -r requirements-captcha.txt
 
@@ -69,8 +83,8 @@ jobs:
           VAR_CF_BYPASS_ENABLED: ${{ vars.CF_BYPASS_ENABLED || 'True' }}
           VAR_CF_BYPASS_VIA_PROXY: ${{ vars.CF_BYPASS_VIA_PROXY || 'False' }}
           VAR_CF_BYPASS_PORT_MAP_JSON: ${{ vars.CF_BYPASS_PORT_MAP_JSON || '{}' }}
-          VAR_JAVDB_USERNAME: ${{ secrets.JAVDB_USERNAME }}
-          VAR_JAVDB_PASSWORD: ${{ secrets.JAVDB_PASSWORD }}
+          VAR_JAVDB_USERNAME: ${{ inputs.mode == 'login' && secrets.JAVDB_USERNAME || '' }}
+          VAR_JAVDB_PASSWORD: ${{ inputs.mode == 'login' && secrets.JAVDB_PASSWORD || '' }}
           VAR_GPT_API_URL: ${{ secrets.GPT_API_URL }}
           VAR_GPT_API_KEY: ${{ secrets.GPT_API_KEY }}
           VAR_CAPTCHA_MODEL: ${{ vars.CAPTCHA_MODEL || 'qwen-vl-ocr' }}
@@ -80,7 +94,14 @@ jobs:
         run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool required
 
       - name: Probe login per proxy
+        if: inputs.mode == 'login'
         env:
           INPUT_ONLY: ${{ inputs.only }}
           INPUT_DELAY: ${{ inputs.delay }}
         run: python3 -m apps.cli.ops.login_probe --only "$INPUT_ONLY" --delay "${INPUT_DELAY:-20}"
+
+      - name: Probe the shared session (no login)
+        if: startsWith(inputs.mode, 'session-')
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+        run: python3 -m apps.cli.ops.session_share_probe --stage "${INPUT_MODE#session-}"

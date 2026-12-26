@@ -370,7 +370,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `RestoreRunReports.yml` | 手动触发 | 从失败 run 的加密附件中恢复报告并提交（Commit Results 只在成功时运行）。只接受与触发分支相同分支上的 DailyIngestion/AdHocIngestion run，且该分支上仍有排队或运行中的 ingestion run 时会拒绝执行；自该 run 所用提交之后分支上已改动过的文件会被跳过，D1 恢复队列和漂移日志不会被恢复。输入：`run_id` |
 | `StaleSessionCleanup.yml` | 每日定时 | 自动清理超过 48 小时的卡住会话 |
 | `CFBypassProbe.yml` | 手动触发 / 指定分支 push | 对代理池的 CloudFlare 绕过层做只读诊断扫描。输入：`proxies`、`limit`、`target`、`verbose`、`bench`、`ports`、`runner` |
-| `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过。输入：`only`、`delay`、`runner` |
+| `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过；也可以在不登录的情况下测试共享当前会话。输入：`mode`、`only`、`delay`、`runner` |
 | `AmuleLink.yml` | 手动触发 | 查看 aMule 的下载，或提交一条 ed2k 链接并记录到 D1。输入：`action`（`status` / `submit`）、`video_code`、`link`、`save` |
 | `Migration.yml` | 手动触发 | 数据库迁移运行器 |
 | `BackfillTorrentQuality.yml` | 手动触发 | BFR-052 一次性工具：分批重新抓取详情页，补全 TorrentHistory 的 `ResolutionType` / `FileCount`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。输入：`after_id`、`requests_so_far`、`limit`、`max_batches`、`since`、`no_proxy` |
@@ -468,22 +468,23 @@ run 无法回答的问题 —— 因为绕过层上的失败只在 `DEBUG` 级�
 
 ### ProxyLoginProbe 工作流
 
-`ProxyLoginProbe.yml` 运行 `apps.cli.ops.login_probe`：通过 `PROXY_POOL` 里的每个代理跑真实的 JavDB 登录（最多 3 次尝试）。
+`ProxyLoginProbe.yml` 默认的 `login` 模式运行 `apps.cli.ops.login_probe`：通过 `PROXY_POOL` 里的每个代理跑真实的 JavDB 登录（最多 3 次尝试）。`session-*` 模式从不登录，见下面的 `mode`。`login` 模式下：
 
 - 每个代理会报告：登录是否通过，登录页的状态码和 `server` / `cf-mitigated` 响应头，以及登录的错误信息。
 - 登录 POST 失败时会带上它自己的 `cf-mitigated` 值：`none` 表示这个 403 来自 JavDB 源站，而不是 Cloudflare 拦截。
 - 只读：cookie 直接丢弃，不写配置、D1，也不改登录状态 DO。结果写在 job summary 里。
-- 每次触发都会用 JavDB 账号对每个被测代理最多登录 3 次，所以可以用 `only` 一次只测几个。
+- 每次以 `login` 模式触发都会用 JavDB 账号对每个被测代理最多登录 3 次，所以可以用 `only` 一次只测几个。
 
 手动触发的输入：
 
 | 输入 | 默认值 | 用途 |
 |---|---|---|
-| `only` | `''` | 逗号分隔的代理名。留空表示 `PROXY_POOL` 中的全部代理。 |
-| `delay` | `20` | 代理之间间隔的秒数。 |
+| `mode` | `login` | `login` 对每个代理登录。`session-sequential` / `session-concurrent` 从不登录：用协调器当前的 cookie 运行 [`session_share_probe`](../developer/cli-reference.md#会话共享探测-cli)。 |
+| `only` | `''` | `login` 模式：逗号分隔的代理名。留空表示 `PROXY_POOL` 中的全部代理。 |
+| `delay` | `20` | `login` 模式：代理之间间隔的秒数。 |
 | `runner` | `ubuntu-latest` | Runner 类型：`ubuntu-latest` 或 `self-hosted`。与 `DailyIngestion` 用同一档。 |
 
-它需要与每日登录相同的 secrets 和变量：代理池（`PROXY_POOL_JSON` 或 coordinator 名册）、`JAVDB_USERNAME`、`JAVDB_PASSWORD` 以及 `CF_BYPASS_*` 变量。见 [CLI 参考](../developer/cli-reference.md#代理登录探测-cli)。
+它需要与每日登录相同的 secrets 和变量：代理池（`PROXY_POOL_JSON` 或 coordinator 名册）、`JAVDB_USERNAME`、`JAVDB_PASSWORD` 以及 `CF_BYPASS_*` 变量。`session-*` 模式拿不到 JavDB 账号密码，但始终需要 `PROXY_COORDINATOR_URL` 和 `PROXY_COORDINATOR_TOKEN`。见 [CLI 参考](../developer/cli-reference.md#代理登录探测-cli)。
 
 ### 媒体服务器 secret {#media-servers-secret}
 

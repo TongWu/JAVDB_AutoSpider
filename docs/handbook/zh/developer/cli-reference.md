@@ -30,6 +30,7 @@ python3 -m apps.cli.<command> [options]
 - [事件主线消费者 CLI](#事件主线消费者-cli)（`apps.cli.ops.events`）
 - [站点契约哨兵 CLI](#站点契约哨兵-cli)（`apps.cli.ops.sentinel`）
 - [代理登录探测 CLI](#代理登录探测-cli)（`apps.cli.ops.login_probe`）
+- [会话共享探测 CLI](#会话共享探测-cli)（`apps.cli.ops.session_share_probe`）
 - [CF Bypass Probe CLI](#cf-bypass-probe-cli)（`apps.cli.ops.cf_bypass_probe`）
 - [Config Generator CLI](#config-generator-cli)（`apps.cli.ops.config_generator`）
 - [Spider 完整参数参考](#spider-完整参数参考)
@@ -1069,6 +1070,24 @@ python3 -m apps.cli.ops.sentinel --capture-anchors --url <detail-url> [--url ...
 ```bash
 python3 -m apps.cli.ops.login_probe --only Milan-ARM1,USEast-VA-Node5
 ```
+
+---
+
+## 会话共享探测 CLI
+
+**模块：** `apps.cli.ops.session_share_probe`
+
+把协调器已持有的会话 cookie 通过 `PROXY_POOL` 里的各个代理发出，逐个代理报告 JavDB 返回的是不是已登录页面。用来回答同一个会话能否在多个代理上使用。
+
+- 从不登录，不发布也不作废登录状态，不上报代理健康度。只发直连请求，因为绕过服务带不了 cookie。
+- 每个代理最多每 28–32 秒发一个请求。`--stage concurrent` 一次约 20 分钟。
+- 只有 runner 注册表里没有存活的 runner 时才启动，运行中一旦出现就停止。`SubscriptionMonitor.yml` 和 `BackfillTorrentQuality.yml` 不会注册，需要自己确认它们没在运行。
+- 会话丢失（通过持有登录的代理确认一次）、出现封禁页、3 个代理被拦截，或登录状态版本变化时，也会停止。
+- 在 GitHub Actions 中触发 `ProxyLoginProbe.yml`，把 `mode` 设为 `session-sequential` 或 `session-concurrent`。
+
+| 参数 | 说明 | 默认值 |
+|---|---|---|
+| `--stage` | `sequential`：每个代理一个请求。`concurrent`：依次用 2 个、5 个、全部代理同时请求，最后一步每个代理 25 个详情页 | 必填 |
 
 ---
 
