@@ -33,7 +33,7 @@ from javdb.spider.fetch.login_coordinator import (
 )
 from javdb.spider.runtime.sleep import (
     MovieSleepManager, PenaltyTracker, DualWindowThrottle,
-    COMPOSITE_MULTIPLIER_CAP, ABSOLUTE_MAX_SLEEP,
+    ABSOLUTE_MAX_SLEEP,
 )
 import javdb.spider.runtime.state as state
 
@@ -120,7 +120,6 @@ def create_workers(
     capped_proxies: set = set()
     drain_lock = threading.Lock()
     drain_done: list[bool] = [False]
-    shared_penalty_tracker = PenaltyTracker()
 
     if process_fn is None:
         def process_fn(ctx, task):
@@ -144,7 +143,6 @@ def create_workers(
                 coordinator=coord,
                 sleep_min=0.01,
                 sleep_max=0.02,
-                penalty_tracker=shared_penalty_tracker,
                 banned_proxies=banned_proxies,
                 capped_proxies=capped_proxies,
                 drain_lock=drain_lock,
@@ -672,14 +670,6 @@ class TestSleepManagerHumanLike:
         seq2 = [mgr2.get_sleep_time() for _ in range(30)]
         assert seq1 != seq2
 
-    def test_volume_multiplier_increases_sleep_range(self):
-        """High volume (N=200) should widen the effective sleep range."""
-        mgr = MovieSleepManager(10.0, 20.0)
-        before_min, before_max = mgr.sleep_min, mgr.sleep_max
-        mgr.apply_volume_multiplier(200)
-        assert mgr.sleep_min > before_min
-        assert mgr.sleep_max > before_max
-
     def test_penalty_tracker_raises_sleep_dynamically(self):
         """Recording CF/failure events dynamically raises effective sleep range."""
         pt = PenaltyTracker()
@@ -705,21 +695,6 @@ class TestSleepManagerHumanLike:
         time.sleep(0.15)
         assert pt.get_penalty_factor() == 1.0
 
-    def test_composite_cap_prevents_runaway(self):
-        """Even with max volume + penalty, effective multiplier is bounded.
-        Overflow adds a small flat bonus, not unbounded growth."""
-        pt = PenaltyTracker()
-        for _ in range(10):
-            pt.record_event()
-
-        mgr = MovieSleepManager(8.0, 25.0, penalty_tracker=pt)
-        mgr.apply_volume_multiplier(200)
-
-        eff_min, eff_max = mgr._effective_range()
-        max_overflow = mgr._volume_max_mult * pt.get_penalty_factor() - COMPOSITE_MULTIPLIER_CAP
-        overflow_bonus = max(0, max_overflow) * 2.0
-        assert eff_max <= mgr.base_max * COMPOSITE_MULTIPLIER_CAP + overflow_bonus + 1
-
     def test_absolute_max_sleep_ceiling(self):
         """Non-micro-break samples should respect ABSOLUTE_MAX_SLEEP.
         Micro-breaks are exempt by design."""
@@ -728,7 +703,7 @@ class TestSleepManagerHumanLike:
             pt.record_event()
 
         mgr = MovieSleepManager(8.0, 25.0, penalty_tracker=pt)
-        mgr.apply_volume_multiplier(200)
+        mgr.set_global_factor(9.0)
 
         eff_min, eff_max = mgr._effective_range()
         normal_violations = 0

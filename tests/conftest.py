@@ -61,6 +61,13 @@ def _no_health_backoff(monkeypatch):
     monkeypatch.setattr(_do_client_base_mod, "_HEALTH_BACKOFF_SEC", 0.0)
 
 
+@pytest.fixture(autouse=True)
+def _forget_proxy_records():
+    """Penalties are kept per proxy for the whole process: start every test clean."""
+    from javdb.spider.runtime import sleep
+    sleep._proxy_records.clear()
+
+
 @pytest.fixture
 def rclone_root_present(monkeypatch):
     """Skip the purge executors' configured-root check (it calls rclone)."""

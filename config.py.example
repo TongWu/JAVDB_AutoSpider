@@ -508,7 +508,9 @@ LOGIN_VERIFICATION_URLS = [
 ]
 
 # Sleep time configuration (in seconds)
-# MOVIE_SLEEP_MIN/MAX are auto-tuned by the adaptive sleep system (MovieSleepManager).
+# Every job runs at one pace: about 21 s per page and proxy (base range 8.4-34.4 s).
+# Only push-back from the site makes a proxy slower. A lower range than the default is
+# faster than anything tested and can get proxies banned (ADR-067).
 # Override only for CI/testing via env var VAR_MOVIE_SLEEP (e.g. "0,0").
 # All cooldowns (CF, fallback, login retry) are derived adaptively from MovieSleepManager.
 

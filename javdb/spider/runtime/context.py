@@ -852,6 +852,11 @@ class SpiderRuntime:
             self._apply_movie_claim_recommendation(result.movie_claim_recommended)
             legacy_state._sync_legacy_globals_from_runtime(self)
             self._apply_sleep_runner_count(len(result.active_runners))
+            # Brakes hold from the start, since a batch can end before its first
+            # heartbeat. Bans wait for it: there is no proxy pool to ban in yet.
+            self._apply_active_signals(
+                [s for s in result.active_signals if s.kind != "ban_proxy"]
+            )
         except legacy_state.RunnerRegistryUnavailable:
             legacy_state.logger.warning(
                 "Runner-registry register failed at startup; continuing without registry coordination this run",

@@ -37,9 +37,6 @@ def fake_fetch(monkeypatch):
         def sleep(self):
             pass
 
-        def apply_volume_multiplier(self, *args, **kwargs):
-            pass
-
     monkeypatch.setattr(index_mod, '_sleep_manager', lambda runtime=None: _NoSleep())
 
     def _install(fresh_by_page: dict, default_fresh: int = 0):
@@ -427,9 +424,6 @@ class TestUnreadableBudget:
             def sleep(self):
                 pass
 
-            def apply_volume_multiplier(self, *args, **kwargs):
-                pass
-
         monkeypatch.setattr(index_mod, '_sleep_manager', lambda runtime=None: _NoSleep())
         requested = []
 
@@ -579,9 +573,6 @@ class TestIndexGuardInputs:
     def _install_pages(self, monkeypatch, pages):
         class _NoSleep:
             def sleep(self):
-                pass
-
-            def apply_volume_multiplier(self, *args, **kwargs):
                 pass
 
         monkeypatch.setattr(index_mod, '_sleep_manager', lambda runtime=None: _NoSleep())

@@ -113,3 +113,33 @@ class TestIsProxyUsable:
     def test_banned_overrides_is_available(self):
         """Defensive: even if invariant broken (banned + available), reject."""
         assert is_proxy_usable(_FakeProxy(is_available=True, banned=True)) is False
+
+
+def test_every_configured_proxy_has_one_name_everywhere(monkeypatch):
+    """The Rust pool, the bans and the workers each made up their own otherwise."""
+    import runpy
+
+    import javdb.infra.config as infra_config
+    from javdb.proxy.pool import create_proxy_pool_from_config
+    from javdb.spider.fetch.fetch_engine import _stable_proxy_id
+
+    named = {'name': 'A', 'http': 'http://127.0.0.1:7001'}
+    unnamed = {'http': 'http://127.0.0.1:7002'}
+    real_cfg = infra_config.cfg
+    monkeypatch.setattr(infra_config, 'cfg', lambda key, default=None: (
+        [named, unnamed] if key == 'PROXY_POOL' else real_cfg(key, default)))
+    pool = runpy.run_module('javdb.spider.runtime.config')['PROXY_POOL']
+
+    assert pool[0] == named
+    assert 'name' not in unnamed  # the caller's configuration is left alone
+    assert pool[1]['name'] == _stable_proxy_id(unnamed, 9)
+    rust_pool = create_proxy_pool_from_config([pool[1]])
+    assert rust_pool.get_current_proxy_name() == pool[1]['name']
+
+    # So a 429 on an index page also slows that proxy's detail worker.
+    from javdb.spider.runtime import sleep, state
+
+    monkeypatch.setattr(state, 'global_proxy_pool', rust_pool)
+    sleep.penalty_tracker.record_event()
+    worker_record = sleep.proxy_record(_stable_proxy_id(pool[1], 1))
+    assert worker_record.penalty.get_penalty_factor() == 1.30

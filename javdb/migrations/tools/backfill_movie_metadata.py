@@ -340,13 +340,20 @@ def run_backfill_metadata(args: SimpleNamespace) -> int:
     spider_state.initialize_request_handler()
     base_url = cfg('BASE_URL', 'https://javdb.com').rstrip('/')
 
+    from javdb.spider.runtime.bulk import BulkGuard, BulkStop
+
+    guard = BulkGuard() if use_proxy else None
+    if guard is not None:
+        try:
+            guard.check()
+        except BulkStop as stop:
+            logger.warning("MovieMetadata backfill not started: %s", stop)
+            return 0
+
     ok = failed = login_gated = 0
     if parallel_mode:
         from javdb.spider.fetch.fetch_engine import FetchEngine
 
-        movie_sleep_mgr.apply_volume_multiplier(
-            total, num_workers=len(PROXY_POOL),
-        )
         engine = FetchEngine.simple(
             parse_fn=_backfill_metadata_parse,
             use_cookie=True,
@@ -373,9 +380,11 @@ def run_backfill_metadata(args: SimpleNamespace) -> int:
                 )
                 ok += ok_delta
                 failed += failed_delta
-        except KeyboardInterrupt:
-            parallel_interrupted = True
-            logger.warning("Keyboard interrupt — shutting down engine …")
+                if pause := guard.check():
+                    engine.pause(pause)
+        except (KeyboardInterrupt, BulkStop) as why:
+            parallel_interrupted = isinstance(why, KeyboardInterrupt)
+            logger.warning("%s — shutting down engine …", str(why) or "Keyboard interrupt")
             orphaned = engine.shutdown(timeout=30)
             orphaned_count = len(orphaned)
             for result in engine.drain_remaining():
@@ -387,7 +396,7 @@ def run_backfill_metadata(args: SimpleNamespace) -> int:
         else:
             engine.shutdown()
 
-        if parallel_interrupted:
+        if parallel_interrupted or orphaned_count:
             logger.warning(
                 "MovieMetadata backfill interrupted (parallel, %d workers). "
                 "%d task(s) orphaned; re-run backfill to continue.",
@@ -420,12 +429,14 @@ def run_backfill_metadata(args: SimpleNamespace) -> int:
                 )
                 failed += 1
             if i < total:
-                # Intentional non-cryptographic jitter for crawl timing (anti-ban).
-                time.sleep(
-                    random.uniform(  # noqa: S311
-                        movie_sleep_mgr.base_min, movie_sleep_mgr.base_max
-                    )
-                )
+                movie_sleep_mgr.sleep()
+                if guard is not None:
+                    try:
+                        while pause := guard.check():
+                            time.sleep(pause)
+                    except BulkStop as stop:
+                        logger.warning("Stopped after %d of %d: %s", i, total, stop)
+                        break
 
     log_summary_block(logger, "MovieMetadata Backfill", {
         "OK": ok,

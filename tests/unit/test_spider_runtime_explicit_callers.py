@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from javdb.spider.app import run_service
 from javdb.spider.runtime.context import SpiderRuntime
 from javdb.spider.runtime.sleep import ensure_sleep_runtime
@@ -37,6 +39,33 @@ def test_each_runtime_gets_its_own_sleep_state():
     assert second.sleep.movie_sleep_mgr._penalty_tracker is second.sleep.penalty_tracker
     assert second.sleep.movie_sleep_mgr._throttle is second.sleep.triple_window_throttle
     assert second.sleep.dual_window_throttle is second.sleep.triple_window_throttle
+
+
+@pytest.mark.parametrize("with_runtime", [True, False])
+def test_sequential_penalty_belongs_to_the_proxy_in_use(with_runtime, monkeypatch):
+    """One handler walks the whole pool, so its penalty must follow the proxy."""
+    import javdb.spider.runtime.state as state
+    from javdb.spider.runtime import sleep
+
+    pool = MagicMock()
+    pool.get_current_proxy_name.return_value = "P1"
+    if with_runtime:
+        runtime = SpiderRuntime()
+        runtime.services.proxy_pool = pool
+        tracker = ensure_sleep_runtime(runtime).penalty_tracker
+        manager = runtime.sleep.movie_sleep_mgr
+    else:
+        monkeypatch.setattr(state, "global_proxy_pool", pool)
+        tracker, manager = sleep.penalty_tracker, sleep.movie_sleep_mgr
+    calm = manager._effective_range()
+
+    tracker.record_event()  # an index page got a 429 on P1
+    assert manager._effective_range() > calm
+
+    pool.get_current_proxy_name.return_value = "P2"
+    assert manager._effective_range() == calm
+    # The detail worker of P1 starts slowed down.
+    assert sleep.proxy_record("P1").penalty.get_penalty_factor() == 1.30
 
 
 def test_runtime_request_handler_uses_runtime_sleep(monkeypatch):
@@ -269,8 +298,8 @@ def test_runtime_registry_signals_update_runtime_sleep_not_legacy():
 
     assert runtime.sleep.movie_sleep_mgr._global_factor == 2.5
     assert runtime.sleep.movie_sleep_mgr._pause_until_ms == 88_888
-    assert runtime.sleep.triple_window_throttle.long_max == 10
-    assert runtime.sleep.triple_window_throttle.extra_max == 66
+    assert runtime.sleep.triple_window_throttle.long_max == 7
+    assert runtime.sleep.triple_window_throttle.extra_max == 36
     assert legacy_mgr._global_factor == legacy_factor
     assert legacy_mgr._pause_until_ms == legacy_pause
     assert legacy_mgr._throttle.long_max == legacy_long_max
@@ -343,6 +372,7 @@ def test_runtime_runner_registry_startup_updates_runtime_sleep(monkeypatch):
     from javdb.proxy.coordinator.runner_registry_client import (
         RegisterResult,
         RunnerInfo,
+        Signal,
     )
     from javdb.spider.runtime import sleep as sleep_module
     import javdb.spider.runtime.state as state
@@ -383,6 +413,10 @@ def test_runtime_runner_registry_startup_updates_runtime_sleep(monkeypatch):
         ],
         pool_hash_summary=[],
         server_time_ms=1,
+        active_signals=[
+            Signal(id="t", kind="throttle_global", expires_at_ms=1, created_at_ms=0, factor=2.0),
+            Signal(id="b", kind="ban_proxy", expires_at_ms=1, created_at_ms=0, proxy_id="p"),
+        ],
     )
     legacy_mgr = sleep_module.movie_sleep_mgr
     legacy_long_max = legacy_mgr._throttle.long_max
@@ -419,10 +453,13 @@ def test_runtime_runner_registry_startup_updates_runtime_sleep(monkeypatch):
 
     assert runtime.setup_runner_registry_client() is client
 
-    assert runtime.sleep.triple_window_throttle.long_max == 10
-    assert runtime.sleep.triple_window_throttle.extra_max == 66
+    assert runtime.sleep.triple_window_throttle.long_max == 7
+    assert runtime.sleep.triple_window_throttle.extra_max == 36
     assert legacy_mgr._throttle.long_max == legacy_long_max
     assert legacy_mgr._throttle.extra_max == legacy_extra_max
+    # A brake holds from the start; a ban waits for the heartbeat, when there is a pool.
+    assert runtime.sleep.movie_sleep_mgr._global_factor == 2.0
+    assert runtime.runner_registry.signal_banned_proxies == set()
 
 
 def test_runtime_proxy_coordinator_injects_runtime_sleep(monkeypatch):
@@ -659,29 +696,6 @@ def test_fetch_all_index_pages_parallel_receives_explicit_runtime(monkeypatch):
     )
 
     assert observed["runtime"] is runtime
-
-
-def test_index_post_process_applies_runtime_sleep_volume():
-    import javdb.spider.fetch.index as index
-    import javdb.spider.runtime.state as state
-
-    runtime = SpiderRuntime()
-    ensure_sleep_runtime(runtime)
-    state.clear_active_runtime()
-
-    index._post_process_index_results(
-        {
-            "all_index_results_phase1": [{"href": "/v/a"}],
-            "all_index_results_phase2": [{"href": "/v/b"}],
-        },
-        custom_url="https://javdb.com/actors/EvkJ",
-        parsed_movies_history_phase1={},
-        parsed_movies_history_phase2={},
-        num_workers=1,
-        runtime=runtime,
-    )
-
-    assert runtime.sleep.movie_sleep_mgr.last_volume_total == 2
 
 
 def test_attempt_login_refresh_uses_explicit_runtime_login_state(monkeypatch):
@@ -1015,7 +1029,6 @@ def test_parallel_fetch_backend_start_adjusts_runtime_login_budget(monkeypatch):
         runtime=runtime,
     )
     backend._inherit_login_state = lambda: None
-    backend._inherit_global_volume = lambda _num_workers: None
 
     backend.start()
 
@@ -1062,7 +1075,6 @@ def test_parallel_fetch_backend_start_deducts_runtime_budget_after_attempts(monk
         runtime=runtime,
     )
     backend._inherit_login_state = lambda: None
-    backend._inherit_global_volume = lambda _num_workers: None
 
     backend.start()
 

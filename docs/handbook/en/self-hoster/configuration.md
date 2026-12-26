@@ -200,7 +200,7 @@ the Cloudflare Worker backend reports it as false.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PROXY_POOL` | `list[dict]` | *(see below)* | List of proxy dictionaries. Each entry has keys `name` (optional label), `http`, and `https`. In `single` mode only the first entry is used. In `pool` mode all entries participate with automatic failover. Supported schemes: `http://`, `https://`, `socks5://` (requires `pip install requests[socks]`). Authenticated proxies use the format `http://user:pass@host:port` -- URL-encode special characters in the password (e.g. `@` becomes `%40`). |
+| `PROXY_POOL` | `list[dict]` | *(see below)* | List of proxy dictionaries. Each entry has keys `name` (optional; without it the spider uses `proxy-` and a hash of the host and port), `http`, and `https`. In `single` mode only the first entry is used. In `pool` mode all entries participate with automatic failover. Supported schemes: `http://`, `https://`, `socks5://` (requires `pip install requests[socks]`). Authenticated proxies use the format `http://user:pass@host:port` -- URL-encode special characters in the password (e.g. `@` becomes `%40`). |
 | `PROXY_POOL_MAX_FAILURES` | `int` | `3` | Maximum consecutive failures before a proxy is banned for the current session. Ban records are session-scoped (in-memory only) and reset on each new run. Only applies when `PROXY_MODE = 'pool'`. |
 
 **Default `PROXY_POOL` structure:**
@@ -369,11 +369,51 @@ API endpoint is supported (e.g. `api.gpt.ge`, `api.openai.com`).
 
 ### Sleep Tuning
 
-Sleep intervals between requests are auto-tuned by the adaptive
-`MovieSleepManager`. You generally do not need to configure these. For CI or
-testing, override via the environment variable `VAR_MOVIE_SLEEP` (e.g.
-`"0,0"`). All cooldowns (CloudFlare, fallback, login retry) are derived
-adaptively from the sleep manager.
+Every job runs at one pace, whatever its size: each proxy waits a random
+8.4 to 34.4 seconds before a page, which gives about 21 seconds per page
+([ADR-067](../../../design/ADR-067-Crawl-Pacing/ADR-067-crawl-pacing.md)).
+You generally do not need to configure this.
+
+- A Cloudflare challenge or an HTTP 403, 429 or 503 from JavDB slows that one
+  proxy down by up to 2x for 5 minutes. Nothing speeds the crawl up.
+- `VAR_MOVIE_SLEEP="min,max"` (GitHub Actions variable `MOVIE_SLEEP`)
+  overrides the range. A lower range is faster than anything tested and can
+  get proxies banned for days.
+- A hard limit applies on top: 3 requests in 30 seconds, 22 in 5 minutes and
+  110 in 30 minutes per proxy. The Proxy Coordinator enforces it across
+  runners; without one, each runner enforces it alone.
+- All cooldowns (CloudFlare, fallback, login retry) are derived from the range.
+
+### Bulk Jobs
+
+The torrent quality backfill and the movie metadata backfill fetch far more
+pages than a daily run and share its proxies. When they use a proxy, they
+check these rules as they go:
+
+| Condition | Reaction |
+|---|---|
+| 19:40 to 22:30 Singapore time (daily ingestion and subscription monitor) | Stop |
+| 2,400 requests on one proxy since the job started | Stop |
+| The job got a proxy banned | Stop |
+| JavDB pushed back against two proxies within 10 minutes | Pause for 30 minutes; the second time, for most of the pool at once, or when the pause would end after 19:40, stop |
+
+A stop is not an error: the job logs the reason, exits 0 and can be run again
+to continue. After a ban, find the cause first.
+
+A new run counts from zero, whatever the reason for the stop. Within 24 hours
+of the last run, for example when you go on after 22:30:
+
+- **Torrent quality backfill:** pass the count on, with `requests_so_far` in
+  `BackfillTorrentQuality.yml` or `--requests-so-far` on the command line. The
+  last run prints the value. After the request limit, wait 24 hours.
+- **Movie metadata backfill:** it cannot take over a count, so wait 24 hours.
+
+`BackfillTorrentQuality.yml` runs each batch as its own process. It passes the
+request count from batch to batch, but each batch looks for push-back on its own.
+
+The torrent quality backfill checks the rules between batches of 50 movies. On a
+single proxy such a batch takes about 18 minutes, so use a smaller `--batch-size`
+if the job may still be running at 19:40.
 
 ---
 
@@ -745,7 +785,7 @@ runtime by various modules.
 | `LOG_LEVEL` | `str` | `'INFO'` | Overrides the `LOG_LEVEL` in `config.py` when set as an environment variable. |
 | `LOG_STYLE` | `str` | `'compact'` | Log output format. `'compact'` -- concise single-line. `'plain'` -- standard format. `'verbose'` -- full 4-field format. |
 | `LOG_GITHUB_GROUPS` | `str` | `'auto'` | GitHub Actions log grouping. `'on'` -- always emit `::group::` markers. `'off'` -- never. `'auto'` -- detect CI environment. |
-| `VAR_MOVIE_SLEEP` | `str` | *(none)* | Override adaptive sleep range as `"min,max"` in seconds, e.g. `"0,0"` for CI. |
+| `VAR_MOVIE_SLEEP` | `str` | *(none)* | Override the sleep range as `"min,max"` in seconds. See [Sleep Tuning](#sleep-tuning). |
 
 ### 16.3 Docker-Specific `.env` (`docker/.env.example`)
 

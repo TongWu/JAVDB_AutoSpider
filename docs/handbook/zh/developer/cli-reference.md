@@ -169,7 +169,7 @@ python3 -m apps.cli.spider --href-file hrefs.tsv --output-file Javdb_Backfill.cs
 
 在 GitHub Actions 中，改为手动触发 `DailyIngestion.yml` 并设置 `backfill_after_id`（见 GitHub Actions 配置指南）。
 
-`apps.cli.ops.backfill_torrent_quality` 是另一个一次性工具：它重新抓取详情页，只为填补 BFR-052 之前留空的 TorrentHistory `ResolutionType` / `FileCount`（以及 `HiResIndicator`），不写其他任何数据。参数：`--apply`（默认 dry run）、`--after-id`、`--movie-ids`（精确的 MovieHistory Id，须 > 0，逗号分隔或重复传入；空值会被拒绝；不能与 `--after-id` 同用；会把 `--limit` 提高到能容纳全部 Id）、`--limit`（默认 500）、`--batch-size`（默认 50）、`--since`、`--use-proxy` / `--no-proxy`、`--github-output`、`--recompute-hires`（恢复模式：按已存储的行重新计算 `HiResIndicator`，不抓取）。有写入失败时以退出码 1 结束（`write_failed_ids=`）。操作步骤见[迁移脚本](../ops/migration-scripts.md#backfill_torrent_qualitybfr-052)。
+`apps.cli.ops.backfill_torrent_quality` 是另一个一次性工具：它重新抓取详情页，只为填补 BFR-052 之前留空的 TorrentHistory `ResolutionType` / `FileCount`（以及 `HiResIndicator`），不写其他任何数据。参数：`--apply`（默认 dry run）、`--after-id`、`--movie-ids`（精确的 MovieHistory Id，须 > 0，逗号分隔或重复传入；空值会被拒绝；不能与 `--after-id` 同用；会把 `--limit` 提高到能容纳全部 Id）、`--limit`（默认 500）、`--batch-size`（默认 50）、`--since`、`--use-proxy` / `--no-proxy`、`--github-output`、`--recompute-hires`（恢复模式：按已存储的行重新计算 `HiResIndicator`，不抓取）、`--requests-so-far`（同一任务之前各次运行已用掉的每代理请求数，取自它们输出的 `requests_per_proxy=`）。它遵守[批量任务规则](../self-hoster/configuration.md#批量任务)；停止时打印 `stop_reason=`，退出码为 0。有写入失败时以退出码 1 结束（`write_failed_ids=`）。操作步骤见[迁移脚本](../ops/migration-scripts.md#backfill_torrent_qualitybfr-052)。
 
 ### 完整示例
 

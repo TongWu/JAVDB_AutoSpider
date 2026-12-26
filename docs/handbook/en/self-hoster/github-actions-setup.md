@@ -153,7 +153,7 @@ Python API or call external indexer aggregation.
 | `BASE_URL` | `https://javdb.com` | JavDB base URL |
 | `IGNORE_RELEASE_DATE_FILTER` | `False` | Skip release date filtering |
 | `INCLUDE_DOWNLOADED_IN_REPORT` | `False` | Include already-downloaded movies in reports |
-| `MOVIE_SLEEP` | (adaptive) | Override spider sleep range (e.g. `"2,5"`) |
+| `MOVIE_SLEEP` | `8.4,34.4` | Override the spider sleep range in seconds. A lower range can get proxies banned; see [Sleep Tuning](configuration.md#sleep-tuning) |
 
 ### qBittorrent Variables
 
@@ -383,7 +383,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass. Inputs: `only`, `delay`, `runner` |
 | `AmuleLink.yml` | Manual dispatch | Show aMule downloads, or send one ed2k link and record it in D1. Inputs: `action` (`status` / `submit`), `video_code`, `link`, `save` |
 | `Migration.yml` | Manual dispatch | Database migration runner |
-| `BackfillTorrentQuality.yml` | Manual dispatch | BFR-052 one-off: re-fetch detail pages to fill TorrentHistory `ResolutionType` / `FileCount` in batches. Dry run unless `dry_run=false` + `confirm_production=I-UNDERSTAND`. Inputs: `after_id`, `limit`, `max_batches`, `since`, `no_proxy` |
+| `BackfillTorrentQuality.yml` | Manual dispatch | BFR-052 one-off: re-fetch detail pages to fill TorrentHistory `ResolutionType` / `FileCount` in batches. Dry run unless `dry_run=false` + `confirm_production=I-UNDERSTAND`. Inputs: `after_id`, `requests_so_far`, `limit`, `max_batches`, `since`, `no_proxy` |
 | `TestIngestion.yml` | Push / PR / manual dispatch | Smoke-test the full ingestion path; rollback runs on cleanup |
 | `build-rust-extension.yml` | On push/PR | Build Rust wheel for CI |
 | `unit-tests.yml` | On push/PR | Impact-based test selection |

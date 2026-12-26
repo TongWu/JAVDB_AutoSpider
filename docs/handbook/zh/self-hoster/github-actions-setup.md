@@ -151,7 +151,7 @@ GitHub Actions 部署提供：
 | `BASE_URL` | `https://javdb.com` | JavDB 基础 URL |
 | `IGNORE_RELEASE_DATE_FILTER` | `False` | 跳过发布日期过滤 |
 | `INCLUDE_DOWNLOADED_IN_REPORT` | `False` | 在报告中包含已下载的影片 |
-| `MOVIE_SLEEP` | （自适应） | 覆盖爬虫休眠范围（例如 `"2,5"`） |
+| `MOVIE_SLEEP` | `8.4,34.4` | 覆盖爬虫休眠范围（秒）。更低的范围可能导致代理被封禁；见[休眠调优](configuration.md#休眠调优) |
 
 ### qBittorrent Variables
 
@@ -373,7 +373,7 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过。输入：`only`、`delay`、`runner` |
 | `AmuleLink.yml` | 手动触发 | 查看 aMule 的下载，或提交一条 ed2k 链接并记录到 D1。输入：`action`（`status` / `submit`）、`video_code`、`link`、`save` |
 | `Migration.yml` | 手动触发 | 数据库迁移运行器 |
-| `BackfillTorrentQuality.yml` | 手动触发 | BFR-052 一次性工具：分批重新抓取详情页，补全 TorrentHistory 的 `ResolutionType` / `FileCount`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。输入：`after_id`、`limit`、`max_batches`、`since`、`no_proxy` |
+| `BackfillTorrentQuality.yml` | 手动触发 | BFR-052 一次性工具：分批重新抓取详情页，补全 TorrentHistory 的 `ResolutionType` / `FileCount`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。输入：`after_id`、`requests_so_far`、`limit`、`max_batches`、`since`、`no_proxy` |
 | `TestIngestion.yml` | Push / PR / 手动触发 | 烟雾测试完整摄取路径；清理阶段执行回滚 |
 | `build-rust-extension.yml` | 推送/PR 时 | 为 CI 构建 Rust wheel |
 | `unit-tests.yml` | 推送/PR 时 | 基于影响的测试选择 |

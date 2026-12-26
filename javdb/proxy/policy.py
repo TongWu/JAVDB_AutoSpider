@@ -30,6 +30,7 @@ import argparse
 import hashlib
 import socket
 from typing import Optional, Sequence
+from urllib.parse import urlparse
 
 from javdb.infra.logging import get_logger
 
@@ -188,6 +189,40 @@ def normalize_proxy_id(
         )
         return derived
     raise ValueError("proxy_id is empty and no fallback_seed was provided")
+
+
+def stable_proxy_id(proxy_config: dict, worker_id: int) -> str:
+    """Derive a stable identifier for the cross-instance proxy coordinator.
+
+    Different GH Actions runners (and successive runs on the same runner)
+    must hash to the same Durable Object for a given physical proxy,
+    otherwise the per-proxy mutex silently splits and we lose the global
+    rate-limit guarantee. Resolution order:
+
+    1. ``proxy_config['name']`` — explicitly configured identity wins.
+    2. ``proxy-<sha1(host:port)[:16]>`` via the coordinator client's shared
+       normalisation rule.
+    3. ``Proxy-{worker_id}`` — last-resort label. Unstable across runs
+       because ``worker_id`` is just an enumeration index, but at least
+       keeps the spider running when neither name nor URL is configured.
+
+    ``javdb.spider.runtime.config`` names every ``PROXY_POOL`` entry with it,
+    so bans, penalties and logs use the same identity as the coordinator.
+    """
+    name = proxy_config.get('name')
+    if isinstance(name, str) and name.strip():
+        return name.strip()[:256]
+    url = proxy_config.get('https') or proxy_config.get('http')
+    if isinstance(url, str) and url.strip():
+        parsed = urlparse(url.strip())
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if parsed.hostname and port is not None:
+            fallback_seed = f"{parsed.hostname.lower()}:{port}"
+            return normalize_proxy_id(None, fallback_seed=fallback_seed)
+    return f"Proxy-{worker_id}"
 
 
 def is_proxy_usable(proxy) -> bool:

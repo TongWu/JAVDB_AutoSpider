@@ -86,7 +86,7 @@ BFR-052 之前，Rust 磁链分类器不返回分辨率和文件数。因此凡�
 
 1. 在 D1 上查看规模（只读）：`SELECT COUNT(DISTINCT MovieHistoryId) FROM TorrentHistory WHERE ResolutionType IS NULL OR COALESCE(FileCount, 0) = 0;`
 2. 先预览一小批：`python3 -m apps.cli.ops.backfill_torrent_quality --after-id 0 --limit 20`。
-3. 分批 apply，把 `next_after_id` 作为 `--after-id` 传回，直到 `count=0`。
+3. 分批 apply，把 `next_after_id` 作为 `--after-id`、`requests_per_proxy` 作为 `--requests-so-far` 传回，直到 `count=0`。出现 `stop_reason=` 表示工具按[批量任务规则](../self-hoster/configuration.md#批量任务)提前停止，即使 `count=0` 也是如此。
 4. 抓取失败的影片会被游标跳过。汇总会打印 `fetch_failed=`，有失败时还会打印 `fetch_failed_ids=`，列出它们的 MovieHistory Id。用 `--movie-ids <ids> --apply` 精确重跑这些 Id（逗号分隔，使用相同的 `--since`；不能与 `--after-id` 同用）。不要用 `--after-id <id - 1> --limit 1`：目标影片已不是候选时，它会选中下一部影片。不要从 `--after-id 0` 重新开始：本来就会保持 NULL / 0 的行（磁链名称和标签都没写分辨率，或页面报告 0 个文件）仍然匹配，那样几乎会把所有影片再抓取一遍。
 5. 写入失败不会被悄悄跳过：汇总会打印 `write_failed_ids=`，工具以退出码 1 结束。游标仍会越过这些影片，因此排除故障原因后：
    - 用 `--movie-ids <ids> --apply` 重跑写入失败的 Id，并使用相同的 `--since`。这会填补写入失败时留空的行，并重新计算该标记。如果某部影片的所有行都已填好（例如失败发生在最后一次 `HiResIndicator` 重新计算、且并发写入方保留了非 4K 的值），主模式不会再选中它，直接跳过。
@@ -94,7 +94,9 @@ BFR-052 之前，Rust 磁链分类器不返回分辨率和文件数。因此凡�
      - `--recompute-hires` 不抓取任何页面。它遍历拥有在 `--since` 当天或之后写入的 TorrentHistory 行的影片（同样按 `DateTimeUpdated`，没有时取 `DateTimeCreated` 过滤，选择方式同样是 `--movie-ids` 或 `--after-id` / `--limit` / `--batch-size`），凡是 `HiResIndicator` 与已存储的行不一致（`ResolutionType >= 2560`）的，就按已存储的行重写该标记。
      - 不带 `--apply` 时为 dry run；会打印 `flags_fixed=`。它是幂等的，可放心重试，在 SQLite 和 D1 上行为相同。
 
-`BackfillTorrentQuality.yml`（手动触发，self-hosted runner，`STORAGE_BACKEND=d1`）可代为执行第 2-3 步：它最多运行 `max_batches` 批、每批 `limit` 部影片，把每批的 `next_after_id` 作为下一批的起点，遇到 `count=0` 或第一次非零退出（写入失败）即停止。任务摘要会列出每一批以及续跑用的 `after_id`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。第 4-5 步（`--movie-ids`、`--recompute-hires`）仍需手动执行。
+第 4、5 步的重跑使用同一组代理抓取。24 小时内，也要把请求数传给它们，恢复第 3 步时则使用它们打印的新请求数。`--recompute-hires` 不抓取页面，不需要传。如果 Id 数量超过 `--batch-size`，重跑也可能提前停止：再次运行时，只传清单中大于它所打印的 `next_after_id` 的 Id，以及它报告失败的 Id。
+
+`BackfillTorrentQuality.yml`（手动触发，self-hosted runner，`STORAGE_BACKEND=d1`）可代为执行第 2-3 步：它最多运行 `max_batches` 批、每批 `limit` 部影片，把每批的 `next_after_id` 作为下一批的起点，遇到 `count=0`、第一次非零退出（写入失败）或触发[批量任务规则](../self-hoster/configuration.md#批量任务)时停止。最后一种情况下，摘要会显示 "Stopped early"，表示扫描尚未完成。任务摘要会列出每一批，以及续跑用的 `after_id` 和 `requests_so_far`。如果上一次运行结束已超过 24 小时，`requests_so_far` 保持 `0`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。第 4-5 步（`--movie-ids`、`--recompute-hires`）仍需手动执行。
 
 当磁链已不在详情页上时，该行保持未解析（`rows_unresolved=`）；当磁链名称和标签都没有标明分辨率时，`ResolutionType` 保持 NULL。
 

@@ -20,9 +20,6 @@ class _NoopSleepManager:
     def sleep(self) -> None:
         pass
 
-    def apply_volume_multiplier(self, *__args: object, **__kwargs: object) -> None:
-        pass
-
 
 def _patch_sequential_dependencies(
     monkeypatch: pytest.MonkeyPatch,

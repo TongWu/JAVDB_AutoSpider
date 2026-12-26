@@ -110,7 +110,8 @@ def _patch_lightweight_spider_run(monkeypatch, run_service, tmp_path):
         "process_detail_entries",
         fake_process_detail_entries,
     )
-    monkeypatch.setattr(run_service.movie_sleep_mgr, "sleep", lambda: 0.0)
+    # On the class: the run paces with its own runtime's manager.
+    monkeypatch.setattr(type(run_service.movie_sleep_mgr), "sleep", lambda _self: 0.0)
     monkeypatch.setattr(run_service, "generate_summary_report", lambda **_kwargs: None)
     monkeypatch.setattr(run_service, "has_git_credentials", lambda *_args: False)
 

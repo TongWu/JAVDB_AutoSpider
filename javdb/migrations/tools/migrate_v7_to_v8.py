@@ -451,10 +451,6 @@ def run_actor_backfill(
         conn.close()
         return 0
 
-    movie_sleep_mgr.apply_volume_multiplier(
-        total,
-        num_workers=len(PROXY_POOL) if (use_proxy and PROXY_POOL) else 1,
-    )
     now_fmt = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     # ------------------------------------------------------------------
@@ -482,8 +478,8 @@ def run_actor_backfill(
             parse_fn=_backfill_parse,
             use_cookie=True,
             stop_event=stop_event,
-            sleep_min=movie_sleep_mgr.sleep_min,
-            sleep_max=movie_sleep_mgr.sleep_max,
+            sleep_min=movie_sleep_mgr.base_min,
+            sleep_max=movie_sleep_mgr.base_max,
         )
         engine.start()
 

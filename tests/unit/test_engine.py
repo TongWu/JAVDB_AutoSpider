@@ -1901,3 +1901,171 @@ class TestBypassLoginWallForLoggedInWorker:
         ctx, _ = self._ctx(False, [self.LOGIN_HTML])
         with pytest.raises(LoginRequired):
             ctx.fetch("https://javdb.com/v/x")
+
+
+class TestPacingPerProxy:
+    """ADR-067 D3, D6, D7."""
+
+    def _worker(self):
+        from javdb.spider.fetch.fetch_engine import FetchEngine
+        from javdb.spider.runtime.context import SpiderRuntime
+        from javdb.spider.runtime.sleep import ensure_sleep_runtime
+
+        runtime = SpiderRuntime()
+        ensure_sleep_runtime(runtime)
+        engine = FetchEngine(
+            process_fn=lambda ctx, task: {"ok": True}, use_cookie=False,
+            sleep_min=0.01, sleep_max=0.02, runtime=runtime,
+        )
+        return runtime, engine
+
+    @_engine_patches
+    def test_a_penalty_stays_with_its_proxy_and_survives_the_engine(self, *_mocks):
+        _, engine = self._worker()
+        engine.start()
+        a, b = engine._workers
+        a._sleep_mgr._penalty_tracker.record_event()
+        assert a._sleep_mgr._penalty_tracker.get_penalty_factor() == 1.30
+        assert b._sleep_mgr._penalty_tracker.get_penalty_factor() == 1.0
+        engine.shutdown()
+
+        _, second = self._worker()
+        second.start()
+        assert second._workers[0]._sleep_mgr._penalty_tracker.get_penalty_factor() == 1.30
+        second.shutdown()
+
+    @_engine_patches
+    def test_pause_holds_a_worker_until_it_is_cleared(self, *_mocks):
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        runtime, engine = self._worker()
+        operator = runtime.sleep.movie_sleep_mgr
+        operator.set_pause_until_ms(int((time.time() + 60) * 1000))
+        engine.start()
+        for w in engine._workers:
+            w._startup_jitter = 0.01
+            w._interruptible_sleep = lambda s: w._stop_event.wait(min(s, 0.02))
+        engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        engine.mark_done()
+        time.sleep(0.3)
+        assert engine._backend._result_queue.empty()
+
+        operator.set_pause_until_ms(0)
+        assert [r.success for r in engine.results()] == [True]
+        engine.shutdown()
+
+    @_engine_patches
+    def test_a_pause_that_starts_during_the_wait_still_holds(self, *_mocks):
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        _, engine = self._worker()
+        engine.start()
+        planned = []
+
+        def plan_sleep(_intended=None):
+            planned.append(time.monotonic())
+            if len(planned) == 1:
+                engine.pause(1.0)  # starts while the worker waits for its slot
+            return 0.05, True
+
+        for w in engine._workers:
+            w._sleep_mgr.plan_sleep = plan_sleep
+        engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        engine.mark_done()
+        assert [r.success for r in engine.results()] == [True]
+        # The first slot passed during the pause: the request needs a new one.
+        assert len(planned) == 2
+        assert planned[1] - planned[0] >= 0.95
+        engine.shutdown()
+
+    @_engine_patches
+    def test_a_proxy_without_a_name_keeps_its_record_when_its_index_moves(self, *_mocks):
+        unnamed = {'http': 'http://127.0.0.1:7002', 'https': 'http://127.0.0.1:7002'}
+        named = {'name': 'A', 'http': 'http://127.0.0.1:7001', 'https': 'http://127.0.0.1:7001'}
+        records = []
+        for pool in ([named, unnamed], [unnamed]):  # A is banned in between
+            with patch('javdb.spider.fetch.fetch_engine.PROXY_POOL', pool):
+                _, engine = self._worker()
+                engine.start()
+                w = engine._workers[-1]
+                assert w._sleep_mgr._record is w._record
+                records.append(w._record)
+                engine.shutdown()
+        assert records[0] is records[1]
+
+    @_engine_patches
+    def test_a_stop_request_ends_the_pause(self, *_mocks):
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        runtime, engine = self._worker()
+        runtime.sleep.movie_sleep_mgr.set_pause_until_ms(int((time.time() + 60) * 1000))
+        engine.start()
+        engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        assert len(engine.shutdown()) == 1
+        assert time.monotonic() - t0 < 5
+        assert not any(w.is_alive() for w in engine._workers)
+
+    @_engine_patches
+    def test_first_request_takes_a_lease_with_its_startup_jitter(self, *_mocks):
+        from javdb.proxy.coordinator.proxy_coordinator_client import LeaseResult
+        from javdb.spider.fetch.fetch_engine import EngineTask
+        from javdb.spider.runtime.sleep import proxy_record
+
+        _, engine = self._worker()
+        engine.start()
+        coordinator = MagicMock()
+        coordinator.lease.return_value = LeaseResult(
+            wait_ms=20, penalty_factor=1.0, server_time_ms=0, reason="ok")
+        for w in engine._workers:
+            w._startup_jitter = 0.01
+            w._sleep_mgr.set_coordinator(coordinator, w.proxy_name)
+        engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        engine.mark_done()
+        assert [r.success for r in engine.results()] == [True]
+        engine.shutdown()
+        (proxy, intended_ms), _ = coordinator.lease.call_args
+        assert coordinator.lease.call_count == 1 and intended_ms == 10
+        assert proxy_record(proxy).requests == 1
+
+    @_engine_patches
+    def test_a_ban_leaves_the_pace_of_the_others_alone(self, *_mocks):
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        _, engine = self._worker()
+        engine.start()
+        a, b = engine._workers
+        before = b._sleep_mgr._effective_range()
+        for i in range(200):
+            a.task_queue.put(EngineTask(url=f'https://javdb.com/v/{i}', entry_index='x'))
+        a._handle_proxy_banned(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        assert b._sleep_mgr._effective_range() == before
+        engine.shutdown()
+
+    @_engine_patches
+    def test_pause_holds_every_worker(self, *_mocks):
+        _, engine = self._worker()
+        engine.start()
+        engine.pause(1800)
+        assert all(1790 < w._sleep_mgr.pause_remaining() <= 1800 for w in engine._workers)
+        engine.shutdown()
+
+    @_engine_patches
+    def test_pace_line_reports_and_starts_over(self, *_mocks):
+        _, engine = self._worker()
+        engine.start()
+        engine.shutdown()
+        w = engine._workers[0]
+        w._record.pace_pages = 30
+        w._record.pace_since = time.monotonic() - 627
+        w._record.first_attempt_failures[429] = 2
+
+        with patch('javdb.spider.fetch.fetch_engine.logger') as log:
+            w._log_pace()
+            w._log_pace()
+
+        log.info.assert_called_once()
+        line = log.info.call_args.args[0] % log.info.call_args.args[1:]
+        assert "30 pages, 20.9s per page, penalty 1.00" in line and "429 x2" in line
+        assert w._record.pace_pages == 0 and not w._record.first_attempt_failures

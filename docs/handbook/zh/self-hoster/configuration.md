@@ -174,7 +174,7 @@ Cloudflare Worker 后端固定报告 false。
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `PROXY_POOL` | `list[dict]` | *（见下方）* | Proxy 字典列表。每个条目包含 `name`（可选标签）、`http` 和 `https` 键。`single` 模式下仅使用第一个条目。`pool` 模式下所有条目参与自动故障转移。支持的协议：`http://`、`https://`、`socks5://`（需要 `pip install requests[socks]`）。认证 proxy 使用 `http://user:pass@host:port` 格式 —— 密码中的特殊字符需要 URL 编码（例如 `@` 编码为 `%40`）。 |
+| `PROXY_POOL` | `list[dict]` | *（见下方）* | Proxy 字典列表。每个条目包含 `name`（可选；未设置时，spider 使用 `proxy-` 加主机和端口的哈希值）、`http` 和 `https` 键。`single` 模式下仅使用第一个条目。`pool` 模式下所有条目参与自动故障转移。支持的协议：`http://`、`https://`、`socks5://`（需要 `pip install requests[socks]`）。认证 proxy 使用 `http://user:pass@host:port` 格式 —— 密码中的特殊字符需要 URL 编码（例如 `@` 编码为 `%40`）。 |
 | `PROXY_POOL_MAX_FAILURES` | `int` | `3` | 当前会话中 proxy 被封禁前的最大连续失败次数。封禁记录仅存于内存中（会话范围），每次新运行时重置。仅在 `PROXY_MODE = 'pool'` 时生效。 |
 
 **默认 `PROXY_POOL` 结构：**
@@ -332,7 +332,34 @@ PROXY_POOL = [
 
 ### 休眠调优
 
-请求之间的休眠间隔由自适应 `MovieSleepManager` 自动调优。通常无需手动配置。在 CI 或测试中，可通过环境变量 `VAR_MOVIE_SLEEP` 覆盖（例如 `"0,0"`）。所有冷却时间（CloudFlare、回退、登录重试）均由休眠管理器自适应派生。
+无论任务大小，所有任务都用同一个节奏：每个代理在抓取一页之前随机等待 8.4 到 34.4 秒，平均约 21 秒一页（[ADR-067](../../../design/ADR-067-Crawl-Pacing/ADR-067-crawl-pacing.zh.md)）。通常无需配置。
+
+- JavDB 返回 Cloudflare 质询或 HTTP 403、429、503 时，只有对应的代理会变慢，最多 2 倍，持续 5 分钟。没有任何机制会让抓取变快。
+- `VAR_MOVIE_SLEEP="min,max"`（GitHub Actions 变量为 `MOVIE_SLEEP`）可覆盖这个范围。更低的范围比任何测试过的速度都快，可能导致代理被封禁数天。
+- 另有硬上限：每个代理 30 秒 3 次、5 分钟 22 次、30 分钟 110 次请求。Proxy Coordinator 会跨 runner 执行该上限；没有协调器时，每个 runner 各自执行。
+- 所有冷却时间（CloudFlare、回退、登录重试）都由这个范围推算。
+
+### 批量任务
+
+种子质量回填和影片元数据回填抓取的页数远多于每日任务，并且与它共用代理。使用代理时，它们会在运行过程中检查以下规则：
+
+| 条件 | 处理 |
+|---|---|
+| 新加坡时间 19:40 至 22:30（每日抓取和订阅监控） | 停止 |
+| 任务开始以来，某个代理的请求达到 2,400 次 | 停止 |
+| 任务导致某个代理被封禁 | 停止 |
+| 10 分钟内 JavDB 对两个代理作出限制 | 暂停 30 分钟；第二次发生、同时涉及大部分代理，或暂停会在 19:40 之后才结束时，停止 |
+
+停止不是错误：任务会记录原因，以退出码 0 结束，之后可再次运行以继续。如果是因封禁而停止，请先查明原因。
+
+无论因何停止，新的运行都会从零开始计数。如果距离上次运行不足 24 小时（例如在 22:30 之后继续）：
+
+- **种子质量回填：** 把计数传下去，在 `BackfillTorrentQuality.yml` 中填写 `requests_so_far`，或在命令行使用 `--requests-so-far`。上一次运行会打印这个值。如果已达到请求上限，请等待 24 小时。
+- **影片元数据回填：** 它无法接续计数，因此请等待 24 小时。
+
+`BackfillTorrentQuality.yml` 的每一批都是独立进程。请求数会在批次之间传递，但 JavDB 的限制信号只在单个批次内统计。
+
+种子质量回填每抓取一批（50 部影片）才检查一次规则。只有一个代理时，这样一批约需 18 分钟；如果任务可能运行到 19:40，请调小 `--batch-size`。
 
 ---
 
@@ -654,7 +681,7 @@ override store > default`）或 API 配置响应的脱敏策略。
 | `LOG_LEVEL` | `str` | `'INFO'` | 当设为环境变量时，覆盖 `config.py` 中的 `LOG_LEVEL`。 |
 | `LOG_STYLE` | `str` | `'compact'` | 日志输出格式。`'compact'` —— 简洁单行。`'plain'` —— 标准格式。`'verbose'` —— 完整四字段格式。 |
 | `LOG_GITHUB_GROUPS` | `str` | `'auto'` | GitHub Actions 日志分组。`'on'` —— 始终输出 `::group::` 标记。`'off'` —— 从不。`'auto'` —— 自动检测 CI 环境。 |
-| `VAR_MOVIE_SLEEP` | `str` | *（无）* | 覆盖自适应休眠范围，格式为 `"min,max"`（秒），例如 CI 中使用 `"0,0"`。 |
+| `VAR_MOVIE_SLEEP` | `str` | *（无）* | 覆盖休眠范围，格式为 `"min,max"`（秒）。见[休眠调优](#休眠调优)。 |
 
 ### 16.3 Docker 专用 `.env`（`docker/.env.example`）
 

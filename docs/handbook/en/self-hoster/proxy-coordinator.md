@@ -482,7 +482,7 @@ same throughput across more runners.
    curl -H "Authorization: Bearer $TOKEN" \
      "https://proxy-coordinator.../state?proxy_id=JP-1"
    ```
-2. See if `requestTimestamps` length is near 200 (30-minute window cap) --
+2. See if `requestTimestamps` length is near 110 (30-minute window cap) --
    this means the proxy is being used at high frequency by multiple runners
    simultaneously, which is expected behavior
 3. If `cfEvents` is non-zero, CF events have raised the penalty
@@ -981,7 +981,8 @@ while bad proxies retain a 5% floor probability to allow recovery.
 - `request_handler.RequestHandler._do_request` /
   `_do_request_curl_cffi` calls
   `coord.report_async(proxy_id, "success"|"failure", latency_ms=elapsed_ms)`
-  after each target site HTTP completion. **CF bypass service calls are not
+  after each target site HTTP completion. A `failure` moves the health score
+  only, never the penalty, and a 404 is not reported at all. **CF bypass service calls are not
   counted** (to avoid local bypass latency polluting proxy quality scores).
 - At the end of `setup_proxy_pool`,
   `coordinator.get_proxy_health_score` is injected into the Python
@@ -1191,8 +1192,8 @@ Two operational pain points motivated this work:
 
 **Phase 2 — runtime signals + inline config edit** (relies on the W6.A.1/W6.A.2 Python consumer wiring already shipped):
 
-- **Throttle global x2 / x4** buttons send `POST /signal { kind: "throttle_global", factor, ttl_ms }`. The spider's `_apply_active_signals` reconciles every heartbeat: `MovieSleepManager.set_global_factor(factor)` multiplies every worker's sleep range.
-- **Pause all runners** sends `POST /signal { kind: "pause_all", ttl_ms }`. `MovieSleepManager.set_pause_until_ms()` blocks every `sleep()` call until expiry.
+- **Throttle global x2 / x4** buttons send `POST /signal { kind: "throttle_global", factor, ttl_ms }`. The spider's `_apply_active_signals` reconciles every heartbeat: `MovieSleepManager.set_global_factor(factor)` multiplies every worker's sleep range. A runner that starts while a signal is active applies it at once.
+- **Pause all runners** sends `POST /signal { kind: "pause_all", ttl_ms }`. Every worker finishes its current page, then waits until expiry; after a resume it continues within 5 seconds of the next heartbeat.
 - **Resume (clear signals)** sends `POST /signal { kind: "resume" }`. The Worker drops every active signal in one go.
 - **Inline config edit** — every config key has an `[edit]` button. PATCHes `/config` in the audit-friendly single-key shape `{ key, value, reason }` so each change leaves one row in `config_audit_log`.
 

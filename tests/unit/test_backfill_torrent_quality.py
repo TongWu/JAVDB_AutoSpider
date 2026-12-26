@@ -6,9 +6,25 @@ from types import SimpleNamespace
 import pytest
 
 import apps.cli.ops.backfill_torrent_quality as cli
+from javdb.spider.runtime import bulk
 from javdb.storage.repos.history_repo import HistoryRepo
 
 H1, H2, H3 = "a" * 40, "b" * 40, "c" * 40
+
+
+@pytest.fixture(autouse=True)
+def guard_answers(monkeypatch):
+    """What BulkGuard says before each batch, then "go on"; independent of the clock."""
+    answers = []
+
+    def check(_self):
+        answer = answers.pop(0) if answers else 0
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(bulk.BulkGuard, "check", check)
+    return answers
 
 
 def _magnet(h):
@@ -125,6 +141,39 @@ def test_fetch_failure_is_counted_and_cursor_advances(monkeypatch):
     stats = _run(conn, monkeypatch, ["--since", "2026-09-01", "--apply"])
     assert stats["fetch_failed"] == 1 and stats["next_after_id"] == 3
     assert stats["failed_ids"] == [1]
+
+
+def test_bulk_stop_keeps_the_cursor_and_is_not_an_error(monkeypatch, guard_answers, tmp_path):
+    guard_answers += [0, bulk.BulkStop("proxy banned: a")]
+    stats = _run(_db(), monkeypatch, ["--use-proxy", "--batch-size", "1", "--requests-so-far", "40"])
+    assert (stats["count"], stats["next_after_id"]) == (1, 1)
+    monkeypatch.setattr(cli, "setup_logging", lambda: None)
+    monkeypatch.setattr(cli, "run", lambda _a: stats)
+    out = tmp_path / "out"
+    assert cli.main(["--github-output", str(out)]) == 0
+    assert out.read_text().splitlines() == [
+        "count=1", "next_after_id=1", "requests_per_proxy=40", "stop_reason=proxy banned: a"]
+
+
+def test_a_ban_in_the_last_batch_is_reported_too(monkeypatch, guard_answers):
+    """The workflow starts a new process per --limit; that one cannot see this ban."""
+    guard_answers += [0, bulk.BulkStop("proxy banned: a")]
+    stats = _run(_db(), monkeypatch, ["--use-proxy", "--limit", "1"])
+    assert stats["count"] == 1 and stats["stop_reason"] == "proxy banned: a"
+
+
+def test_bulk_pause_waits_and_goes_on(monkeypatch, guard_answers):
+    guard_answers += [1800.0]
+    slept = []
+    monkeypatch.setattr(cli.time, "sleep", slept.append)
+    assert _run(_db(), monkeypatch, ["--use-proxy"])["count"] == 3
+    assert slept == [1800.0]
+
+
+def test_bulk_rules_do_not_apply_without_a_proxy(monkeypatch, guard_answers):
+    guard_answers += [bulk.BulkStop("never asked")]
+    stats = _run(_db(), monkeypatch, ["--no-proxy"])
+    assert stats["count"] == 3 and "requests_per_proxy" not in stats
 
 
 def test_main_prints_failed_movie_ids(monkeypatch, capsys):

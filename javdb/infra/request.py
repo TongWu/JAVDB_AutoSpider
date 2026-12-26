@@ -26,6 +26,7 @@ import threading
 from typing import Callable, Optional, Dict, Any, Tuple, Union
 from urllib.parse import urljoin, urlparse, quote
 from bs4 import BeautifulSoup
+from collections import Counter
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -104,13 +105,48 @@ def _is_bypass_unreachable_error(error: Optional[Exception]) -> bool:
 # Try to import curl_cffi for better TLS fingerprint
 # curl_cffi mimics real browser TLS fingerprints, bypassing Cloudflare detection
 try:
-    from curl_cffi import requests as curl_requests
+    from curl_cffi import Curl, requests as curl_requests
     CURL_CFFI_AVAILABLE = True
     logger.debug("curl_cffi is available - will use browser-like TLS fingerprint")
 except ImportError:
     CURL_CFFI_AVAILABLE = False
     curl_requests = None
     logger.debug("curl_cffi not available - using standard requests library")
+
+
+def _require_impersonation_support(target: str) -> None:
+    """Refuse to start when the installed curl_cffi cannot imitate *target*.
+
+    Otherwise every page fails once inside the client, then waits a second full
+    sleep and is retried with a TLS fingerprint that is not a browser's.
+    """
+    # An alias like "chrome" has no version. The client resolves it to one it
+    # supports, but Curl.impersonate() rejects it.
+    if not any(char.isdigit() for char in target):
+        return
+    curl = Curl()
+    try:
+        supported = curl.impersonate(target) == 0
+    finally:
+        curl.close()
+    if not supported:
+        raise RuntimeError(
+            f"The installed curl_cffi cannot impersonate '{target}'. "
+            "Update it with: pip install -r requirements.txt"
+        )
+
+
+def _blocked_error(response, url: str) -> requests.HTTPError:
+    # The email report looks for the wording of the 403 in the logs.
+    reason = ("Client Error: Forbidden" if response.status_code == 403
+              else "Server Error: Cloudflare challenge")
+    return requests.HTTPError(
+        f"{response.status_code} {reason} for url: {url}", response=response)
+
+
+def _status_of(error: Optional[Exception]) -> Optional[int]:
+    """HTTP status behind *error*, or None when no response arrived."""
+    return getattr(getattr(error, 'response', None), 'status_code', None)
 
 
 class ProxyBannedError(Exception):
@@ -267,6 +303,10 @@ class RequestHandler:
         self.cf_bypass_failure_count: int = 0
         self.cf_bypass_force_refresh: bool = False
 
+        # Failed first attempts by HTTP status, else by exception class. The
+        # engine's pace log reads and clears it.
+        self.first_attempt_failures: Counter = Counter()
+
         # Set by get_page() when a fetch ultimately failed because the target
         # site served a Cloudflare challenge. Callers (FetchEngine) read it to
         # tell a site-wide block apart from a broken proxy before soft-banning.
@@ -283,6 +323,7 @@ class RequestHandler:
         self.curl_cffi_session = None
         self.use_curl_cffi = False
         if CURL_CFFI_AVAILABLE and self.config.use_curl_cffi:
+            _require_impersonation_support(self.config.curl_cffi_impersonate)
             try:
                 self.curl_cffi_session = curl_requests.Session(
                     impersonate=self.config.curl_cffi_impersonate
@@ -679,21 +720,6 @@ class RequestHandler:
 
             elapsed_ms = int((time.monotonic() - start_monotonic) * 1000)
 
-            # On 403 Forbidden, preserve the response body so callers can
-            # inspect it for ban-page patterns before deciding how to handle.
-            if response.status_code == 403:
-                body = response.text
-                logger.debug(f"[{context_msg}] HTTP 403 Forbidden (body {len(body)} bytes)")
-                # A Cloudflare challenge is served to every egress IP alike —
-                # charging it to this proxy's health EMA would deflate the
-                # whole pool's score for something no proxy can influence.
-                if report_health and not _is_cf_challenge_page(body):
-                    self._record_request_complete(proxy_name, "failure", elapsed_ms)
-                return body, requests.HTTPError(
-                    f"403 Client Error: Forbidden for url: {target_url}",
-                    response=response,
-                )
-
             # P1: honour ``Retry-After`` on rate-limit / overloaded
             # responses so we don't pummel the upstream with the same
             # request the moment they tell us to wait. ``Retry-After``
@@ -719,6 +745,20 @@ class RequestHandler:
                     )
                     time.sleep(wait_seconds)
 
+            # On 403 Forbidden, preserve the response body so callers can
+            # inspect it for ban-page patterns before deciding how to handle.
+            # Cloudflare may serve its challenge with a 503 as well.
+            status = response.status_code
+            if status == 403 or (status == 503 and _is_cf_challenge_page(response.text)):
+                body = response.text
+                logger.debug(f"[{context_msg}] HTTP {status} (body {len(body)} bytes)")
+                # A Cloudflare challenge is served to every egress IP alike —
+                # charging it to this proxy's health EMA would deflate the
+                # whole pool's score for something no proxy can influence.
+                if report_health and not _is_cf_challenge_page(body):
+                    self._record_request_complete(proxy_name, "failure", elapsed_ms)
+                return body, _blocked_error(response, target_url)
+
             response.raise_for_status()
             
             # Log response details
@@ -736,7 +776,8 @@ class RequestHandler:
         except requests.RequestException as e:
             elapsed_ms = int((time.monotonic() - start_monotonic) * 1000)
             logger.debug(f"[{context_msg}] {type(e).__name__}: {mask_error(str(e))}")
-            if report_health:
+            # A missing page says nothing about the proxy that asked for it.
+            if report_health and _status_of(e) != 404:
                 self._record_request_complete(proxy_name, "failure", elapsed_ms)
             return None, e
     
@@ -846,19 +887,6 @@ class RequestHandler:
 
             elapsed_ms = int((time.monotonic() - start_monotonic) * 1000)
 
-            if response.status_code == 403:
-                body = response.text
-                logger.debug(f"[{context_msg}] [curl_cffi] HTTP 403 Forbidden (body {len(body)} bytes)")
-                # Same reasoning as the requests branch: a Cloudflare challenge
-                # is served to every egress IP, so it is not evidence about
-                # this proxy's health. This is the path that actually fires in
-                # production — _fetch_direct prefers curl_cffi.
-                if report_health and not _is_cf_challenge_page(body):
-                    self._record_request_complete(proxy_name, "failure", elapsed_ms)
-                return body, Exception(
-                    f"403 Client Error: Forbidden for url: {target_url}"
-                )
-
             # B.7 (2026-05-12): mirror the requests-branch ``Retry-After``
             # handling so a 429 / 503 from curl_cffi also pauses before
             # propagating the error. ``raise_for_status`` immediately
@@ -882,6 +910,18 @@ class RequestHandler:
                     )
                     time.sleep(wait_seconds)
 
+            status = response.status_code
+            if status == 403 or (status == 503 and _is_cf_challenge_page(response.text)):
+                body = response.text
+                logger.debug(f"[{context_msg}] [curl_cffi] HTTP {status} (body {len(body)} bytes)")
+                # Same reasoning as the requests branch: a Cloudflare challenge
+                # is served to every egress IP, so it is not evidence about
+                # this proxy's health. This is the path that actually fires in
+                # production — _fetch_direct prefers curl_cffi.
+                if report_health and not _is_cf_challenge_page(body):
+                    self._record_request_complete(proxy_name, "failure", elapsed_ms)
+                return body, _blocked_error(response, target_url)
+
             response.raise_for_status()
             
             # Log response details
@@ -899,7 +939,8 @@ class RequestHandler:
         except Exception as e:
             elapsed_ms = int((time.monotonic() - start_monotonic) * 1000)
             logger.debug(f"[{context_msg}] [curl_cffi] {type(e).__name__}: {mask_error(str(e))}")
-            if report_health:
+            # A missing page says nothing about the proxy that asked for it.
+            if report_health and _status_of(e) != 404:
                 self._record_request_complete(proxy_name, "failure", elapsed_ms)
             return None, e
     
@@ -1180,6 +1221,23 @@ class RequestHandler:
             logger.debug(f"[CF Bypass] {context_msg} returned no content")
             return None, False, False
     
+    def _note_pushback(self, html_content: Optional[str], error: Optional[Exception],
+                       context_msg: str) -> None:
+        """Slow this proxy down when the site itself answered 403, 429 or 503.
+
+        A challenge page is left to the caller, which records it once per page.
+        The event stays local: a ``cf`` report would also count toward the
+        Worker's auto-ban.
+        """
+        status = _status_of(error)
+        if status not in (403, 429, 503):
+            return
+        if html_content and _is_cf_challenge_page(html_content):
+            return
+        logger.warning(f"[Direct] {context_msg} HTTP {status} from the site; slowing down")
+        if self.penalty_tracker:
+            self.penalty_tracker.record_event(publish_remote=False)
+
     def _fetch_direct(self, url: str, req_proxies: Optional[Dict], context_msg: str,
                       use_cookie: bool = False, session: Optional[requests.Session] = None,
                       proxy_name: Optional[str] = None,
@@ -1221,6 +1279,9 @@ class RequestHandler:
                 defer_success_health=True,
             )
             success_elapsed_ms = int((time.monotonic() - attempt_started) * 1000)
+            if error is not None:
+                self.first_attempt_failures[_status_of(error) or type(error).__name__] += 1
+                self._note_pushback(html_content, error, context_msg)
             if html_content:
                 logger.debug(f"[Direct] {context_msg} succeeded with curl_cffi")
             elif error:
@@ -1244,6 +1305,10 @@ class RequestHandler:
                 defer_success_health=True,
             )
             success_elapsed_ms = int((time.monotonic() - attempt_started) * 1000)
+            if error is not None:
+                if not self.use_curl_cffi:
+                    self.first_attempt_failures[_status_of(error) or type(error).__name__] += 1
+                self._note_pushback(html_content, error, context_msg)
         
         if html_content:
             if not validate_html:
@@ -1740,9 +1805,16 @@ class RequestHandler:
                           session_cookie: Optional[str] = None) -> Optional[str]:
         """Handle page fetching without CF bypass (direct mode)."""
         retry_count = 0
+        last_proxy = None
+        is_turnstile = False
         log_ctx = self._log_ctx(module_name, proxy_name)
         
         while retry_count < max_retries:
+            # The same address again (a pool of one "switches" to itself): wait,
+            # which also counts the request.  A challenge has waited already.
+            if proxy_name == last_proxy and not is_turnstile:
+                self._pause_between_attempts(legacy_seconds=0)
+            last_proxy = proxy_name
             logger.debug(f"Fetching URL: {url} (attempt {retry_count + 1}/{max_retries})")
             if proxies:
                 logger.debug(f"Using proxies: {mask_proxies(proxies)}")

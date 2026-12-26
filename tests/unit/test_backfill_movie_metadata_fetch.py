@@ -14,7 +14,25 @@ Regression guards for the metadata-backfill fetch/parse fixes:
 import logging
 import types
 
+import pytest
+
 import javdb.migrations.tools.backfill_movie_metadata as bm
+from javdb.spider.runtime import bulk
+
+
+@pytest.fixture(autouse=True)
+def guard_answers(monkeypatch):
+    """What BulkGuard says each time it is asked, then "go on"; independent of the clock."""
+    answers = []
+
+    def check(_self):
+        answer = answers.pop(0) if answers else 0
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(bulk.BulkGuard, "check", check)
+    return answers
 
 
 def _patch_get_page(monkeypatch, return_html, recorder):
@@ -289,21 +307,6 @@ def test_parallel_backfill_engine_receives_base_sleep_range(monkeypatch):
     monkeypatch.setattr(bm.spider_state, 'initialize_request_handler', lambda: None)
     monkeypatch.setattr(bm.movie_sleep_mgr, 'base_min', 7.0)
     monkeypatch.setattr(bm.movie_sleep_mgr, 'base_max', 17.0)
-    monkeypatch.setattr(bm.movie_sleep_mgr, 'sleep_min', 77.0)
-    monkeypatch.setattr(bm.movie_sleep_mgr, 'sleep_max', 177.0)
-
-    def _fake_apply_volume_multiplier(total, num_workers=1, **_kw):
-        assert total == 1
-        assert num_workers == 2
-        bm.movie_sleep_mgr.sleep_min = 77.0
-        bm.movie_sleep_mgr.sleep_max = 177.0
-
-    monkeypatch.setattr(
-        bm.movie_sleep_mgr,
-        'apply_volume_multiplier',
-        _fake_apply_volume_multiplier,
-    )
-
     captured = {}
 
     class _FakeEngine:
@@ -367,8 +370,6 @@ def test_parallel_backfill_submit_interrupt_drains_remaining(monkeypatch):
     monkeypatch.setattr(runtime_config, 'PROXY_POOL', [{'name': 'proxy-a'}])
     monkeypatch.setattr(bm.spider_state, 'setup_proxy_pool', lambda **_kw: None)
     monkeypatch.setattr(bm.spider_state, 'initialize_request_handler', lambda: None)
-    monkeypatch.setattr(bm.movie_sleep_mgr, 'apply_volume_multiplier',
-                        lambda *args, **kwargs: None)
     monkeypatch.setattr(bm.movie_sleep_mgr, 'base_min', 7.0)
     monkeypatch.setattr(bm.movie_sleep_mgr, 'base_max', 17.0)
 
@@ -452,8 +453,6 @@ def test_parallel_backfill_limit_per_worker_overrides_limit(monkeypatch):
     )
     monkeypatch.setattr(bm.spider_state, 'setup_proxy_pool', lambda **_kw: None)
     monkeypatch.setattr(bm.spider_state, 'initialize_request_handler', lambda: None)
-    monkeypatch.setattr(bm.movie_sleep_mgr, 'apply_volume_multiplier',
-                        lambda *args, **kwargs: None)
     monkeypatch.setattr(bm.movie_sleep_mgr, 'base_min', 1.0)
     monkeypatch.setattr(bm.movie_sleep_mgr, 'base_max', 2.0)
 
@@ -498,6 +497,107 @@ def test_parallel_backfill_limit_per_worker_overrides_limit(monkeypatch):
     assert [u.rsplit('/', 1)[-1] for u in captured['submitted']] == ['0', '1', '2', '3', '4']
     # The per-worker cap is forwarded to the engine.
     assert captured['simple_kwargs']['per_worker_task_limit'] == 3
+
+
+def _run_guarded_backfill(monkeypatch, calls):
+    """Three hrefs through a fake engine that records what the tool does to it."""
+    import javdb.spider.fetch.fetch_engine as fetch_engine_module
+    import javdb.spider.runtime.config as runtime_config
+
+    hrefs = ['/v/0', '/v/1', '/v/2']
+    monkeypatch.setattr(bm, '_load_hrefs_without_metadata', lambda only=None: list(hrefs))
+    monkeypatch.setattr(runtime_config, 'PROXY_POOL', [{'name': 'proxy-a'}])
+    monkeypatch.setattr(bm.spider_state, 'setup_proxy_pool', lambda **_kw: None)
+    monkeypatch.setattr(bm.spider_state, 'initialize_request_handler', lambda: None)
+
+    class _FakeEngine:
+        def start(self):
+            calls.append('start')
+
+        def submit(self, url, *, entry_index='', meta=None, priority=0):
+            pass
+
+        def mark_done(self):
+            pass
+
+        def results(self):
+            for href in hrefs:
+                calls.append(href)
+                yield _make_metadata_result(href=href)
+
+        def pause(self, seconds):
+            calls.append(('pause', seconds))
+
+        def shutdown(self, *, timeout=10):
+            calls.append('shutdown')
+            return [types.SimpleNamespace(url='left')]
+
+        def drain_remaining(self):
+            return iter([])
+
+    monkeypatch.setattr(fetch_engine_module.FetchEngine, 'simple', lambda **_kw: _FakeEngine())
+    return bm.run_backfill_metadata(types.SimpleNamespace(
+        hrefs='', shuffle=False, limit=0, limit_per_worker=0, use_proxy=True, dry_run=True,
+    ))
+
+
+def test_bulk_stop_shuts_the_engine_down_and_exits_zero(monkeypatch, guard_answers, caplog):
+    guard_answers += [0, 1800.0, bulk.BulkStop('proxy banned: a')]
+    calls = []
+    assert _run_guarded_backfill(monkeypatch, calls) == 0
+    assert calls == ['start', '/v/0', ('pause', 1800.0), '/v/1', 'shutdown']
+
+
+def test_bulk_stop_before_the_start_fetches_nothing(monkeypatch, guard_answers):
+    guard_answers += [bulk.BulkStop('19:40 to 22:30')]
+    calls = []
+    assert _run_guarded_backfill(monkeypatch, calls) == 0
+    assert calls == []
+
+
+def _run_guarded_backfill_without_a_pool(monkeypatch, *, use_proxy):
+    """Three hrefs with PROXY_HTTP only: no engine, but the proxy is just as shared."""
+    import javdb.spider.runtime.config as runtime_config
+
+    calls = []
+    monkeypatch.setattr(
+        bm, '_load_hrefs_without_metadata', lambda only=None: ['/v/0', '/v/1', '/v/2'])
+    monkeypatch.setattr(runtime_config, 'PROXY_POOL', [])
+    monkeypatch.setattr(bm.spider_state, 'setup_proxy_pool', lambda **_kw: None)
+    monkeypatch.setattr(bm.spider_state, 'initialize_request_handler', lambda: None)
+    monkeypatch.setattr(bm.time, 'sleep', lambda seconds: calls.append(('pause', seconds)))
+    monkeypatch.setattr(bm.movie_sleep_mgr, 'sleep', lambda: calls.append('paced'))
+
+    def _fetch(href, *_a, **_k):
+        calls.append(href)
+        return bm.BackfillResult(href, 'dry_run', '')
+
+    monkeypatch.setattr(bm, '_process_href', _fetch)
+    rc = bm.run_backfill_metadata(types.SimpleNamespace(
+        hrefs='', shuffle=False, limit=0, limit_per_worker=0, use_proxy=use_proxy, dry_run=True,
+    ))
+    assert rc == 0
+    return calls
+
+
+def test_bulk_rules_hold_for_a_single_proxy_without_a_pool(monkeypatch, guard_answers):
+    # Asked after each wait, so that neither can carry the job into the quiet window.
+    guard_answers += [0, 1800.0, 0, bulk.BulkStop('19:40 to 22:30')]
+    assert _run_guarded_backfill_without_a_pool(monkeypatch, use_proxy=True) == [
+        '/v/0', 'paced', ('pause', 1800.0), '/v/1', 'paced',
+    ]
+
+
+def test_bulk_stop_before_the_start_holds_without_a_pool(monkeypatch, guard_answers):
+    guard_answers += [bulk.BulkStop('19:40 to 22:30')]
+    assert _run_guarded_backfill_without_a_pool(monkeypatch, use_proxy=True) == []
+
+
+def test_bulk_rules_do_not_apply_without_a_proxy(monkeypatch, guard_answers):
+    guard_answers += [bulk.BulkStop('must not be asked')]
+    assert _run_guarded_backfill_without_a_pool(monkeypatch, use_proxy=False) == [
+        '/v/0', 'paced', '/v/1', 'paced', '/v/2',
+    ]
 
 
 def _make_metadata_result(*, href='/v/abc', success=True, detail=None,

@@ -475,7 +475,7 @@ DO 的 `next_available_at` + 三窗口把每代理总吞吐限死在拟人化节
    curl -H "Authorization: Bearer $TOKEN" \
      "https://proxy-coordinator.../state?proxy_id=JP-1"
    ```
-2. 看 `requestTimestamps` 长度是否接近 200（30 分钟窗口上限）—
+2. 看 `requestTimestamps` 长度是否接近 110（30 分钟窗口上限）—
    说明这个代理被多个 runner 同时高频使用，是预期行为
 3. 如果 `cfEvents` 不为 0，说明 CF 事件提升了 penalty
 
@@ -932,7 +932,8 @@ latency_ema_ms / score ∈ [0,1]`）。Python 端 `ProxyPool.get_next_proxy`
 - `request_handler.RequestHandler._do_request` /
   `_do_request_curl_cffi` 在每次目标站点 HTTP 完成时调
   `coord.report_async(proxy_id, "success"|"failure",
-  latency_ms=elapsed_ms)`。**CF bypass service 调用不计入**（避免本地
+  latency_ms=elapsed_ms)`。`failure` 只影响健康评分，不影响惩罚；404
+  完全不上报。**CF bypass service 调用不计入**（避免本地
   bypass 的延迟污染代理质量评分）。
 - `setup_proxy_pool` 末尾把
   `coordinator.get_proxy_health_score` 注入 Python `ProxyPool` 的
@@ -1136,8 +1137,8 @@ ADR-008 弥合 Coordinator 与 CICD 仓库之间的运维断层。分两个阶�
 
 **阶段 2 — 运行时信号 + 行内配置编辑**（依赖 W6.A.1/W6.A.2 已落地的 Python 消费端）：
 
-- **Throttle global x2 / x4** 按钮发送 `POST /signal { kind: "throttle_global", factor, ttl_ms }`。Spider 的 `_apply_active_signals` 在每次心跳时调和：`MovieSleepManager.set_global_factor(factor)` 将每个 worker 的 sleep 范围按倍率扩大。
-- **Pause all runners** 发送 `POST /signal { kind: "pause_all", ttl_ms }`。`MovieSleepManager.set_pause_until_ms()` 阻塞每次 `sleep()` 直至 TTL 过期。
+- **Throttle global x2 / x4** 按钮发送 `POST /signal { kind: "throttle_global", factor, ttl_ms }`。Spider 的 `_apply_active_signals` 在每次心跳时调和：`MovieSleepManager.set_global_factor(factor)` 将每个 worker 的 sleep 范围按倍率扩大。在信号有效期间启动的 runner 会立即应用它。
+- **Pause all runners** 发送 `POST /signal { kind: "pause_all", ttl_ms }`。每个 worker 完成当前页面后等待，直至 TTL 过期；恢复后，在下一次心跳后的 5 秒内继续。
 - **Resume (clear signals)** 发送 `POST /signal { kind: "resume" }`。Worker 一次性清除所有活跃信号。
 - **Inline config edit** — 每个 config key 旁有 `[edit]` 按钮。以 audit 友好的 `{ key, value, reason }` 单键格式 PATCH `/config`，每次改动在 `config_audit_log` 留下一条行。
 

@@ -2,8 +2,7 @@
 
 Surfaces under test:
 
-* :meth:`MovieSleepManager.set_global_factor` + ``_recalc_range``
-  composition with the existing volume multiplier.
+* :meth:`MovieSleepManager.set_global_factor` and the range it gives.
 * :meth:`MovieSleepManager.set_pause_until_ms` + ``_wait_for_pause``.
 * :func:`state._apply_active_signals` — heartbeat → runtime propagation,
   including the reconcile-to-empty path (signals expire → defaults
@@ -36,7 +35,7 @@ from javdb.spider.runtime.sleep import (  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# MovieSleepManager.set_global_factor + _recalc_range
+# MovieSleepManager.set_global_factor
 # ---------------------------------------------------------------------------
 
 
@@ -52,51 +51,36 @@ def _mgr() -> MovieSleepManager:
 class TestGlobalFactor:
     def test_default_factor_is_one(self):
         m = _mgr()
-        before_min, before_max = m.sleep_min, m.sleep_max
+        before_min, before_max = m._effective_range()
         m.set_global_factor(1.0)
-        # _recalc_range rounds to 2 decimals; tolerate sub-cent drift.
-        assert m.sleep_min == pytest.approx(before_min, abs=0.02)
-        assert m.sleep_max == pytest.approx(before_max, abs=0.02)
+        # The range is rounded to 2 decimals; tolerate sub-cent drift.
+        assert m._effective_range()[0] == pytest.approx(before_min, abs=0.02)
+        assert m._effective_range()[1] == pytest.approx(before_max, abs=0.02)
 
     def test_factor_3_triples_range(self):
         m = _mgr()
         base_min, base_max = m.base_min, m.base_max
         m.set_global_factor(3.0)
-        assert m.sleep_min == pytest.approx(base_min * 3.0, abs=0.02)
-        assert m.sleep_max == pytest.approx(base_max * 3.0, abs=0.02)
+        assert m._effective_range()[0] == pytest.approx(base_min * 3.0, abs=0.02)
+        assert m._effective_range()[1] == pytest.approx(base_max * 3.0, abs=0.02)
 
     def test_factor_below_one_clamped(self):
         m = _mgr()
         m.set_global_factor(0.1)
         # Clamped to 1.0; sleep range unchanged from baseline.
-        assert m.sleep_min == pytest.approx(m.base_min, abs=0.02)
+        assert m._effective_range()[0] == pytest.approx(m.base_min, abs=0.02)
 
     def test_factor_above_cap_clamped(self):
         m = _mgr()
         m.set_global_factor(9999.0)
         # Capped at COMPOSITE_MULTIPLIER_CAP.
-        assert m.sleep_max == pytest.approx(m.base_max * COMPOSITE_MULTIPLIER_CAP, abs=0.02)
-
-    def test_factor_composes_with_volume_multiplier(self):
-        m = _mgr()
-        # Set a 1.5x volume multiplier first (apply_volume_multiplier
-        # interpolates from VOLUME_ANCHORS; we go direct).
-        with m._lock:
-            m._volume_min_mult = 1.5
-            m._volume_max_mult = 1.5
-            m._recalc_range()
-        intermediate = (m.sleep_min, m.sleep_max)
-        m.set_global_factor(2.0)
-        # 1.5 * 2.0 = 3.0 → range grows by 2.0x vs intermediate (both clamped
-        # to COMPOSITE_MULTIPLIER_CAP if applicable).
-        assert m.sleep_max == pytest.approx(m.base_max * min(3.0, COMPOSITE_MULTIPLIER_CAP), abs=0.02)
-        assert m.sleep_max > intermediate[1]
+        assert m._effective_range()[1] == pytest.approx(m.base_max * COMPOSITE_MULTIPLIER_CAP, abs=0.02)
 
     def test_non_numeric_factor_silently_ignored(self):
         m = _mgr()
-        before = (m.sleep_min, m.sleep_max)
+        before = m._effective_range()
         m.set_global_factor("not-a-number")  # type: ignore[arg-type]
-        after = (m.sleep_min, m.sleep_max)
+        after = m._effective_range()
         assert after == before
 
 
@@ -167,7 +151,6 @@ def isolate_state():
     state_mod._signal_banned_proxies = saved_bans
     sleep_mod.movie_sleep_mgr._global_factor = saved_factor
     sleep_mod.movie_sleep_mgr._pause_until_ms = saved_pause
-    sleep_mod.movie_sleep_mgr._recalc_range()
 
 
 class TestApplyActiveSignals:
@@ -341,3 +324,37 @@ class TestApplyActiveSignals:
         for t in threads:
             t.join()
         assert errors == []
+
+
+class TestBrakesReachTheWorkers:
+    """ADR-067 D6: signals land on the runtime's manager; workers pace with their own."""
+
+    def _pair(self):
+        from javdb.spider.runtime.context import SpiderRuntime
+        from javdb.spider.runtime.sleep import ensure_sleep_runtime
+
+        runtime = SpiderRuntime()
+        ensure_sleep_runtime(runtime)
+        worker = MovieSleepManager(6.0, 10.0, proxy_label="P1", runtime=runtime)
+        return runtime, worker
+
+    def test_throttle_global_scales_what_a_worker_samples(self):
+        runtime, worker = self._pair()
+        lo, hi = worker._effective_range()
+        runtime._apply_active_signals([
+            Signal(id="s", kind="throttle_global", expires_at_ms=1, created_at_ms=0, factor=3.0),
+        ])
+        assert worker._effective_range() == (
+            pytest.approx(lo * 3, abs=0.05), pytest.approx(hi * 3, abs=0.05),
+        )
+        assert worker.get_sleep_time() >= lo * 3 - 0.05
+
+    def test_pause_all_is_visible_and_can_be_cleared(self):
+        runtime, worker = self._pair()
+        expires = int((time.time() + 60) * 1000)
+        runtime._apply_active_signals([
+            Signal(id="s", kind="pause_all", expires_at_ms=expires, created_at_ms=0),
+        ])
+        assert 50 < worker.pause_remaining() <= 60
+        runtime._apply_active_signals([])
+        assert worker.pause_remaining() == 0
