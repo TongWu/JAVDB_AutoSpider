@@ -245,3 +245,6 @@ Stage 0 needs both phases and an environment with `curl_cffi>=0.17`.
 - 2026-12-25: Proposed
 - 2026-12-25: Accepted; renumbered from 066 to 067 (an open PR already uses 066)
 - 2026-12-25: Phases 1 and 2 implemented on a local branch; not merged, Worker not deployed
+- 2026-12-26: Phases 1 and 2 merged and live. Worker: TongWu/JAVDB_AutoSpider_Proxycoordinator#9, deployed on merge. Client: TongWu/JAVDB_AutoSpider_CICD#375
+- 2026-12-26: First daily run on the new pace (run 51944684055) was clean: 19.7 s between parsed pages over 14 proxies (297 gaps), penalty 1.00, 0 failed pages, 0 bans. The `Pace:` lines showed 30–45 s because their timer also counts the idle time between phases; do not judge the pace by them until that is fixed
+- 2026-12-26: A bulk crawl that ended at 05:47 SGT took 10 proxies to about 3,400 requests each in 24 h (estimate) with 0 bans, and the daily run after it was clean. One such day does not prove 3,600, or doing it every day. It was not a formal stage 1 run, so the budget in D5 stays at 2,400

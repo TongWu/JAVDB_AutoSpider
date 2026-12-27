@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Status:** Implemented (local commits, not merged; the Worker part is not deployed)
+**Status:** Completed (merged 2026-12-26 in TongWu/JAVDB_AutoSpider_CICD#375; Worker part deployed the same day from TongWu/JAVDB_AutoSpider_Proxycoordinator#9)
 **Related:** [ADR-067](ADR-067-crawl-pacing.md) (D3, D4, D6, D7)
 
 **Goal:** Only responses from the site can change the pace, the operator brakes work, and the pace is visible. The pace itself does not change.

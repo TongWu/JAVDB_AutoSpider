@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Status:** Implemented (local commits, not merged; the Worker part is not deployed)
+**Status:** Completed (merged 2026-12-26 in TongWu/JAVDB_AutoSpider_CICD#375; Worker part deployed the same day from TongWu/JAVDB_AutoSpider_Proxycoordinator#9)
 **Related:** [ADR-067](ADR-067-crawl-pacing.md) (D1, D2, D3, D5, D6), [IMP-ADR067-01](IMP-ADR067-01-pacing-correctness.md)
 
 **Goal:** Every job runs at 20.9 s per page and proxy, no job can exceed the tested ceiling, and bulk jobs stand aside for production.
@@ -97,5 +97,7 @@ Left out: the inventory alignment tool. Its scheduled run follows `WeeklyDedup.y
 1. Deploy the Worker. Old clients then meet the new ceiling, which never binds at today's daily pace.
 2. Merge the Python change.
 3. Watch the next daily run: 19.5–22.5 s per proxy in the new pace line, no bans.
+
+All three steps were done on 2026-12-26. The daily run had no bans and a measured 19.7 s per page, but its pace lines read 30–45 s: `ProxyRecord.pace_since` keeps running between phases. See the status log of [ADR-067](ADR-067-crawl-pacing.md#status-log). The fix is in TongWu/JAVDB_AutoSpider_CICD#383.
 
 Rollback: set the repository variable `MOVIE_SLEEP`, and `LONG_MAX` / `EXTRA_MAX` in the Worker.
