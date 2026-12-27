@@ -559,6 +559,7 @@ Used by [`apps.cli.amule.*`](../developer/cli-reference.md#amule) and, before Pi
 - Use aMule 3.2.0 or later: it fixes security problems in the remote-control port.
 - amuleapi has no TLS. Keep it on localhost and put an HTTPS reverse proxy or tunnel in front.
 - Do not expose the External Connections port (4712) or amuleweb (4711) to the internet.
+- To keep these downloads in their own folder, create a category named exactly `JavDB LTX` in aMule and set its folder. New links go into it. Without it, they go into the default category.
 - Submissions are recorded in `PikpakHistory` as `amule_submitted`, `amule_success` or `amule_failed`, so the PikPak queue page lists them too.
 
 ---

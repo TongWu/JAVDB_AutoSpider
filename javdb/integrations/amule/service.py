@@ -27,6 +27,8 @@ _HANDED_OVER = {STATUS_SUBMITTED, STATUS_SUCCESS, "submitted", "success"}
 
 STALLED_AFTER_DAYS = 14
 _HISTORY_CATEGORY = "aMule"
+# The category in aMule itself; the operator creates it there and picks its folder.
+AMULE_CATEGORY = "JavDB LTX"
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 _ED2K_LINK = re.compile(r"ed2k://\|file\|([^|\s]+)\|([1-9]\d*)\|([0-9a-fA-F]{32})\|\S*")
 
@@ -141,8 +143,11 @@ def submit_ed2k(
         client = _client()
         existing = client.find(ed2k_hash)
         if existing is None:
+            category_index = client.category_index(AMULE_CATEGORY)
+            if not category_index:
+                logger.info("aMule: no category %r, using the default one", AMULE_CATEGORY)
             try:
-                client.add_link(link)
+                client.add_link(link, category_index)
             except AmuleApiError as exc:
                 # aMule also refuses a link whose file it already shares, so look again.
                 existing = client.find(ed2k_hash) if exc.code == "amuled_rejected" else None

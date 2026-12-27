@@ -487,6 +487,7 @@ qBittorrent 副本删除后，该种子的 `AcquisitionOutcome` 行变为 `offlo
 - 请使用 aMule 3.2.0 或更高版本：它修复了远程控制端口的安全问题。
 - amuleapi 没有 TLS。请让它只监听 localhost，并在前面放 HTTPS 反向代理或隧道。
 - 不要把外部连接端口（4712）或 amuleweb（4711）暴露到公网。
+- 如果想把这些下载放进单独的目录，请在 aMule 中新建名称完全为 `JavDB LTX` 的分类并设置目录，新链接会放入该分类。没有该分类时，进入默认分类。
 - 提交记录写入 `PikpakHistory`，状态为 `amule_submitted`、`amule_success` 或 `amule_failed`，因此 PikPak 队列页面也会列出它们。
 
 ---

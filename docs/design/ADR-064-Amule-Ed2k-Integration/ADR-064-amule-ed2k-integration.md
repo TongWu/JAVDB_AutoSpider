@@ -66,7 +66,7 @@ D6. **Stalled** means 14 days without received data. It is only reported, and no
 set when aMule gives no timestamp.
 
 D7. **Nothing is deleted or moved.** The client has no delete, pause or
-preference call. Finished files stay in aMule's incoming folder.
+preference call. Finished files stay in the folder of their aMule category (D9).
 
 `status` lists only this project's downloads unless `--all` is given, because the
 names of other downloads would end up in the Actions log.
@@ -74,6 +74,11 @@ names of other downloads would end up in the Actions log.
 D8. **Kept apart from torrents.** No qBittorrent call, no `TorrentHistory`,
 `AcquisitionOutcome` or `DedupRecords` row, so an ed2k submission can never
 release a GDrive folder for deletion.
+
+D9. **Own category in aMule.** Links go into the aMule category `JavDB LTX`, found
+by name at each submission. The operator creates it and picks its folder; the
+client never creates one. Without it, links go into the default category. When the
+category list cannot be read, the link is not sent (`failed`).
 
 ## Consequences
 
@@ -108,3 +113,4 @@ release a GDrive folder for deletion.
 
 - 2026-12-24: Accepted. `health` and `version` answered over HTTPS (aMule 3.2.0).
   No link has been submitted yet.
+- 2026-12-26: Added D9.

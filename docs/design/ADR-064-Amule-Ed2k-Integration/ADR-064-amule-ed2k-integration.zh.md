@@ -56,12 +56,16 @@ D5. **以 aMule 的报告为完成标准**：队列中为 `completed`，或共�
 D6. **停滞**指 14 天没有收到数据，只报告，不处理。aMule 没有给出时间时不标记。
 
 D7. **不删除、不移动任何东西。** 客户端没有删除、暂停或修改设置的调用。下载完的文件留在
-aMule 的 incoming 目录。
+其 aMule 分类的目录（D9）。
 
 除非使用 `--all`，`status` 只列出本项目的下载，因为其他下载的文件名会留在 Actions 日志中。
 
 D8. **与种子流程隔离。** 不调用 qBittorrent，不写 `TorrentHistory`、`AcquisitionOutcome`
 或 `DedupRecords`，因此提交 ed2k 链接不会让任何 GDrive 目录被放行删除。
+
+D9. **在 aMule 中使用专用分类。** 链接放入 aMule 分类 `JavDB LTX`，每次提交时按名称查找。
+分类由运维者创建并选择目录，客户端不会创建。没有该分类时，链接进入默认分类。读不到分类列表时，
+不发送链接（`failed`）。
 
 ## 后果 (Consequences)
 
@@ -95,3 +99,4 @@ D8. **与种子流程隔离。** 不调用 qBittorrent，不写 `TorrentHistory`
 
 - 2026-12-24：Accepted。`health` 和 `version` 已能通过 HTTPS 访问（aMule 3.2.0）。
   尚未提交任何链接。
+- 2026-12-26：新增 D9。

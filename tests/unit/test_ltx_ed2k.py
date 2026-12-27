@@ -306,7 +306,10 @@ def fake_amule(pikpak, monkeypatch):
                 raise AmuleApiError("aMule API unreachable")
             return fake.files.get(ed2k_hash)
 
-        def add_link(self, link):
+        def category_index(self, name):
+            return 0
+
+        def add_link(self, link, category_index):
             fake.sent.append(link)
             if fake.error:
                 raise fake.error

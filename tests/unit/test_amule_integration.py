@@ -29,6 +29,8 @@ class FakeAmule:
     def __init__(self):
         self.downloads: dict[str, dict] = {}
         self.shared: dict[str, dict] = {}
+        self.categories = [{"index": 0, "name": "Default"}]
+        self.sent: list[dict] = []
         self.reject = ""
         self.override = None
         self.calls: list[tuple[str, str]] = []
@@ -47,7 +49,10 @@ class FakeAmule:
         if path == "/api/v1/status":
             return 200, {"ed2k": {"state": "connected"}, "kad": {"state": "connected"},
                          "disk": {"incoming_free_bytes": 5 * 1024 ** 3}}
+        if path == "/api/v1/categories":
+            return 200, {"categories": self.categories}
         if method == "POST" and path == "/api/v1/downloads":
+            self.sent.append(body)
             link = body["links"][0]
             if self.reject:
                 return (503 if self.reject == "ec_unavailable" else 207), {
@@ -153,6 +158,20 @@ def test_submit_sends_link_once_and_records_it(amule):
     assert not row["DateTimeUploadedToPikpak"]  # keeps the PikPak trend chart unchanged
 
 
+@pytest.mark.parametrize("name,index", [("JavDB LTX", 3), ("Movies", 0)])
+def test_link_goes_to_our_category_or_the_default(amule, name, index):
+    amule.categories.append({"index": 3, "name": name})
+    assert service.submit_ed2k(LINK, "SNIS-170").status == "submitted"
+    assert amule.sent == [{"links": [LINK], "category_index": index}]
+
+
+@pytest.mark.parametrize("categories", [None, [None], [{"name": "JavDB LTX"}]])
+def test_link_waits_when_the_categories_cannot_be_read(amule, categories):
+    amule.categories = categories
+    assert service.submit_ed2k(LINK, "SNIS-170").status == "failed"
+    assert amule.sent == [] and rows() == []
+
+
 @pytest.mark.parametrize("status", ["submitted", "success"])
 def test_link_held_by_pikpak_is_not_sent(amule, status):
     add_row(status, ed2k_hash=HASH.upper())
@@ -189,9 +208,9 @@ def test_refusal_of_an_already_shared_file_is_a_duplicate(amule, monkeypatch):
     # The file reaches the shared list between the first look and the submission.
     real = AmuleApiClient.add_link
 
-    def add_link(self, link):
+    def add_link(self, *args):
         amule.shared[HASH] = {"hash": HASH, "name": "x", "incomplete": False}
-        real(self, link)
+        real(self, *args)
     monkeypatch.setattr(AmuleApiClient, "add_link", add_link)
     amule.reject = "amuled_rejected"
     assert service.submit_ed2k(LINK, "SNIS-170").status == "duplicate"

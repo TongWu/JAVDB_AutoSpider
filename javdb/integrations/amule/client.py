@@ -116,10 +116,22 @@ class AmuleApiClient:
                     raise
         return None
 
-    def add_link(self, link: str) -> None:
+    def category_index(self, name: str) -> int:
+        """Index of the category with this name; 0, the default one, when there is none."""
+        self._login()
+        rows = self._call("GET", "/categories").get("categories")
+        if not isinstance(rows, list) or not all(
+            isinstance(row, dict) and isinstance(row.get("index"), int) for row in rows
+        ):
+            raise AmuleApiError("aMule API returned no valid category list")
+        return next((row["index"] for row in rows if row.get("name") == name), 0)
+
+    def add_link(self, link: str, category_index: int = 0) -> None:
         """Queue one link; raises ``AmuleApiError`` when aMule does not take it."""
         self._login()
-        status, body = self._send("POST", "/downloads", json={"links": [link]})
+        status, body = self._send(
+            "POST", "/downloads", json={"links": [link], "category_index": category_index}
+        )
         results = body.get("results")
         item = results[0] if isinstance(results, list) and results else body
         if not isinstance(item, dict):
