@@ -908,22 +908,21 @@ class _EngineWorker(threading.Thread):
         return False
 
     def _log_pace(self, *, final: bool = False) -> None:
-        """Report this proxy's real pace every ``_PACE_LOG_SEC`` and at the end."""
+        """Report the real pace every ``_PACE_LOG_SEC`` of work and at the end."""
         rec = self._record
-        elapsed = time.monotonic() - rec.pace_since
-        if rec.pace_pages < _PACE_LOG_MIN_PAGES or (elapsed < _PACE_LOG_SEC and not final):
+        if rec.pace_pages < _PACE_LOG_MIN_PAGES or (rec.pace_sec < _PACE_LOG_SEC and not final):
             return
         logger.info(
             "[%s] Pace: %d pages, %.1fs per page, penalty %.2f, %.0fs added by "
             "the coordinator, first attempts failed: %s",
-            self.proxy_name, rec.pace_pages, elapsed / rec.pace_pages,
+            self.proxy_name, rec.pace_pages, rec.pace_sec / rec.pace_pages,
             rec.penalty.get_penalty_factor(), rec.lease_extra_sec,
             ", ".join(f"{k} x{n}" for k, n in rec.first_attempt_failures.most_common())
             or "none",
         )
         rec.first_attempt_failures.clear()
         rec.lease_extra_sec = 0.0
-        rec.pace_since = time.monotonic()
+        rec.pace_sec = 0.0
         rec.pace_pages = 0
 
     # -- task routing --------------------------------------------------------
@@ -1148,6 +1147,7 @@ class _EngineWorker(threading.Thread):
     def run(self) -> None:  # noqa: C901 – complexity from speculative paths
         while True:
             task = self._get_next_task()
+            picked_up = time.monotonic()
             if task is None:
                 # The proof may have arrived with the last result.
                 self._soft_ban_if_due()
@@ -1366,6 +1366,7 @@ class _EngineWorker(threading.Thread):
                     len(task.failed_proxies), self._active_workers,
                 )
             finally:
+                self._record.pace_sec += time.monotonic() - picked_up
                 self._unregister_in_flight(task)
         self._log_pace(final=True)
 

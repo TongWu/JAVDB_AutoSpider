@@ -2154,13 +2154,37 @@ class TestPacingPerProxy:
         engine.shutdown()
 
     @_engine_patches
+    def test_pace_leaves_out_idle_time(self, *_mocks):
+        """Waiting for work, in an engine or between two, is not the pace."""
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        with patch('javdb.spider.fetch.fetch_engine._PACE_LOG_MIN_PAGES', 1), \
+                patch('javdb.spider.fetch.fetch_engine.logger') as log:
+            for _ in range(2):
+                time.sleep(0.6)  # between two phases
+                _, engine = self._worker()
+                engine.start()
+                for w in engine._workers:
+                    w._startup_jitter = 0.01
+                    w._process_fn = lambda ctx, task: time.sleep(0.05) or {"ok": True}
+                time.sleep(0.6)  # no task yet
+                engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+                engine.mark_done()
+                assert len(list(engine.results())) == 1
+                engine.shutdown()
+
+        paces = [c.args[3] for c in log.info.call_args_list if "Pace:" in c.args[0]]
+        assert len(paces) == 2
+        assert all(0.05 <= pace < 0.5 for pace in paces)
+
+    @_engine_patches
     def test_pace_line_reports_and_starts_over(self, *_mocks):
         _, engine = self._worker()
         engine.start()
         engine.shutdown()
         w = engine._workers[0]
         w._record.pace_pages = 30
-        w._record.pace_since = time.monotonic() - 627
+        w._record.pace_sec = 627.0
         w._record.first_attempt_failures[429] = 2
 
         with patch('javdb.spider.fetch.fetch_engine.logger') as log:

@@ -33,7 +33,7 @@ Common issues and their solutions for JAVDB AutoSpider.
 - Update it in the environment that runs the spider: `pip install -r requirements.txt`.
 
 **The crawl is slower than expected**
-- Every proxy logs a `Pace:` line every 10 minutes and at the end of a run: pages, seconds per page, current penalty, seconds added by the coordinator, and first attempts that failed, by HTTP status or error type.
+- Every proxy logs a `Pace:` line after every 10 minutes of work and at the end of a phase, once it has 10 pages: pages, seconds per page (without the time it waited for work), current penalty, seconds added by the coordinator, and first attempts that failed, by HTTP status or error type.
 - A penalty above 1.00 means JavDB answered that proxy with a Cloudflare challenge, 403, 429 or 503 within the last 5 minutes, and only that proxy slows down (look for `HTTP ... from the site; slowing down`). A missing page (404) or a connection error does not slow it down.
 - Many failed first attempts of one error type point to a local fault, not to JavDB.
 

@@ -171,7 +171,7 @@ class ProxyRecord:
         self.penalty = PenaltyTracker()
         self.requests = 0
         # Since the last pace line in the log:
-        self.pace_since = time.monotonic()
+        self.pace_sec = 0.0  # spent on the pages below; idle time is left out
         self.pace_pages = 0
         self.lease_extra_sec = 0.0  # added by the coordinator to sampled sleeps
         self.first_attempt_failures: Counter = Counter()
