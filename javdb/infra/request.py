@@ -45,6 +45,7 @@ from javdb.spider.html_validators import (
     is_cf_challenge_page as _is_cf_challenge_page,
     is_login_page as _is_login_page,
     is_maintenance_page as _is_maintenance_page,
+    is_missing_page as _is_missing_page,
 )
 
 # Connect timeout for the CF bypass service. The service sits on the proxy
@@ -148,6 +149,10 @@ def _blocked_error(response, url: str) -> requests.HTTPError:
 def _status_of(error: Optional[Exception]) -> Optional[int]:
     """HTTP status behind *error*, or None when no response arrived."""
     return getattr(getattr(error, 'response', None), 'status_code', None)
+
+
+class _PageMissingError(Exception):
+    """The site answered 404. Ends every retry; get_page() turns it into None."""
 
 
 class ProxyBannedError(Exception):
@@ -312,6 +317,10 @@ class RequestHandler:
         # site served a Cloudflare challenge. Callers (FetchEngine) read it to
         # tell a site-wide block apart from a broken proxy before soft-banning.
         self.last_site_challenge: bool = False
+
+        # Set by get_page() when JavDB answered 404. No other proxy or tier
+        # will find the page, so callers stop instead of sweeping the pool.
+        self.last_page_missing: bool = False
 
         # Hosts whose bypass service could not be reached, mapped to when that
         # was last observed. Retrying once per page burns the connect timeout
@@ -651,7 +660,8 @@ class RequestHandler:
         )
         return True
     
-    def _get_proxies_config(self, module_name: str, use_proxy: bool) -> Tuple[Optional[Dict[str, str]], bool]:
+    def _get_proxies_config(self, module_name: str, use_proxy: bool,
+                            keep_proxy: bool = False) -> Tuple[Optional[Dict[str, str]], bool]:
         """
         Get current proxy configuration based on settings.
         Uses round-robin proxy selection to distribute requests across all available proxies.
@@ -664,7 +674,10 @@ class RequestHandler:
         
         if self.config.proxy_mode in ('pool', 'single') and self.proxy_pool is not None:
             # Use round-robin proxy selection for load balancing
-            proxies = self.proxy_pool.get_next_proxy()
+            proxies = (
+                self.proxy_pool.get_current_proxy() if keep_proxy
+                else self.proxy_pool.get_next_proxy()
+            )
             if proxies:
                 return proxies, True
             else:
@@ -1132,6 +1145,9 @@ class RequestHandler:
                     logger.warning(f"[CF Bypass] {context_msg} returned an HTTP error page (size={content_size} bytes)")
                     return html_content, False, False
 
+                if _is_missing_page(html_content):
+                    raise _PageMissingError(url)
+
                 # Check for age verification modal without content
                 # If age modal exists but no movie-list/video-detail, we need to handle over18 via CF bypass
                 soup = BeautifulSoup(html_content, 'html.parser')
@@ -1186,6 +1202,8 @@ class RequestHandler:
                                     )
                                     
                                     if html_content2 and error2 is None:
+                                        if _is_missing_page(html_content2):
+                                            raise _PageMissingError(url)
                                         content_size2 = len(html_content2)
                                         logger.debug(f"[CF Bypass] {context_msg}: After over18 bypass, got {content_size2} bytes")
                                         
@@ -1287,6 +1305,8 @@ class RequestHandler:
             if error is not None:
                 self.first_attempt_failures[_status_of(error) or type(error).__name__] += 1
                 self._note_pushback(html_content, error, context_msg)
+                if validate_html and _status_of(error) == 404:
+                    raise _PageMissingError(url)
             if html_content:
                 logger.debug(f"[Direct] {context_msg} succeeded with curl_cffi")
             elif error:
@@ -1314,6 +1334,8 @@ class RequestHandler:
                 if not self.use_curl_cffi:
                     self.first_attempt_failures[_status_of(error) or type(error).__name__] += 1
                 self._note_pushback(html_content, error, context_msg)
+                if validate_html and _status_of(error) == 404:
+                    raise _PageMissingError(url)
         
         if html_content:
             if not validate_html:
@@ -1418,7 +1440,8 @@ class RequestHandler:
     def get_page(self, url: str, session: Optional[requests.Session] = None, use_cookie: bool = False,
                  use_proxy: bool = False, module_name: str = 'unknown', max_retries: int = 3,
                  use_cf_bypass: bool = False, validate_html: bool = True,
-                 timeout: float = 30, session_cookie: Optional[str] = None) -> Optional[str]:
+                 timeout: float = 30, session_cookie: Optional[str] = None,
+                 keep_proxy: bool = False) -> Optional[str]:
         """
         Fetch a webpage with proper headers, age verification bypass, and proxy pool support.
         
@@ -1446,12 +1469,15 @@ class RequestHandler:
             validate_html: Whether to apply JavDB-oriented ban/Turnstile/age checks
             session_cookie: Cookie for this call only, in place of the configured one
                 (direct mode only; needs use_cookie)
+            keep_proxy: Use the pool's current proxy instead of advancing to the
+                next one, for a caller that rotates the pool itself
             
         Returns:
             HTML content as string, or None if failed
         """
         use_session = session or self.session
         self.last_site_challenge = False
+        self.last_page_missing = False
 
         # Check if CF bypass is globally disabled
         effective_use_cf_bypass = use_cf_bypass and self.config.cf_bypass_enabled
@@ -1459,7 +1485,7 @@ class RequestHandler:
             logger.debug(f"[CF Bypass] Globally disabled via CF_BYPASS_ENABLED=False")
         
         # Get initial proxy configuration
-        proxies, use_proxy_pool_mode = self._get_proxies_config(module_name, use_proxy)
+        proxies, use_proxy_pool_mode = self._get_proxies_config(module_name, use_proxy, keep_proxy)
         proxy_name = self.proxy_pool.get_current_proxy_name() if (use_proxy_pool_mode and self.proxy_pool) else "None"
         
         # Fail fast when proxy mode demands a proxy but all are in
@@ -1520,6 +1546,10 @@ class RequestHandler:
                 timeout=timeout,
                 session_cookie=session_cookie,
             )
+        except _PageMissingError:
+            self.last_page_missing = True
+            logger.info(f"[{module_name}] Page not found (404): {url}")
+            return None
         except ProxyBannedError as e:
             logger.debug(f"[{module_name}] Proxy '{e.proxy_name}' banned: {e.reason}")
             if self.proxy_pool:

@@ -11,7 +11,7 @@ from javdb.spider.fetch.session import is_login_page, can_attempt_login, attempt
 from javdb.spider.runtime.config import (
     BASE_URL,
     CF_BYPASS_ENABLED, CF_BYPASS_SERVICE_PORT, CF_BYPASS_VIA_PROXY,
-    PROXY_MODE, PROXY_POOL_MAX_FAILURES,
+    PROXY_MODE,
 )
 from javdb.proxy.policy import is_cf_bypass_reachable
 from javdb.spider.runtime.sleep import ensure_sleep_runtime, movie_sleep_mgr as _sleep_mgr
@@ -78,7 +78,7 @@ def _save_proxy_ban_html(html_content, proxy_name, page_num, *, runtime=None):
 
 def _get_page(url, session=None, use_cookie=False, use_proxy=False,
               module_name='unknown', max_retries=3, use_cf_bypass=False,
-              *, runtime=None):
+              *, keep_proxy=False, runtime=None):
     runtime = _resolve_runtime(runtime)
     if runtime is not None:
         request_handler = runtime.services.request_handler
@@ -93,6 +93,7 @@ def _get_page(url, session=None, use_cookie=False, use_proxy=False,
             module_name=module_name,
             max_retries=max_retries,
             use_cf_bypass=use_cf_bypass,
+            keep_proxy=keep_proxy,
         )
     return state.get_page(
         url=url,
@@ -102,6 +103,7 @@ def _get_page(url, session=None, use_cookie=False, use_proxy=False,
         module_name=module_name,
         max_retries=max_retries,
         use_cf_bypass=use_cf_bypass,
+        keep_proxy=keep_proxy,
     )
 
 
@@ -253,6 +255,16 @@ def get_page_url(page_num, custom_url=None):
     return _url_helper_get_page_url(page_num, BASE_URL, custom_url)
 
 
+def _page_missing(runtime=None):
+    """Whether the last fetch was answered 404, which no other proxy changes."""
+    runtime = _resolve_runtime(runtime)
+    handler = (
+        runtime.services.request_handler if runtime is not None
+        else state.get_legacy_request_handler()
+    )
+    return getattr(handler, 'last_page_missing', False) is True
+
+
 class _ProxyAttempt:
     """Normalized result of one classify() call inside the per-proxy cascade.
 
@@ -295,6 +307,8 @@ def _attempt_proxy_direct_then_cf(proxy_name, *, label, classify, on_banned, run
         attempt = classify(True, False, f"{label}: Proxy={proxy_name} Direct")
         if attempt.terminal:
             return attempt, False, False
+        if _page_missing(runtime):
+            return None, False, False
         _sleep_between_fetches(runtime=runtime)
         attempt = classify(True, True, f"{label}: Proxy={proxy_name} + CF Bypass")
         if attempt.terminal:
@@ -340,13 +354,14 @@ def fetch_index_page_with_fallback(page_url, session, use_cookie, use_proxy,
             last_failed_html = html
         return result_html, has_movie_list, is_valid_empty
 
-    def try_fetch(u_proxy, u_cf, context_msg):
+    def try_fetch(u_proxy, u_cf, context_msg, *, keep_proxy=False):
         nonlocal last_failed_html
         logger.debug(f"[Page {page_num}] {context_msg}...")
         try:
             html = _get_page(page_url, session, use_cookie=use_cookie,
                              use_proxy=u_proxy, module_name='spider',
                              max_retries=1, use_cf_bypass=u_cf,
+                             keep_proxy=keep_proxy,
                              runtime=runtime)
             if html:
                 if is_login_page(html):
@@ -361,9 +376,12 @@ def fetch_index_page_with_fallback(page_url, session, use_cookie, use_proxy,
                             html = _get_page(page_url, session, use_cookie=use_cookie,
                                              use_proxy=u_proxy, module_name='spider',
                                              max_retries=1, use_cf_bypass=u_cf,
+                                             keep_proxy=keep_proxy,
                                              runtime=runtime)
                             if html and not is_login_page(html):
                                 return _validate_index_html(html, context_msg)
+                            elif _page_missing(runtime):
+                                return None, False, False
                             else:
                                 logger.warning(f"[Page {page_num}] Still login page after refresh")
                                 if is_adhoc_mode:
@@ -399,7 +417,8 @@ def fetch_index_page_with_fallback(page_url, session, use_cookie, use_proxy,
     def try_proxy_direct_then_cf(proxy_name):
         """Returns (html, success, is_valid_empty, used_cf, proxy_banned)."""
         def classify(u_proxy, u_cf, context_msg):
-            html, success, is_valid_empty = try_fetch(u_proxy, u_cf, context_msg)
+            html, success, is_valid_empty = try_fetch(
+                u_proxy, u_cf, context_msg, keep_proxy=True)
             return _ProxyAttempt(success or is_valid_empty, success,
                                  (html, success, is_valid_empty))
 
@@ -426,7 +445,7 @@ def fetch_index_page_with_fallback(page_url, session, use_cookie, use_proxy,
             return html, True, False, True, initial_cf, False
         if is_valid_empty:
             return html, False, False, True, initial_cf, True
-        if not initial_cf:
+        if not initial_cf and not _page_missing(runtime):
             _sleep_between_fetches(runtime=runtime)
             html, success, is_valid_empty = phase0_try(
                 True, True,
@@ -448,6 +467,9 @@ def fetch_index_page_with_fallback(page_url, session, use_cookie, use_proxy,
         logger.warning(f"[Page {page_num}] Initial attempt failed (no proxy). Starting fallback...")
     else:
         logger.warning(f"[Page {page_num}] No proxy pool configured for initial attempt.")
+
+    if _page_missing(runtime):
+        return None, False, proxy_was_banned, use_proxy, use_cf_bypass, False
 
     # --- Phase 1: Login Refresh ---
     if is_adhoc_mode and can_attempt_login(
@@ -481,6 +503,9 @@ def fetch_index_page_with_fallback(page_url, session, use_cookie, use_proxy,
                 raise AdhocLoginFailedError("Login refresh failed on index page")
             logger.warning(f"[Page {page_num}] Login refresh failed, continuing with proxy pool fallback...")
 
+    if _page_missing(runtime):
+        return None, False, proxy_was_banned, use_proxy, use_cf_bypass, False
+
     # No-proxy mode: only login recovery allowed, skip proxy pool iteration
     if not use_proxy:
         logger.warning(f"[Page {page_num}] No-proxy mode: fallback exhausted (login-only recovery)")
@@ -494,17 +519,14 @@ def fetch_index_page_with_fallback(page_url, session, use_cookie, use_proxy,
     max_switches = proxy_pool.get_proxy_count() if PROXY_MODE == 'pool' else 1
     max_switches = min(max_switches, 10)
 
+    # A failed page is no evidence against the proxy (BFR-055), so the sweep only
+    # rotates. Real bans arrive as ProxyBannedError, which switches by itself.
     if use_proxy:
-        if is_adhoc_mode:
-            proxy_pool.mark_failure_and_switch()
-        else:
-            if last_failed_html:
-                current_proxy_name = proxy_pool.get_current_proxy_name()
-                _save_proxy_ban_html(last_failed_html, current_proxy_name, page_num, runtime=runtime)
-            if not proxy_was_banned:
-                for _ in range(PROXY_POOL_MAX_FAILURES):
-                    proxy_pool.mark_failure_and_switch()
-                proxy_was_banned = True
+        if last_failed_html and not is_adhoc_mode:
+            current_proxy_name = proxy_pool.get_current_proxy_name()
+            _save_proxy_ban_html(last_failed_html, current_proxy_name, page_num, runtime=runtime)
+        if not proxy_was_banned:
+            proxy_pool.switch_proxy()
 
     for _ in range(max_switches):
         _sleep_between_fetches(runtime=runtime)
@@ -518,14 +540,9 @@ def fetch_index_page_with_fallback(page_url, session, use_cookie, use_proxy,
         if banned:
             proxy_was_banned = True
             continue
-        if is_adhoc_mode:
-            proxy_pool.mark_failure_and_switch()
-        else:
-            if html:
-                _save_proxy_ban_html(html, current_proxy_name, page_num, runtime=runtime)
-            for _ in range(PROXY_POOL_MAX_FAILURES):
-                proxy_pool.mark_failure_and_switch()
-            proxy_was_banned = True
+        if _page_missing(runtime):
+            return None, False, proxy_was_banned, use_proxy, use_cf_bypass, False
+        proxy_pool.switch_proxy()
 
     logger.error(f"[Page {page_num}] All proxy attempts exhausted.")
     return last_failed_html, False, proxy_was_banned, use_proxy, use_cf_bypass, False
@@ -545,7 +562,7 @@ def fetch_detail_page_with_fallback(detail_url, session, use_cookie, use_proxy,
     proxy_pool = _resolve_proxy_pool(runtime)
     last_result = ([], '', '', '', '', False, None)
 
-    def try_fetch_and_parse(u_proxy, u_cf, context_msg, skip_sleep=False, *, send_cookie=None):
+    def try_fetch_and_parse(u_proxy, u_cf, context_msg, skip_sleep=False, *, send_cookie=None, keep_proxy=False):
         """send_cookie: when True/False, overrides outer use_cookie (e.g. after login refresh)."""
         nonlocal last_result
         cookie_flag = use_cookie if send_cookie is None else send_cookie
@@ -554,6 +571,7 @@ def fetch_detail_page_with_fallback(detail_url, session, use_cookie, use_proxy,
             html = _get_page(detail_url, session, use_cookie=cookie_flag,
                              use_proxy=u_proxy, module_name='spider',
                              max_retries=1, use_cf_bypass=u_cf,
+                             keep_proxy=keep_proxy,
                              runtime=runtime)
             if html:
                 if is_login_page(html):
@@ -569,6 +587,7 @@ def fetch_detail_page_with_fallback(detail_url, session, use_cookie, use_proxy,
                             html = _get_page(detail_url, session, use_cookie=True,
                                              use_proxy=u_proxy, module_name='spider',
                                              max_retries=1, use_cf_bypass=u_cf,
+                                             keep_proxy=keep_proxy,
                                              runtime=runtime)
                             if html and not is_login_page(html):
                                 m = _parse_detail_to_tuple(html)
@@ -620,7 +639,8 @@ def fetch_detail_page_with_fallback(detail_url, session, use_cookie, use_proxy,
     def try_proxy_direct_then_cf(proxy_name, skip_sleep=True):
         """Returns (magnets, actor_info, ag, al, sup, success, detail, used_cf, proxy_banned)."""
         def classify(u_proxy, u_cf, context_msg):
-            res = try_fetch_and_parse(u_proxy, u_cf, context_msg, skip_sleep=skip_sleep)
+            res = try_fetch_and_parse(
+                u_proxy, u_cf, context_msg, skip_sleep=skip_sleep, keep_proxy=True)
             return _ProxyAttempt(res[5], res[5], res)
 
         def on_banned(e, name):
@@ -645,7 +665,7 @@ def fetch_detail_page_with_fallback(detail_url, session, use_cookie, use_proxy,
                 skip_sleep=False)
             if success:
                 return magnets, actor_info, ag, al, sup, True, movie_detail, True, initial_cf
-            if not initial_cf:
+            if not initial_cf and not _page_missing(runtime):
                 _sleep_between_fetches(runtime=runtime)
                 magnets, actor_info, ag, al, sup, success, movie_detail = try_fetch_and_parse(
                     True, True,
@@ -671,6 +691,9 @@ def fetch_detail_page_with_fallback(detail_url, session, use_cookie, use_proxy,
         logger.warning(f"[{entry_index}] Detail page initial attempt failed (no proxy). Starting fallback...")
     else:
         logger.warning(f"[{entry_index}] No proxy pool configured for initial attempt.")
+
+    if _page_missing(runtime):
+        return (*last_result, use_proxy, use_cf_bypass)
 
     # --- Phase 1: Login Refresh ---
     if can_attempt_login(
@@ -700,6 +723,9 @@ def fetch_detail_page_with_fallback(detail_url, session, use_cookie, use_proxy,
         elif not login_success:
             logger.warning(f"[{entry_index}] Login refresh failed, continuing with proxy pool fallback...")
 
+    if _page_missing(runtime):
+        return (*last_result, use_proxy, use_cf_bypass)
+
     # No-proxy mode: only login recovery allowed, skip proxy pool iteration
     if not use_proxy:
         logger.warning(f"[{entry_index}] No-proxy mode: fallback exhausted (login-only recovery)")
@@ -724,7 +750,7 @@ def fetch_detail_page_with_fallback(detail_url, session, use_cookie, use_proxy,
         if skip_switch:
             skip_switch = False
         else:
-            switched = proxy_pool.mark_failure_and_switch()
+            switched = proxy_pool.switch_proxy()
             if not switched:
                 logger.warning(f"[{entry_index}] No more proxies available in pool")
                 break
@@ -738,6 +764,8 @@ def fetch_detail_page_with_fallback(detail_url, session, use_cookie, use_proxy,
         if banned:
             skip_switch = True
             continue
+        if _page_missing(runtime):
+            break
 
     logger.warning(f"[{entry_index}] Detail page fallback exhausted. Returning best available result.")
     return (

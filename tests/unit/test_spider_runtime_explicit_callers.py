@@ -617,6 +617,7 @@ def test_explicit_runtime_fallback_fetch_uses_runtime_request_handler(monkeypatc
         module_name="spider",
         max_retries=1,
         use_cf_bypass=False,
+        keep_proxy=False,
     )
 
 

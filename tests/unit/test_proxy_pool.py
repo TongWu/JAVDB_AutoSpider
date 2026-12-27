@@ -389,6 +389,32 @@ class TestProxyPool:
         assert result is True
         assert pool.current_index == 1  # Switched to proxy-2
     
+    def test_switch_proxy_charges_nobody(self):
+        """switch_proxy rotates past banned proxies without counting a failure."""
+        pool = ProxyPool(max_failures_before_cooldown=1)
+        for i in (1, 2, 3):
+            pool.add_proxy(http_url=f"http://switch{i}:8080", name=f"switch-{i}")
+        # A health provider must not turn the sweep into "best proxy again".
+        pool.set_health_provider(lambda name: 1.0 if name == "switch-1" else 0.0)
+        pool.ban_proxy("switch-2")  # moves on to switch-3 by itself
+
+        names = []
+        for _ in range(2):
+            assert pool.switch_proxy() is True
+            names.append(pool.get_current_proxy_name())
+
+        assert names == ["switch-1", "switch-3"]
+        assert [p.failures for p in pool.proxies] == [0, 0, 0]
+        assert not pool.ban_manager.is_proxy_banned("switch-1")
+        assert not pool.ban_manager.is_proxy_banned("switch-3")
+
+    def test_switch_proxy_without_alternatives(self):
+        pool = ProxyPool()
+        assert pool.switch_proxy() is False
+        pool.add_proxy(http_url="http://only:8080", name="only")
+        assert pool.switch_proxy() is True  # a pool of one comes back to itself
+        assert pool.get_current_proxy_name() == "only"
+
     def test_mark_failure_and_switch_cooldown(self):
         """Test mark_failure_and_switch puts proxy in cooldown after max failures."""
         pool = ProxyPool(max_failures_before_cooldown=2)

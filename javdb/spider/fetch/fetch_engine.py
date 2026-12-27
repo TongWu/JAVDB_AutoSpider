@@ -120,6 +120,14 @@ _PACE_LOG_MIN_PAGES = 10  # fewer pages say nothing about the pace
 # after every worker thread has stopped (e.g. per-worker task cap).
 PER_WORKER_TASK_CAP_ERROR = "per_worker_task_cap"
 
+# The site answered 404. The wording maps to ``not_found`` in the detail
+# runner's failure report.
+PAGE_MISSING_ERROR = "page not found (404)"
+
+
+def _page_missing(handler: Any) -> bool:
+    return getattr(handler, 'last_page_missing', False) is True
+
 
 def _deduct_proxy_login_budget_for_runtime(
     proxy_name: str | None,
@@ -434,7 +442,7 @@ class WorkerContext:
                     raise LoginRequired()
                 self._last_used_cf = True
                 return html
-            if self.is_expired:
+            if self.is_expired or _page_missing(worker._handler):
                 return None
             # Direct still runs as the fallback, and doubles as the probe
             # that clears site_challenge_active once the wall comes down.
@@ -454,6 +462,9 @@ class WorkerContext:
             worker._mark_site_recovered()
             self._last_used_cf = False
             return html
+
+        if _page_missing(worker._handler):
+            return None
 
         # Skip expensive CF bypass when queue pressure is low, UNLESS
         # this task has already exhausted most proxies via direct path
@@ -537,6 +548,7 @@ class _EngineWorker(threading.Thread):
         in_flight_lock: Optional[threading.Lock] = None,
         completed_entries: Optional[set] = None,
         completed_lock: Optional[threading.Lock] = None,
+        missing_entries: Optional[set] = None,
         runtime=None,
         share_login_session: bool = False,
     ):
@@ -586,6 +598,8 @@ class _EngineWorker(threading.Thread):
         self._in_flight_lock = in_flight_lock or threading.Lock()
         self._completed_entries: set = completed_entries if completed_entries is not None else set()
         self._completed_lock = completed_lock or threading.Lock()
+        # Completed entries that ended in a 404: no proxy fetched them.
+        self._missing_entries: set = missing_entries if missing_entries is not None else set()
 
         self._cf_bypass_since: Optional[float] = None
         self._first_request = True
@@ -966,7 +980,7 @@ class _EngineWorker(threading.Thread):
         with self._completed_lock:
             return entry_index in self._completed_entries
 
-    def _mark_entry_completed(self, entry_index: str) -> bool:
+    def _mark_entry_completed(self, entry_index: str, *, missing: bool = False) -> bool:
         """Atomically mark an entry as completed.
 
         Returns ``True`` if this call was the one that set it (i.e. first
@@ -978,16 +992,21 @@ class _EngineWorker(threading.Thread):
             if entry_index in self._completed_entries:
                 return False
             self._completed_entries.add(entry_index)
+            if missing:
+                self._missing_entries.add(entry_index)
             return True
 
     def _none_count_against_proxy(self) -> int:
         """Consecutive Nones on URLs that another proxy went on to fetch.
 
         A None alone cannot tell a bad proxy from a bad URL. A URL that fails
-        everywhere says nothing about this proxy, so it never counts.
+        everywhere says nothing about this proxy, so it never counts. Nor does
+        one that another proxy got a 404 for.
         """
         with self._completed_lock:
-            return len(self._none_entries & self._completed_entries)
+            return len(
+                (self._none_entries & self._completed_entries) - self._missing_entries
+            )
 
     def _soft_ban_if_due(self) -> Optional[str]:
         """Register the soft-ban once the threshold is met; return its reason."""
@@ -1165,8 +1184,8 @@ class _EngineWorker(threading.Thread):
                 )
                 break
 
-            # Speculative tasks whose entry was already completed are stale.
-            if task._speculative and self._is_entry_completed(task.entry_index):
+            # A task whose entry was already completed is stale.
+            if self._is_entry_completed(task.entry_index):
                 continue
 
             if self.proxy_name in task.failed_proxies:
@@ -1220,13 +1239,14 @@ class _EngineWorker(threading.Thread):
                 continue
 
             # Check again before the expensive process_fn call.
-            if task._speculative and self._is_entry_completed(task.entry_index):
+            if self._is_entry_completed(task.entry_index):
                 continue
 
             self._record.pace_pages += 1
             self._stamp_deadline(task)
             self._register_in_flight(task)
             ctx = WorkerContext(self, task)
+            self._handler.last_page_missing = False
             try:
                 data = self._process_fn(ctx, task)
                 if data is not None:
@@ -1264,6 +1284,15 @@ class _EngineWorker(threading.Thread):
                             self._capped_proxies.add(self.proxy_name)
                         break
                 else:
+                    # JavDB answered 404: final, and no fault of the proxy.
+                    if _page_missing(self._handler):
+                        if self._mark_entry_completed(task.entry_index, missing=True):
+                            self.result_queue.put(EngineResult(
+                                task=task, success=False,
+                                error=PAGE_MISSING_ERROR,
+                                worker_name=self.proxy_name,
+                            ))
+                        continue
                     if task._speculative:
                         # Propagate the failure to the original in-flight task
                         # so _try_speculative_task skips this proxy next time.
@@ -1322,7 +1351,7 @@ class _EngineWorker(threading.Thread):
                     )
                     requeue_front(self.task_queue, task)
             except LoginRequired:
-                if not task._speculative:
+                if not task._speculative and not self._is_entry_completed(task.entry_index):
                     self._handle_login_required(task)
             except ProxyBannedError:
                 if task._speculative:
@@ -1384,7 +1413,9 @@ class _EngineWorker(threading.Thread):
 
         When ``_requeue`` is ``False`` (speculative task), the ban is
         recorded but the task is not re-queued or emitted as a failure result.
+        The same goes for a task whose entry already has its result.
         """
+        _requeue = _requeue and not self._is_entry_completed(task.entry_index)
         task.failed_proxies.add(self.proxy_name)
 
         # Reclaim this proxy's unused login attempts from the global budget
@@ -1429,6 +1460,8 @@ class _EngineWorker(threading.Thread):
                     item = q.get_nowait()
                     if item is None:
                         break
+                    if self._is_entry_completed(item.entry_index):
+                        continue
                     self.result_queue.put(EngineResult(
                         task=item, success=False,
                         error='all_proxies_banned',
@@ -1517,6 +1550,7 @@ class ParallelFetchBackend(FetchBackend):
         self._in_flight_lock = threading.Lock()
         self._completed_entries: set = set()
         self._completed_lock = threading.Lock()
+        self._missing_entries: set = set()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -1625,6 +1659,7 @@ class ParallelFetchBackend(FetchBackend):
                 in_flight_lock=self._in_flight_lock,
                 completed_entries=self._completed_entries,
                 completed_lock=self._completed_lock,
+                missing_entries=self._missing_entries,
                 runtime=self._runtime,
                 share_login_session=self._share_login_session,
             )
@@ -1868,7 +1903,7 @@ class ParallelFetchBackend(FetchBackend):
                     item = q.get_nowait()
                 except queue_module.Empty:
                     break
-                if item is None:
+                if item is None or item.entry_index in self._completed_entries:
                     continue
                 self._result_queue.put(
                     EngineResult(
@@ -1935,7 +1970,7 @@ class ParallelFetchBackend(FetchBackend):
             while True:
                 try:
                     item = q.get_nowait()
-                    if item is not None:
+                    if item is not None and item.entry_index not in self._completed_entries:
                         orphaned.append(item)
                 except queue_module.Empty:
                     break
@@ -2059,7 +2094,7 @@ class ParallelFetchBackend(FetchBackend):
                         "%s parse failed: CF Bypass (marked)",
                         _task_worker_ctx(task.entry_index, ctx.proxy_name),
                     )
-                if ctx.is_expired:
+                if ctx.is_expired or _page_missing(worker._handler):
                     return None
                 # Direct still runs as the fallback, and doubles as the probe
                 # that clears site_challenge_active once the wall comes down.
@@ -2092,6 +2127,9 @@ class ParallelFetchBackend(FetchBackend):
                     "%s parse failed: Direct",
                     _task_worker_ctx(task.entry_index, ctx.proxy_name),
                 )
+
+            if _page_missing(worker._handler):
+                return None
 
             # When most workers are idle and few tasks remain, skip the
             # expensive CF bypass cascade and re-queue immediately so

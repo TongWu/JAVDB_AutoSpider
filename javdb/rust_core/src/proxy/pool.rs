@@ -228,6 +228,25 @@ struct PoolInner {
     no_proxy_mode: bool,
 }
 
+impl PoolInner {
+    /// Advance to the next usable proxy; stay put when there is none.
+    fn rotate(&mut self) -> bool {
+        let len = self.proxies.len();
+        let original_index = self.current_index;
+        for _ in 0..len {
+            self.current_index = (self.current_index + 1) % len;
+            let proxy = self.proxies[self.current_index].lock();
+            if proxy.is_available && !proxy.banned && !proxy.is_in_cooldown() {
+                debug!("Switched to proxy '{}'", proxy.name);
+                return true;
+            }
+        }
+        self.current_index = original_index;
+        error!("Failed to switch proxy: all proxies are unavailable");
+        false
+    }
+}
+
 #[pyclass(name = "RustProxyPool")]
 pub struct ProxyPool {
     inner: Mutex<PoolInner>,
@@ -462,6 +481,15 @@ impl ProxyPool {
         );
     }
 
+    /// Move to the next usable proxy without charging the current one.
+    pub fn switch_proxy(&self) -> bool {
+        let mut pool = self.inner.lock();
+        if pool.no_proxy_mode || pool.proxies.is_empty() {
+            return false;
+        }
+        pool.rotate()
+    }
+
     pub fn mark_failure_and_switch(&self) -> bool {
         let (pending_ban, switched) = {
             let mut pool = self.inner.lock();
@@ -504,29 +532,7 @@ impl ProxyPool {
                 }
             }
 
-            let len = pool.proxies.len();
-            let original_index = pool.current_index;
-            let mut switched = false;
-
-            for _ in 0..len {
-                pool.current_index = (pool.current_index + 1) % len;
-                let proxy = pool.proxies[pool.current_index].lock();
-                if proxy.is_available && !proxy.banned && !proxy.is_in_cooldown() {
-                    debug!(
-                        "Switched from '{}' to '{}'",
-                        current_name, proxy.name
-                    );
-                    switched = true;
-                    break;
-                }
-            }
-
-            if !switched {
-                pool.current_index = original_index;
-                error!("Failed to switch proxy: all proxies are unavailable");
-            }
-
-            (pending_ban, switched)
+            (pending_ban, pool.rotate())
         };
 
         if let Some((proxy_name, proxy_url, reason)) = pending_ban {

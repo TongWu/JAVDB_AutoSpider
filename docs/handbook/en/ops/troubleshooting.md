@@ -37,6 +37,9 @@ Common issues and their solutions for JAVDB AutoSpider.
 - A penalty above 1.00 means JavDB answered that proxy with a Cloudflare challenge, 403, 429 or 503 within the last 5 minutes, and only that proxy slows down (look for `HTTP ... from the site; slowing down`). A missing page (404) or a connection error does not slow it down.
 - Many failed first attempts of one error type point to a local fault, not to JavDB.
 
+**"Page not found (404)" in the log**
+- JavDB has no page at that URL. The spider stops at the first 404: it does not try the bypass or another proxy, and no proxy is charged. Check the URL, not the proxies.
+
 **CSV not generated**
 - Check that the `reports/DailyReport/` directory exists (it is created automatically, but verify if running in an unusual environment).
 - In `--dry-run` mode, CSV files are intentionally not written.

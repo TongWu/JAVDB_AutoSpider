@@ -1338,6 +1338,24 @@ class TestCfBypassBanThreshold:
         assert mock_request.call_count == 3
         assert success is False
 
+    @patch.object(RequestHandler, '_do_request')
+    def test_missing_page_on_the_over18_refetch_is_final(self, mock_request):
+        modal = ('<html><div class="modal is-active over18-modal">'
+                 '<a href="/over18?respond=1">x</a></div></html>')
+        mock_request.side_effect = [
+            (modal, None),
+            ('<html>ok</html>', None),
+            ('<html><head><title>頁面未找到 (404) - JavDB</title></head></html>', None),
+        ]
+        handler, _ = self._make_handler()
+
+        assert handler.get_page(
+            'http://test.com', use_proxy=False, use_cf_bypass=True, max_retries=1,
+        ) is None
+
+        assert handler.last_page_missing is True
+        assert mock_request.call_count == 3
+
     @patch.object(RequestHandler, '_fetch_direct')
     @patch.object(RequestHandler, '_fetch_with_cf_bypass')
     def test_direct_block_page_after_a_small_bypass_page_counts(self, mock_bypass, mock_direct):
@@ -1867,10 +1885,48 @@ class TestOnlySiteAnswersCount:
     @pytest.mark.parametrize('curl', [True, False])
     def test_missing_page_is_nobodys_fault(self, curl):
         handler = self._handler(404, curl=curl)
-        handler._fetch_direct('https://javdb.com/v/gone', None, 't', proxy_name='P1')
+        assert handler.get_page('https://javdb.com/v/gone', module_name='spider') is None
 
+        assert handler.last_page_missing is True
         assert handler.penalty_tracker.recent_event_count() == 0
         handler._on_request_complete.assert_not_called()
+        # Neither a second client nor a retry asks for the page again.
+        assert handler.session.get.call_count == (0 if curl else 1)
+
+    @pytest.mark.parametrize('curl', [True, False])
+    def test_404_from_another_site_keeps_its_retries(self, curl):
+        """The indexers share this handler; only JavDB's 404 is final."""
+        handler = self._handler(404, curl=curl)
+        found = MagicMock(status_code=200, text='<html>found</html>', headers={})
+        gone = handler.session.get.return_value
+        handler.session.get.side_effect = [gone, found]
+        assert handler.get_page(
+            'https://indexer.example/?q=ABC-123', max_retries=2, validate_html=False,
+        ) == '<html>found</html>'
+        assert handler.last_page_missing is False
+
+    def test_missing_page_flag_covers_one_call(self):
+        handler = self._handler(404)
+        handler.get_page('https://javdb.com/v/gone')
+        handler.session.get.return_value = MagicMock(
+            status_code=200, text='x' * 20000, headers={})
+        assert handler.get_page('https://javdb.com/v/here')
+        assert handler.last_page_missing is False
+
+    @pytest.mark.parametrize('status,body,missing', [
+        # JavDB's error page, which the bypass service renders with HTTP 200.
+        (200, '<html><head><title>頁面未找到 (404) - JavDB</title></head>', True),
+        # Another service on the bypass port says nothing about JavDB's page.
+        (404, 'not found', False),
+    ])
+    def test_missing_page_through_the_bypass(self, status, body, missing):
+        handler = self._handler(status, body)
+        handler.config.cf_bypass_enabled = True
+        handler.config.fallback_cooldown = 0
+        assert handler.get_page(
+            'https://javdb.com/video_codes/gone', max_retries=1, use_cf_bypass=True) is None
+        assert handler.last_page_missing is missing
+        assert handler.session.get.call_count == (1 if missing else 2)
 
     def test_challenge_is_left_to_the_caller(self):
         handler = self._handler(403, '<title>Just a moment...</title>challenge-platform')
@@ -1913,7 +1969,7 @@ class TestOnlySiteAnswersCount:
     @pytest.mark.parametrize('next_proxy,waits', [('P1', 1), ('P2', 0)])
     def test_a_retry_on_the_same_proxy_waits_its_turn(self, next_proxy, waits):
         # A pool of one "switches" to itself.  The wait also counts the request.
-        handler = self._handler(404)
+        handler = self._handler(500)
         handler.proxy_pool = MagicMock()
         handler.proxy_pool.mark_failure_and_switch.return_value = True
         handler.proxy_pool.get_current_proxy_name.return_value = next_proxy

@@ -55,6 +55,7 @@ from javdb.spider.fetch.index import (
 from javdb.spider.fetch.fetch_engine import (
     EngineTask,
     EngineResult,
+    PAGE_MISSING_ERROR,
     ParallelFetchBackend,
 )
 from javdb.spider.runtime.config import PROXY_POOL
@@ -286,7 +287,12 @@ def fetch_all_index_pages_parallel(
                 # Same contract as the sequential ad-hoc path: a page lost to a
                 # failed login aborts the run (exit 1) instead of a partial or
                 # empty CSV that reads as a clean run (BFR-052).
-                if custom_url is not None and result.task.login_exhausted:
+                # A 404 needs no login.
+                if (
+                    custom_url is not None
+                    and result.task.login_exhausted
+                    and result.error != PAGE_MISSING_ERROR
+                ):
                     raise AdhocLoginFailedError(
                         f"Login failed on index page {page_num} (parallel)"
                     )

@@ -153,8 +153,12 @@ class TestEngineSimpleMode:
             for url in urls:
                 engine.submit(url, entry_index=url)
             engine.mark_done()
-            results = {r.task.url: r for r in engine.results()}
-            engine.shutdown()
+            received = list(engine.results())
+            orphaned = engine.shutdown()
+            # One result per task: nothing extra, nothing handed back as undone.
+            results = {r.task.url: r for r in received}
+            assert sorted(r.task.url for r in received) == sorted(urls)
+            assert ([r.error for r in engine.drain_remaining()], orphaned) == ([], [])
         return results, ban_mgr
 
     def test_proxy_failing_urls_others_fetch_is_soft_banned(self):
@@ -253,6 +257,103 @@ class TestEngineSimpleMode:
         assert sorted(bypassed) == sorted(bad * 4)  # initial + retry, on both proxies
         assert all(results[u].success for u in good)
         assert {results[u].error for u in bad} == {'all_proxies_failed'}
+
+    @pytest.mark.parametrize('entry', ['simple', 'ctx.fetch'])
+    def test_missing_page_is_answered_by_one_proxy(self, entry):
+        """A 404 is final: no bypass, no other proxy, no soft-ban evidence."""
+        from javdb.spider.fetch.fetch_engine import FetchEngine
+
+        bad = [f'https://javdb.com/video_codes/bad{i}' for i in range(4)]
+        good = [f'https://javdb.com/actors/good{i}' for i in range(4)]
+        asked = []
+
+        def handler_cls(*args, **kwargs):
+            handler = _make_handler_stub()
+
+            def get_page(url, **kw):
+                asked.append((url, kw['use_cf_bypass']))
+                handler.last_page_missing = url in bad
+                return None if url in bad else '<html>ok</html>'
+
+            handler.get_page.side_effect = get_page
+            return handler
+
+        if entry == 'simple':
+            process = FetchEngine.simple(lambda html, task: {'ok': True})._backend._process_fn
+        else:
+            def process(ctx, task):
+                return {'ok': True} if ctx.fetch(task.url) else None
+
+        results, ban_mgr = self._run_pool(
+            process, bad + good, proxies=['p1', 'p2', 'p3'], handler_cls=handler_cls,
+        )
+
+        assert sorted(asked) == sorted((u, False) for u in bad + good)
+        assert {results[u].error for u in bad} == {'page not found (404)'}
+        assert all(results[u].success for u in good)
+        ban_mgr.add_ban.assert_not_called()
+
+    def test_404_elsewhere_is_no_evidence_against_a_proxy_that_timed_out(self):
+        """A 404 ends the task, but no proxy fetched the page."""
+        def process(ctx, task):
+            if ctx.proxy_name == 'slow':
+                return None
+            # Whichever thread was faster, 'slow' had already failed this URL.
+            slow = next(w for w in ctx._worker.all_workers if w.proxy_name == 'slow')
+            slow._none_entries.add(task.entry_index)
+            ctx._worker._handler.last_page_missing = True
+            return None
+
+        urls = [f'https://javdb.com/v/{i}' for i in range(6)]
+        results, ban_mgr = self._run_pool(process, urls, proxies=['slow', 'good'])
+
+        assert {r.error for r in results.values()} == {'page not found (404)'}
+        ban_mgr.add_ban.assert_not_called()
+
+    @pytest.mark.parametrize('then', ['none', 'exhausted', 'banned', 'login', 'error'])
+    def test_404_found_by_a_speculative_task_is_final(self, then):
+        from javdb.infra.request import ProxyBannedError, ProxyExhaustedError
+        from javdb.spider.fetch.fetch_engine import LoginRequired
+
+        outcome = {
+            'exhausted': ProxyExhaustedError('p', 'cooldown'),
+            'banned': ProxyBannedError('p', 'banned'),
+            'login': LoginRequired(),
+            'error': RuntimeError('boom'),
+        }.get(then)
+
+        def process(ctx, task):
+            if task._speculative:
+                ctx._worker._handler.last_page_missing = True
+            else:
+                deadline = time.monotonic() + 10
+                while not ctx._worker._is_entry_completed(task.entry_index):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                if outcome is not None:
+                    raise outcome
+            return None
+
+        url = 'https://javdb.com/v/x'
+        with patch('javdb.spider.fetch.fetch_engine.LoginCoordinator.handle_login_required') as login:
+            results, ban_mgr = self._run_pool(process, [url], proxies=['p1', 'p2'])
+
+        assert results[url].error == 'page not found (404)'
+        ban_mgr.add_ban.assert_not_called()
+        login.assert_not_called()
+
+    def test_missing_flag_does_not_leak_into_the_next_task(self):
+        """A task that never fetched must not inherit the last task's 404."""
+        def handler_cls(*args, **kwargs):
+            handler = _make_handler_stub()
+            handler.last_page_missing = True
+            return handler
+
+        results, _ = self._run_pool(
+            lambda ctx, task: None, ['https://javdb.com/a'], proxies=['p1'],
+            handler_cls=handler_cls,
+        )
+        assert results['https://javdb.com/a'].error == 'all_proxies_failed'
 
     def test_success_resets_the_handlers_bypass_failure_streak(self):
         """The bypass-failure count spans direct successes unless reset."""

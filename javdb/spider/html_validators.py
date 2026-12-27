@@ -106,6 +106,14 @@ def is_cf_block_page(html: str) -> bool:
     return bool(html) and "sorry, you have been blocked" in html.lower()
 
 
+def is_missing_page(html: str) -> bool:
+    """Detect JavDB's 404 page, which the bypass service returns with HTTP 200."""
+    if not html:
+        return False
+    title = html.partition("<title>")[2].partition("</title>")[0]
+    return "頁面未找到" in title and "404" in title
+
+
 def result_to_dict(result: Any) -> dict:
     if hasattr(result, "to_dict"):
         return result.to_dict()
