@@ -43,7 +43,7 @@ See [ADR-042](../../../design/_archive/ADR-042-D1-Atomic-Commit-Boundaries/ADR-0
 
 ### Phase 1 (Subtitle Entries)
 
-Phase 1 targets movies with subtitle tags ("含中字磁鏈" and similar language variations). Processing rules:
+Phase 1 targets movies with subtitle tags ("含中字磁鏈", the separate "字幕" badge on LTX cards, and their language variations). Processing rules:
 
 - **New movies**: Always processed, regardless of history
 - **Existing movies**: Only processed if they are missing torrent types based on the preference rules

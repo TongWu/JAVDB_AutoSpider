@@ -135,7 +135,7 @@ def _index_failure_reason(
     if fresh == 0:
         return 'index_page1_not_fresh'
     # A fresh badge means the card just gained a magnet, so it should carry
-    # 含磁鏈/DL or 含中字磁鏈/CnSub DL; a renamed subtitle label leaves those
+    # 含磁鏈/DL, 含中字磁鏈/CnSub DL or 含LTX磁鏈/LTX DL; a renamed subtitle label leaves those
     # cards with no known label. Evidence (2026-11-22): no observed fresh card
     # lacks one (fixture tests/fixtures/parser/index_edge_cases.html; ADR-057
     # probe, 40/40 fresh, Today/DL). The 30 scheduled DailyIngestion logs of

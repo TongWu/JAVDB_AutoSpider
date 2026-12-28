@@ -63,7 +63,7 @@ JAVDB AutoSpider 的常见问题及解决方案。
 - `index_pages_unread`：每日范围内有索引页在完整的代理 / CF 绕过回退之后仍无法读取（或代理池全部失效）。在 `--all` 下，只有其后还有可读页的不可读页才会使运行失败；扫描末尾的不可读页仍只是结束扫描。请在当天重跑 DailyIngestion，以免带「昨日」徽章的影片过期。
 - `index_end_of_content`：某个每日页面看起来像列表末尾（空的 `movie-list`、`empty-message` 或 "No result"）。首页在扫描范围内不会结束，所以这是页面结构变化或拦截页。
 - `index_page1_not_fresh`：第 1 页没有卡片，或者没有任何卡片带今日/昨日徽章（`今日新種` / `Today` 等）。第 1 页列出的是最新的磁链，所以这是徽章、标签或卡片结构变化，而不是当天没有新内容。
-- `index_page1_magnet_labels_missing`：第 1 页的新种卡片中至少有 3 张、且至少四分之一没有任何已知磁链标签（`含磁鏈` / `DL` / `含中字磁鏈` / `CnSub DL`），最可能是中字标签改名。
+- `index_page1_magnet_labels_missing`：第 1 页的新种卡片中至少有 3 张、且至少四分之一没有任何已知磁链标签（`含磁鏈` / `DL` / `含中字磁鏈` / `CnSub DL` / `含LTX磁鏈` / `LTX DL`），最可能是标签改名或新增了标签。
 - 对后两种情况，运行 `IndexProbe.yml`，从其 `tag_histogram` 中找出新标签，然后更新 `javdb/pipeline/index_selection.py` 中的标签集合。
 - 第 1 页新种卡片不足一半时只会记录 `Index guard warning: ...`（同时出现在步骤摘要和邮件中），运行保持成功。
 
