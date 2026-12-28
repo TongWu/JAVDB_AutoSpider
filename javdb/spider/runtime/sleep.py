@@ -185,6 +185,18 @@ def proxy_record(proxy_name: Optional[str]) -> ProxyRecord:
     return _proxy_records.setdefault(proxy_name or "default", ProxyRecord())
 
 
+def _current_proxy_record(runtime=None) -> ProxyRecord:
+    """Return the record of whichever proxy the pool is on."""
+    from javdb.spider.runtime import state
+
+    runtime = runtime or state.get_active_runtime()
+    pool = (
+        runtime.services.proxy_pool if runtime is not None
+        else state.get_legacy_proxy_pool()
+    )
+    return proxy_record(pool.get_current_proxy_name() if pool is not None else None)
+
+
 class CurrentProxyPenalty:
     """The penalty of whichever proxy the pool is on, used like a PenaltyTracker.
 
@@ -196,15 +208,7 @@ class CurrentProxyPenalty:
         self._runtime = runtime
 
     def __getattr__(self, name: str):
-        from javdb.spider.runtime import state
-
-        runtime = self._runtime or state.get_active_runtime()
-        pool = (
-            runtime.services.proxy_pool if runtime is not None
-            else state.get_legacy_proxy_pool()
-        )
-        proxy = pool.get_current_proxy_name() if pool is not None else None
-        return getattr(proxy_record(proxy).penalty, name)
+        return getattr(_current_proxy_record(self._runtime).penalty, name)
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +451,6 @@ class MovieSleepManager:
         # mutex to work.
         self._proxy_id = proxy_id or proxy_label
         self._local_proxy_key = proxy_label or self._proxy_id
-        self._record = proxy_record(self._proxy_id)
         self._remote_factor_ttl_sec = float(remote_factor_ttl_sec)
         self._coord_failures = 0
         self._degraded: bool = False
@@ -467,6 +470,14 @@ class MovieSleepManager:
             self._proxy_id = proxy_id
         self._coord_failures = 0
         self._degraded = False
+
+    @property
+    def _record(self) -> ProxyRecord:
+        """This manager's proxy, or the pool's current one for the sequential path."""
+        return (
+            proxy_record(self._proxy_id) if self._proxy_id
+            else _current_proxy_record(self._runtime)
+        )
 
     def has_coordinator(self) -> bool:
         """Return whether a coordinator has been injected."""

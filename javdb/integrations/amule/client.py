@@ -119,7 +119,7 @@ class AmuleApiClient:
     def category_index(self, name: str) -> int:
         """Index of the category with this name; 0, the default one, when there is none."""
         self._login()
-        rows = self._call("GET", "/categories").get("categories")
+        rows = self._call("GET", "/categories", params={"limit": _ALL_ROWS}).get("categories")
         if not isinstance(rows, list) or not all(
             isinstance(row, dict) and isinstance(row.get("index"), int) for row in rows
         ):

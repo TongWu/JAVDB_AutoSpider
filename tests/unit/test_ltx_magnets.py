@@ -71,6 +71,11 @@ def test_ltx_beats_larger_and_higher_resolution_ordinary_hack(categorize):
     assert result['hacked_subtitle'] == 'MIMK-267-UC.LTX模型破解.torrent'
 
 
+def test_ltx_size_in_terabytes_counts(categorize):
+    result = categorize([_m('MIKR-082 LTX', '1.2TB'), _m('MIKR-082-U-4K.无码破解.torrent', '20GB')])
+    assert result['hacked_no_subtitle'] == 'MIKR-082 LTX'
+
+
 def test_ltx_without_size_gets_no_preference(categorize):
     result = categorize([_m('MIKR-082 LTX', ''), _m('MIKR-082-U.无码破解.torrent')])
     assert result['hacked_no_subtitle'] == 'MIKR-082-U.无码破解.torrent'

@@ -41,7 +41,9 @@ fn parse_size(size_str: &str) -> f64 {
         return 0.0;
     }
     let upper = size_str.to_uppercase();
-    if let Some(rest) = upper.strip_suffix("GB") {
+    if let Some(rest) = upper.strip_suffix("TB") {
+        rest.trim().parse::<f64>().unwrap_or(0.0) * 1024.0 * 1024.0 * 1024.0 * 1024.0
+    } else if let Some(rest) = upper.strip_suffix("GB") {
         rest.trim().parse::<f64>().unwrap_or(0.0) * 1024.0 * 1024.0 * 1024.0
     } else if let Some(rest) = upper.strip_suffix("MB") {
         rest.trim().parse::<f64>().unwrap_or(0.0) * 1024.0 * 1024.0

@@ -659,15 +659,17 @@ def load_expired_pikpak_hashes():
 
 
 def _delete_replaced_dead_torrents(scanned_copies, dry_run):
-    """Delete dead torrents from qB once a later torrent of the movie has finished (ADR-068 D7).
+    """Delete dead torrents from qB once a later torrent of the movie is stored elsewhere (ADR-068 D7).
 
     *scanned_copies* are the ``(client, torrent)`` pairs of unfinished torrents.
     Best effort: whatever cannot be checked or deleted stays for the next run.
     """
     from javdb.infra.config import use_sqlite
+    from javdb.storage.repos.acquisition_outcome_repo import DEAD_AFTER_DAYS
 
     if not use_sqlite():
         return
+    dead_since = (datetime.now() - timedelta(days=DEAD_AFTER_DAYS)).timestamp()
     try:
         with open_outcome_repo() as repo:
             dead = repo.list_dead_torrents()
@@ -684,12 +686,13 @@ def _delete_replaced_dead_torrents(scanned_copies, dry_run):
         replaced_at = datetime.fromisoformat(queued_at.replace('Z', '+00:00')).timestamp()
         try:
             # Asked again: the copy may have finished or been replaced since the scan.
+            # The hash can be dead because of an older copy on the other qB instance.
             for torrent in client.get_torrents_by_hashes([scanned['hash']]):
-                if torrent.get('progress', 1) >= 1 or torrent['added_on'] >= replaced_at:
+                if torrent.get('progress', 1) >= 1 or torrent['added_on'] >= min(replaced_at, dead_since):
                     continue
                 logger.info(
                     f"{'[Dry-Run] Would delete' if dry_run else 'Deleting'} dead torrent "
-                    f"{torrent['name']}: another torrent of the movie has finished"
+                    f"{torrent['name']}: another torrent of the movie is stored"
                 )
                 if not dry_run:
                     # With nothing downloaded, a file at its path belongs to another torrent.

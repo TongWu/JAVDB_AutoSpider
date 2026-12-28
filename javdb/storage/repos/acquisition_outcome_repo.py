@@ -384,7 +384,8 @@ class AcquisitionOutcomeRepo:
         qBittorrent could download (ADR-068 D1).
 
         A failure row has no time of its own, so the age is taken from the
-        submission, one day earlier.
+        submission, one day earlier, or, when no submission time was recorded
+        (PikPak refused at once), from when the torrent was added to qB.
         """
         submitted_before = (
             datetime.now() - timedelta(days=DEAD_AFTER_DAYS)
@@ -398,9 +399,11 @@ class AcquisitionOutcomeRepo:
             "AND f.Id = (SELECT MAX(l.Id) FROM PikpakHistory l WHERE l.TorrentHash = f.TorrentHash) "
             "AND NOT EXISTS (SELECT 1 FROM PikpakHistory s "
             "WHERE s.TorrentHash = f.TorrentHash AND s.TransferStatus = 'success') "
-            "AND (SELECT substr(p.ErrorMessage, instr(p.ErrorMessage, ' submitted_at=') + 14) "
+            "AND COALESCE((SELECT CASE WHEN instr(p.ErrorMessage, ' submitted_at=') > 0 "
+            "THEN substr(p.ErrorMessage, instr(p.ErrorMessage, ' submitted_at=') + 14) END "
             "FROM PikpakHistory p WHERE p.TorrentHash = f.TorrentHash "
-            "AND p.TransferStatus = 'submitted' ORDER BY p.Id DESC LIMIT 1) <= ? "
+            "AND p.TransferStatus = 'submitted' ORDER BY p.Id DESC LIMIT 1), "
+            "f.DateTimeAddedToQb) <= ? "
             "AND a.completed_at IS NULL "
             "AND COALESCE(a.state, '') NOT IN ('completed', 'offloaded')",
             [submitted_before],
@@ -408,19 +411,28 @@ class AcquisitionOutcomeRepo:
         return {row["qb_hash"]: row["code"] for row in rows}
 
     def obtained_by_video_code(self, video_codes) -> dict[str, str]:
-        """``{upper-case code: queued_at of its newest finished torrent}`` for the
-        *video_codes* we have; ``''`` when no single torrent is known to have
-        finished: the movie is only 'in_library', or a PikPak success may belong
-        to an earlier download of a torrent that was queued again."""
+        """``{upper-case code: queued_at of its newest stored torrent}`` for the
+        *video_codes* we have; ``''`` when no single torrent is known to be stored
+        away from qB's disk: it only 'completed' (qB no longer lists it, but its
+        files may still be there, under the same path as a dead torrent's), the
+        movie is only 'in_library', or a PikPak success may belong to an earlier
+        download of a torrent that was queued again.
+
+        shortcut: landing matches the video code, so for a movie that was in the
+        library before, 'in_library' does not prove the upload of the new files;
+        compare the file paths if such movies share them.
+        """
         codes = sorted({code.upper() for code in video_codes if code})
         out: dict[str, str] = {}
         for i in range(0, len(codes), 90):
             chunk = codes[i:i + 90]
             rows = self._read(
                 "SELECT code, MAX(queued) AS queued FROM ("
-                "SELECT UPPER(a.video_code) AS code, CASE WHEN a.state IN ('completed', 'offloaded') "
-                "OR a.completed_at >= a.queued_at THEN COALESCE(a.queued_at, '') "
-                "WHEN a.state = 'in_library' OR EXISTS (SELECT 1 FROM PikpakHistory s "
+                "SELECT UPPER(a.video_code) AS code, CASE WHEN a.state = 'offloaded' "
+                "OR (a.state = 'in_library' AND a.completed_at >= a.queued_at) "
+                "THEN COALESCE(a.queued_at, '') "
+                "WHEN a.state IN ('completed', 'in_library') "
+                "OR a.completed_at >= a.queued_at OR EXISTS (SELECT 1 FROM PikpakHistory s "
                 "WHERE s.TorrentHash = a.qb_hash AND s.TransferStatus = 'success') "
                 "THEN '' END AS queued "
                 "FROM AcquisitionOutcome a "

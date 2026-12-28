@@ -128,3 +128,24 @@ def test_every_page_counts_when_a_sequential_backend_serves_one_page_per_batch(m
             result.acknowledge("reported")
     assert guard.requests_per_proxy() == 3
     assert len(waits) == 3  # and no two pages without a wait between them
+
+
+def test_sequential_requests_and_push_back_land_on_the_same_proxy():
+    """The sequential manager walks the pool, so it counts for the current proxy."""
+    from types import SimpleNamespace
+
+    from javdb.spider.runtime.context import SpiderRuntime
+    from javdb.spider.runtime.sleep import ensure_sleep_runtime
+
+    current = ["a"]
+    runtime = SpiderRuntime()
+    runtime.services.proxy_pool = SimpleNamespace(get_current_proxy_name=lambda: current[0])
+    manager = ensure_sleep_runtime(runtime).movie_sleep_mgr
+    guard = BulkGuard()
+    for current[0] in ("a", "a", "b", "c"):
+        manager.plan_sleep()
+    assert guard.requests_per_proxy() == 2
+    for current[0] in ("a", "b"):
+        runtime.sleep.penalty_tracker.record_event()
+    with pytest.raises(BulkStop, match="2 proxies"):
+        guard.check(NOON)

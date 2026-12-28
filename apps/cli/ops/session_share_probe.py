@@ -106,7 +106,8 @@ class Probe:
         session = self._sessions.get(name)
         if session is None:
             session = self._sessions[name] = RequestHandler().curl_cffi_session
-        # As in production: keep Cloudflare's cookies, always send the original session cookie.
+        # As in production: a cookie the site sets goes out with the next request only,
+        # and the session cookie is always the original one.
         jar = {k: v for k, v in session.cookies.items() if k != '_jdb_session'}
         session.cookies.clear()
         cookies = {'_jdb_session': self._cookie, **jar}

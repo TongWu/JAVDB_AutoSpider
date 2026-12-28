@@ -108,7 +108,7 @@ def _parse_size(size_str):
         return 0
     try:
         s = size_str.strip().upper().replace(',', '')
-        for suffix, multiplier in (('GB', 1024**3), ('MB', 1024**2), ('KB', 1024)):
+        for suffix, multiplier in (('TB', 1024**4), ('GB', 1024**3), ('MB', 1024**2), ('KB', 1024)):
             if suffix in s:
                 return float(s.replace(suffix, '').strip()) * multiplier
         return 0

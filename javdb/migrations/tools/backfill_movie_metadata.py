@@ -275,6 +275,15 @@ def _apply_metadata_result(result, *, dry_run: bool) -> tuple[int, int]:
 # Main entry point
 # ---------------------------------------------------------------------------
 
+def _report_bulk_stop(stop: Exception, done: int, total: int) -> None:
+    """The exit code stays 0 (ADR-067), so name the work left on the workflow run page."""
+    message = f"MovieMetadata backfill stopped after {done} of {total}: {stop}"
+    logger.warning(message)
+    # The next run counts its requests from zero.
+    print(f"::warning::{message}. Before running it again, wait 24 hours if this run "
+          "fetched pages, and find the cause first if a proxy was banned.", flush=True)
+
+
 def run_backfill_metadata(args: SimpleNamespace) -> int:
     """Run the MovieMetadata backfill.
 
@@ -347,7 +356,7 @@ def run_backfill_metadata(args: SimpleNamespace) -> int:
         try:
             guard.check()
         except BulkStop as stop:
-            logger.warning("MovieMetadata backfill not started: %s", stop)
+            _report_bulk_stop(stop, 0, total)
             return 0
 
     ok = failed = login_gated = 0
@@ -393,6 +402,8 @@ def run_backfill_metadata(args: SimpleNamespace) -> int:
                 )
                 ok += ok_delta
                 failed += failed_delta
+            if isinstance(why, BulkStop) and ok + failed < total:
+                _report_bulk_stop(why, ok + failed, total)
         else:
             engine.shutdown()
 
@@ -435,7 +446,7 @@ def run_backfill_metadata(args: SimpleNamespace) -> int:
                         while pause := guard.check():
                             time.sleep(pause)
                     except BulkStop as stop:
-                        logger.warning("Stopped after %d of %d: %s", i, total, stop)
+                        _report_bulk_stop(stop, i, total)
                         break
 
     log_summary_block(logger, "MovieMetadata Backfill", {

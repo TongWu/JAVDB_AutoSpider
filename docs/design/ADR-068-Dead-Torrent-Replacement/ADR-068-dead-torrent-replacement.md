@@ -48,7 +48,9 @@ D1. **Dead torrent.** A torrent is dead when all of these hold:
 
 - Its newest `PikpakHistory` row is a `Task connection timeout` failure, and it was
   submitted at least 8 days ago. A failure row has no time of its own; the failure is
-  found on the next day, so this is about 7 days back in qBittorrent.
+  found on the next day, so this is about 7 days back in qBittorrent. When PikPak
+  refuses the torrent at once, no submission is recorded; the 8 days then count from
+  when the torrent was added to qBittorrent.
 - It has no `success` row in `PikpakHistory`.
 - Its `AcquisitionOutcome` is not `completed` or `offloaded` and has no completion
   time. `in_library` alone does not count: it is set by video code, so it can come
@@ -85,8 +87,11 @@ the detail pages of the normal run and share its session, CSV and rollback.
 
 D7. **The dead torrent stays in qBittorrent until a replacement is safe.** The bridge
 deletes it, with any partial files, once a torrent of the same movie that was queued
-after it was added to qBittorrent is `completed` or `offloaded`. If the dead torrent
-finishes first, it is kept. The bridge asks qBittorrent for the copy again right before
+after it was added to qBittorrent is `offloaded`, or finished and then `in_library`.
+`completed` alone is not enough: the finished files may still be on the qBittorrent disk
+under the same path, and deleting the dead torrent would delete them. If the dead torrent
+finishes first, it is kept. So is a copy that was added to its qBittorrent instance less than
+8 days ago. The bridge asks qBittorrent for the copy again right before
 the delete. A PikPak `success` from before the replacement was queued again does not
 count.
 
@@ -112,6 +117,9 @@ does not have. There, nothing changes.
 - A connection timeout can also be a temporary PikPak fault. The cost is one extra
   download, because the old torrent stays in qBittorrent until D7 applies.
 - When both torrents finish, both copies are kept.
+- `in_library` is set by video code. For a movie that was in the library before, it does
+  not prove that the new files were uploaded, so D7 can still delete them if both torrents
+  use the same path.
 
 ## References
 
@@ -124,3 +132,6 @@ does not have. There, nothing changes.
 - 2026-12-26: Accepted. D1, D3, D5 and D7 made exact while reading the code: failure
   rows have no time, `in_library` is set by video code, and removing a dead torrent from
   the history of a movie already in the library would download it again.
+- 2026-12-28: D1 and D7 amended after the review of the public release. A torrent that PikPak
+  refuses at once has no submission time and was neither retried nor replaced. A dead torrent
+  could be deleted while the finished replacement was still on the same disk.

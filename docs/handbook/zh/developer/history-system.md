@@ -238,9 +238,9 @@ python3 -m apps.cli.spider --enable-redownload --redownload-threshold 0.50
 
 ## 死种替换
 
-如果 PikPak 无法连接某个种子，而且提交给 PikPak 8 天后 qBittorrent 也没有下完，它就是**死种**。爬虫会改为尝试同一影片的另一个种子（[ADR-068](../../../design/ADR-068-Dead-Torrent-Replacement/ADR-068-dead-torrent-replacement.zh.md)）。此功能需要数据库模式和 rclone 库存数据。
+如果 PikPak 无法连接某个种子，而且提交给 PikPak 8 天后（PikPak 当场拒绝时，从加入 qBittorrent 算起）qBittorrent 也没有下完，它就是**死种**。爬虫会改为尝试同一影片的另一个种子（[ADR-068](../../../design/ADR-068-Dead-Torrent-Replacement/ADR-068-dead-torrent-replacement.zh.md)）。此功能需要数据库模式和 rclone 库存数据。
 
 - **哪些影片：** 不在 rclone 库存中，且没有其他已下完的种子。替换 3 次后，该影片只在爬虫日志中列出。
 - **选哪个种子：** 从页面中排除死种，再由正常规则选出下一个。没有可选的种子时，每 7 天重新抓取一次该页面。
 - **何时运行：** 定时的每日运行会传入 `--replace-dead-torrents`，最多向 Phase 1 增加 20 个详情页。其他运行只排除死种。
-- **旧种子** 留在 qBittorrent 中。同一影片中入队更晚的种子下完后，PikPak bridge 才会删除它。
+- **旧种子** 留在 qBittorrent 中。同一影片中入队更晚的种子已在 PikPak 或已入库后，PikPak bridge 才会删除它。仅下完还不够，因为文件可能还在同一磁盘的同一路径上。

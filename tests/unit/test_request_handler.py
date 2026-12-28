@@ -1928,6 +1928,14 @@ class TestOnlySiteAnswersCount:
         assert handler.last_page_missing is missing
         assert handler.session.get.call_count == (1 if missing else 2)
 
+    def test_other_sites_pages_through_the_bypass_are_not_judged(self):
+        body = '<html><head><title>頁面未找到 (404) - JavDB</title></head>' + 'x' * 10000
+        handler = self._handler(200, body)
+        handler.config.cf_bypass_enabled = True
+        assert handler.get_page('https://indexer.example/', max_retries=1,
+                                use_cf_bypass=True, validate_html=False) == body
+        assert handler.last_page_missing is False
+
     def test_challenge_is_left_to_the_caller(self):
         handler = self._handler(403, '<title>Just a moment...</title>challenge-platform')
         with patch('javdb.infra.request._is_cf_challenge_page', return_value=True):

@@ -423,6 +423,7 @@ def test_final_pikpak_failures_block_resubmission(bridge, monkeypatch, message, 
     ("no data", [([HASH], False)]),
     ("not replaced", []),
     ("added after the replacement", []),
+    ("younger copy on this instance", []),
     ("finished itself", []),
     ("only in library", []),
     ("dry run", []),
@@ -438,6 +439,9 @@ def test_replaced_dead_torrent_is_deleted(bridge, monkeypatch, case, deleted):
         finished = {}
     elif case == "added after the replacement":
         copy["added_on"] = datetime.now().timestamp()
+    elif case == "younger copy on this instance":
+        # The hash is dead because of an older copy on the other qB instance.
+        copy["added_on"] = (datetime.now() - timedelta(days=7)).timestamp()
     elif case == "finished itself":
         copy["progress"] = 1
     elif case == "only in library":

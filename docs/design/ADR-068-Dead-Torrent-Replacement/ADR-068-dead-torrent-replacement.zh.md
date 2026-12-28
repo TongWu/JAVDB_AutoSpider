@@ -45,7 +45,8 @@ DailyIngestion 正常的爬虫、上传和提交步骤。
 D1. **死种。** 同时满足以下条件的种子视为死种：
 
 - 最新的 `PikpakHistory` 行是 `Task connection timeout` 失败，且提交时间距今至少 8 天。失败行没有
-  自己的时间；失败在次日被发现，因此相当于回到 qBittorrent 约 7 天。
+  自己的时间；失败在次日被发现，因此相当于回到 qBittorrent 约 7 天。如果 PikPak 当场拒绝，就没有提交
+  记录，这 8 天改从种子加入 qBittorrent 时算起。
 - 在 `PikpakHistory` 中没有 `success` 行。
 - 其 `AcquisitionOutcome` 不是 `completed` 或 `offloaded`，且没有完成时间。单凭 `in_library` 不算
   完成：它按番号设置，可能来自另一个种子。
@@ -74,7 +75,8 @@ D6. **每次定时运行最多 20 部，** 最久未访问的优先。它们加�
 Session、CSV 和回滚。
 
 D7. **替代种子到手之前，死种留在 qBittorrent 中。** 同一影片中，在死种加入 qBittorrent 之后才入队的
-种子变为 `completed` 或 `offloaded` 后，bridge 才删除死种及其未下完的文件。如果死种先下完，则保留。
+种子变为 `offloaded`，或下完后变为 `in_library`，bridge 才删除死种及其未下完的文件。仅 `completed`
+还不够：下完的文件可能还在 qBittorrent 磁盘的同一路径上，删除死种会连它们一起删掉。如果死种先下完，则保留；加入所在 qBittorrent 实例不足 8 天的副本也保留。
 删除前，bridge 会再次向 qBittorrent 查询该副本。替代种子重新入队之前的 PikPak `success` 不算数。
 
 D8. **放弃。** 死种超过 3 个的影片只在运行日志中列出，不再重新抓取。
@@ -97,6 +99,8 @@ D9. **仅限数据库模式。** 这些规则依赖 `AcquisitionOutcome`，而 C
 - 连接超时也可能是 PikPak 的临时故障。代价是多下载一次，因为在 D7 生效前旧种子一直留在
   qBittorrent 中。
 - 两个种子都下完时，两份都会保留。
+- `in_library` 按番号设置。对于之前就在库中的影片，它不能证明新文件已上传；如果两个种子使用同一路径，
+  D7 仍可能删掉新文件。
 
 ## 参考 (References)
 
@@ -108,3 +112,5 @@ D9. **仅限数据库模式。** 这些规则依赖 `AcquisitionOutcome`，而 C
 - 2026-12-26：Proposed。
 - 2026-12-26：Accepted。阅读代码时明确了 D1、D3、D5 和 D7：失败行没有时间，`in_library` 按番号设置，
   而且从历史中排除已在库中的影片的死种会导致重新下载。
+- 2026-12-28：公开发布的代码审查后修订 D1 和 D7。被 PikPak 当场拒绝的种子没有提交时间，此前既不重试也不
+  替换；死种可能在替代种子的文件仍在同一磁盘上时被删除。

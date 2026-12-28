@@ -541,18 +541,31 @@ def _run_guarded_backfill(monkeypatch, calls):
     ))
 
 
-def test_bulk_stop_shuts_the_engine_down_and_exits_zero(monkeypatch, guard_answers, caplog):
+def test_bulk_stop_shuts_the_engine_down_and_exits_zero(monkeypatch, guard_answers, capsys):
     guard_answers += [0, 1800.0, bulk.BulkStop('proxy banned: a')]
     calls = []
     assert _run_guarded_backfill(monkeypatch, calls) == 0
     assert calls == ['start', '/v/0', ('pause', 1800.0), '/v/1', 'shutdown']
+    # Exit 0, so the annotation is what tells the operator that work is left.
+    assert '::warning::MovieMetadata backfill stopped after 2 of 3: proxy banned: a' in (
+        out := capsys.readouterr().out)
+    assert 'wait 24 hours' in out  # the next run counts its requests from zero
 
 
-def test_bulk_stop_before_the_start_fetches_nothing(monkeypatch, guard_answers):
+def test_bulk_stop_after_the_last_page_reports_no_work_left(monkeypatch, guard_answers, capsys):
+    guard_answers += [0, 0, 0, bulk.BulkStop('19:40 to 22:30')]
+    calls = []
+    assert _run_guarded_backfill(monkeypatch, calls) == 0
+    assert calls == ['start', '/v/0', '/v/1', '/v/2', 'shutdown']
+    assert '::warning::' not in capsys.readouterr().out
+
+
+def test_bulk_stop_before_the_start_fetches_nothing(monkeypatch, guard_answers, capsys):
     guard_answers += [bulk.BulkStop('19:40 to 22:30')]
     calls = []
     assert _run_guarded_backfill(monkeypatch, calls) == 0
     assert calls == []
+    assert '::warning::MovieMetadata backfill stopped after 0 of 3' in capsys.readouterr().out
 
 
 def _run_guarded_backfill_without_a_pool(monkeypatch, *, use_proxy):
@@ -580,12 +593,13 @@ def _run_guarded_backfill_without_a_pool(monkeypatch, *, use_proxy):
     return calls
 
 
-def test_bulk_rules_hold_for_a_single_proxy_without_a_pool(monkeypatch, guard_answers):
+def test_bulk_rules_hold_for_a_single_proxy_without_a_pool(monkeypatch, guard_answers, capsys):
     # Asked after each wait, so that neither can carry the job into the quiet window.
     guard_answers += [0, 1800.0, 0, bulk.BulkStop('19:40 to 22:30')]
     assert _run_guarded_backfill_without_a_pool(monkeypatch, use_proxy=True) == [
         '/v/0', 'paced', ('pause', 1800.0), '/v/1', 'paced',
     ]
+    assert '::warning::MovieMetadata backfill stopped after 2 of 3' in capsys.readouterr().out
 
 
 def test_bulk_stop_before_the_start_holds_without_a_pool(monkeypatch, guard_answers):

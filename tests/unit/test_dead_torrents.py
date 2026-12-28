@@ -76,6 +76,15 @@ def test_repo_other_histories_are_not_dead(repo, rows):
     assert repo.list_dead_torrents() == {}
 
 
+@pytest.mark.parametrize("submitted", [[], [("submitted", "bare-task-id")]])
+@pytest.mark.parametrize("days, dead", [(9, True), (7, False)])
+def test_repo_without_a_submission_time_the_age_counts_from_qb(repo, submitted, days, dead):
+    """PikPak can refuse at once, before any 'submitted' row is written."""
+    _pikpak(repo, 1, *submitted, ("failed", TIMEOUT))
+    repo._conn.execute("UPDATE PikpakHistory SET DateTimeAddedToQb = ?", (_days_ago(days),))
+    assert repo.list_dead_torrents() == ({_hash(1): ""} if dead else {})
+
+
 def test_repo_finished_torrent_is_not_dead(repo):
     _dead(repo, 1, "A-1", state="completed")
     _dead(repo, 2, "A-2", state="offloaded")
@@ -99,9 +108,13 @@ def test_repo_obtained_by_video_code(repo):
     # download has not finished, so nothing may be deleted for it.
     _outcome(repo, 7, "A-7", state="downloading", queued_at="2026-12-07T00:00:00Z")
     _pikpak(repo, 7, ("success", ""))
-    codes = ["A-1", "A-4", "A-5", "A-6", "A-7"] + [f"B-{i}" for i in range(200)]
+    # Finished, but its files may still be on qB's disk under the dead torrent's path.
+    _outcome(repo, 8, "A-8", state="completed", completed_at="2026-12-08T00:00:00Z")
+    _outcome(repo, 9, "A-9", state="in_library", completed_at="2026-12-08T00:00:00Z")
+    codes = ["A-1", "A-4", "A-5", "A-6", "A-7", "A-8", "A-9"] + [f"B-{i}" for i in range(200)]
     assert repo.obtained_by_video_code(codes) == {
         "A-1": "2026-12-05T00:00:00Z", "A-4": "", "A-5": "", "A-7": "",
+        "A-8": "", "A-9": "2026-12-01T00:00:00Z",
     }
 
 

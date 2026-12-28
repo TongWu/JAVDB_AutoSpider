@@ -1050,7 +1050,8 @@ class RequestHandler:
     def _fetch_with_cf_bypass(self, url: str, req_proxies: Optional[Dict], context_msg: str,
                                force_local: bool = False, use_proxy_bypass: bool = False,
                                session: Optional[requests.Session] = None,
-                               proxy_name: Optional[str] = None) -> Tuple[Optional[str], bool, bool]:
+                               proxy_name: Optional[str] = None,
+                               validate_html: bool = True) -> Tuple[Optional[str], bool, bool]:
         """
         Fetch using CF bypass service.
         
@@ -1062,6 +1063,7 @@ class RequestHandler:
             use_proxy_bypass: If True, requires proxy for bypass mode
             session: Optional custom session to use
             proxy_name: Proxy name for ban error attribution
+            validate_html: False for other sites, whose pages are never JavDB's missing page
         
         Returns:
             tuple: (html_content, success, is_turnstile)
@@ -1145,7 +1147,7 @@ class RequestHandler:
                     logger.warning(f"[CF Bypass] {context_msg} returned an HTTP error page (size={content_size} bytes)")
                     return html_content, False, False
 
-                if _is_missing_page(html_content):
+                if validate_html and _is_missing_page(html_content):
                     raise _PageMissingError(url)
 
                 # Check for age verification modal without content
@@ -1202,7 +1204,7 @@ class RequestHandler:
                                     )
                                     
                                     if html_content2 and error2 is None:
-                                        if _is_missing_page(html_content2):
+                                        if validate_html and _is_missing_page(html_content2):
                                             raise _PageMissingError(url)
                                         content_size2 = len(html_content2)
                                         logger.debug(f"[CF Bypass] {context_msg}: After over18 bypass, got {content_size2} bytes")
@@ -1576,7 +1578,7 @@ class RequestHandler:
         html_content, success, is_turnstile = self._fetch_with_cf_bypass(
             url, proxies, f"Proxy={proxy_name}",
             force_local=use_local_bypass, use_proxy_bypass=use_proxy_bypass, session=session,
-            proxy_name=proxy_name
+            proxy_name=proxy_name, validate_html=validate_html
         )
         if html_content:
             _last_fallback_html = html_content
@@ -1627,7 +1629,7 @@ class RequestHandler:
         html_content, success, is_turnstile = self._fetch_with_cf_bypass(
             url, proxies, f"Retry Proxy={proxy_name}",
             force_local=use_local_bypass, use_proxy_bypass=use_proxy_bypass, session=session,
-            proxy_name=proxy_name
+            proxy_name=proxy_name, validate_html=validate_html
         )
         bypass_answered = success and not _is_cf_block_page(html_content)
         if html_content:
@@ -1743,7 +1745,7 @@ class RequestHandler:
                 html_content, success, is_turnstile = self._fetch_with_cf_bypass(
                     url, proxies, f"Proxy={proxy_name}", force_local=False,
                     use_proxy_bypass=True, session=session,
-                    proxy_name=proxy_name
+                    proxy_name=proxy_name, validate_html=validate_html
                 )
                 bypass_answered = success and not _is_cf_block_page(html_content)
                 if html_content:

@@ -49,8 +49,9 @@ class FakeAmule:
         if path == "/api/v1/status":
             return 200, {"ed2k": {"state": "connected"}, "kad": {"state": "connected"},
                          "disk": {"incoming_free_bytes": 5 * 1024 ** 3}}
-        if path == "/api/v1/categories":
-            return 200, {"categories": self.categories}
+        if path.startswith("/api/v1/categories"):
+            limit = int(path.partition("limit=")[2] or 100)  # aMule's default page
+            return 200, {"categories": self.categories and self.categories[:limit]}
         if method == "POST" and path == "/api/v1/downloads":
             self.sent.append(body)
             link = body["links"][0]
@@ -163,6 +164,13 @@ def test_link_goes_to_our_category_or_the_default(amule, name, index):
     amule.categories.append({"index": 3, "name": name})
     assert service.submit_ed2k(LINK, "SNIS-170").status == "submitted"
     assert amule.sent == [{"links": [LINK], "category_index": index}]
+
+
+def test_category_after_the_first_hundred_is_found(amule):
+    amule.categories += [{"index": i, "name": f"c{i}"} for i in range(1, 120)]
+    amule.categories.append({"index": 120, "name": "JavDB LTX"})
+    assert service.submit_ed2k(LINK, "SNIS-170").status == "submitted"
+    assert amule.sent == [{"links": [LINK], "category_index": 120}]
 
 
 @pytest.mark.parametrize("categories", [None, [None], [{"name": "JavDB LTX"}]])
