@@ -84,12 +84,12 @@ def infer_resolution(name, tags):
     """Infer video resolution from torrent tags and filename.
 
     Returns an int (720, 1080, 2560, 3840, 7680) or None. Tags and file name
-    are read independently and the higher value wins, so a generic 高清 tag
+    are read independently and the higher value wins, so a generic 高清 / HD tag
     (1080) cannot mask an explicit "4K" in the file name.
     """
     tag_text = ' '.join(tags) if tags else ''
     from_tags = next(
-        (res for needle, res in (('8K', 7680), ('4K', 3840), ('2K', 2560), ('高清', 1080))
+        (res for needle, res in (('8K', 7680), ('4K', 3840), ('2K', 2560), ('高清', 1080), ('HD', 1080))
          if needle in tag_text),
         None,
     )

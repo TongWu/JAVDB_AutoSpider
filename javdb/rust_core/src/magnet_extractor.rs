@@ -53,10 +53,10 @@ fn parse_size(size_str: &str) -> f64 {
 }
 
 /// Mirrors Python `infer_resolution`: tags and file name are read independently
-/// and the higher value wins, so a generic 高清 tag cannot mask "4K" in the name.
+/// and the higher value wins, so a generic 高清 / HD tag cannot mask "4K" in the name.
 fn infer_resolution(name: &str, tags: &[String]) -> u32 {
     let tag_text = tags.join(" ");
-    let from_tags = [("8K", 7680), ("4K", 3840), ("2K", 2560), ("高清", 1080)]
+    let from_tags = [("8K", 7680), ("4K", 3840), ("2K", 2560), ("高清", 1080), ("HD", 1080)]
         .iter()
         .find(|(needle, _)| tag_text.contains(needle))
         .map_or(0, |(_, res)| *res);
