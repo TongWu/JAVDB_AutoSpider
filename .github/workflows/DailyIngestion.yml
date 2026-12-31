@@ -951,6 +951,14 @@ jobs:
             FILES_TO_ARCHIVE="$FILES_TO_ARCHIVE $DEDUP_CSV_PATH"
             echo "Including: $DEDUP_CSV_PATH"
           fi
+          # Ship the dedup history only when this run's executor rewrote it:
+          # email and commit-results start from a fresh checkout, and an
+          # unchanged copy could overwrite a newer one on the branch.
+          DEDUP_HISTORY="$REPORTS_DIR/dedup_history.csv"
+          if [ -f "$DEDUP_HISTORY" ] && [ -n "$(git status --porcelain --ignored -- "$DEDUP_HISTORY")" ]; then
+            FILES_TO_ARCHIVE="$FILES_TO_ARCHIVE $DEDUP_HISTORY"
+            echo "Including: $DEDUP_HISTORY"
+          fi
           
           if [ -n "$FILES_TO_ARCHIVE" ]; then
             # Use tar with explicit file list to preserve folder structure

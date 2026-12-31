@@ -858,9 +858,9 @@ def extract_dedup_statistics(dedup_csv_path, session_start_time=None):
     Args:
         dedup_csv_path: Path to the dedup CSV file (fallback source).
         session_start_time: ISO datetime string (e.g. '2026-03-15 00:05:00').
-            When provided, only records with detect_datetime >= this value
-            are included (current-session scope).  When absent, all rows are
-            treated as in-session (no date filtering).
+            Only used when the executor log has no completed run: records
+            detected / deleted at or after this value are counted.  When
+            absent too, all rows are included (no date filtering).
 
     Returns a dict with keys:
         detected, deleted, failed, redownload_detected, redownload_deleted,
@@ -942,22 +942,28 @@ def extract_dedup_statistics(dedup_csv_path, session_start_time=None):
             return False
         return True
 
-    detected_session = sum(
-        1 for r in rows
-        if _in_dedup_window(r.get('detect_datetime', ''))
-    )
+    def _detected_for_run(r) -> bool:
+        detected = r.get('detect_datetime') or ''
+        if executor_run is None:
+            return _in_dedup_window(detected)
+        # Same scope as the executor's "Pending rows": the spider detects
+        # before the executor starts, and held rows wait across nights.
+        return detected <= window_end and (
+            r.get('is_deleted', 'False') != 'True'
+            or (r.get('delete_datetime') or '') >= window_start
+        )
+
+    detected_session = sum(1 for r in rows if _detected_for_run(r))
     redownload_detected_session = sum(
         1 for r in rows
-        if _in_dedup_window(r.get('detect_datetime', ''))
+        if _detected_for_run(r)
         and _is_redownload_dedup_reason(r.get('deletion_reason', ''))
     )
     deleted_session_items = []
     redownload_deleted_session = 0
     for r in rows:
-        in_session = _in_dedup_window(r.get('detect_datetime', ''))
         is_redownload = _is_redownload_dedup_reason(r.get('deletion_reason', ''))
-        if (in_session
-                and r.get('is_deleted', 'False') == 'True'
+        if (r.get('is_deleted', 'False') == 'True'
                 and _in_dedup_window(r.get('delete_datetime', ''))):
             if is_redownload:
                 redownload_deleted_session += 1
