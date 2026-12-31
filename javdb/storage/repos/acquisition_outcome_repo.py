@@ -412,19 +412,18 @@ class AcquisitionOutcomeRepo:
 
     def obtained_by_video_code(self, video_codes) -> dict[str, str]:
         """``{upper-case code: queued_at of its newest 'offloaded' torrent}`` for the
-        *video_codes* we have; ``''`` when no torrent is known to be stored away
-        from qB's disk: it only 'completed' (qB no longer lists it, but its files
-        may still be there, under the same path as a dead torrent's), the movie is
-        'in_library' (landing matches the video code, so that may be an older
-        copy), or a PikPak success may belong to an earlier download of a torrent
-        that was queued again.
+        *video_codes* we have; ``''`` when any torrent of the movie may have left
+        its files on qB's disk, under the same path as a dead torrent's: it
+        'completed' (qB no longer lists it), it is 'in_library' (landing matches
+        the video code, so that may be an older copy), or a PikPak success may
+        belong to an earlier download of a torrent that was queued again.
         """
         codes = sorted({code.upper() for code in video_codes if code})
         out: dict[str, str] = {}
         for i in range(0, len(codes), 90):
             chunk = codes[i:i + 90]
             rows = self._read(
-                "SELECT code, MAX(queued) AS queued FROM ("
+                "SELECT code, CASE WHEN MIN(queued) = '' THEN '' ELSE MAX(queued) END AS queued FROM ("
                 "SELECT UPPER(a.video_code) AS code, CASE WHEN a.state = 'offloaded' "
                 "THEN COALESCE(a.queued_at, '') "
                 "WHEN a.state IN ('completed', 'in_library') "

@@ -243,4 +243,4 @@ python3 -m apps.cli.spider --enable-redownload --redownload-threshold 0.50
 - **哪些影片：** 不在 rclone 库存中，且没有其他已下完或已由 PikPak 转存的种子。替换 3 次后，该影片只在爬虫日志中列出。
 - **选哪个种子：** 从页面中排除死种，再由正常规则选出下一个。没有可选的种子时，每 7 天重新抓取一次该页面。
 - **何时运行：** 定时的每日运行会传入 `--replace-dead-torrents`，最多向 Phase 1 增加 20 个详情页。其他运行只排除死种。
-- **旧种子** 留在 qBittorrent 中。同一影片中入队更晚的种子已在 PikPak 后，PikPak bridge 才会删除它。如果后来的种子由 qBittorrent 自己下完，请手动删除旧种子：下完的文件可能还在同一磁盘的同一路径上，所以 bridge 不会动它。
+- **旧种子** 留在 qBittorrent 中。同一影片中入队更晚的种子已在 PikPak 后，PikPak bridge 才会删除它。如果该影片有任一种子由 qBittorrent 自己下完，请手动删除旧种子：下完的文件可能还在同一磁盘的同一路径上，所以 bridge 不会动它。

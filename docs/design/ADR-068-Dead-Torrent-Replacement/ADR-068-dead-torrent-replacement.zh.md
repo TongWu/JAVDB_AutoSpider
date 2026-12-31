@@ -75,8 +75,8 @@ D6. **每次定时运行最多 20 部，** 最久未访问的优先。它们加�
 Session、CSV 和回滚。
 
 D7. **替代种子到手之前，死种留在 qBittorrent 中。** 同一影片中，在死种加入 qBittorrent 之后才入队的
-种子变为 `offloaded`，bridge 才删除死种及其未下完的文件。`completed` 或 `in_library` 都不够：下完的文件
-可能还在 qBittorrent 磁盘的同一路径上，删除死种会连它们一起删掉。`in_library` 按番号设置，可能指之前就在
+种子变为 `offloaded`，且没有其他种子处于 `completed` 或 `in_library`，bridge 才删除死种及其未下完的文件：
+已下完的文件可能还在 qBittorrent 磁盘的同一路径上，删除死种会连它们一起删掉。`in_library` 按番号设置，可能指之前就在
 库中的旧版本。如果死种先下完，则保留；加入所在 qBittorrent 实例不足 8 天的副本也保留。
 删除前，bridge 会再次向 qBittorrent 查询该副本。替代种子重新入队之前的 PikPak `success` 不算数。
 
@@ -100,7 +100,7 @@ D9. **仅限数据库模式。** 这些规则依赖 `AcquisitionOutcome`，而 C
 - 连接超时也可能是 PikPak 的临时故障。代价是多下载一次，因为在 D7 生效前旧种子一直留在
   qBittorrent 中。
 - 两个种子都下完时，两份都会保留。
-- 如果替代种子由 qBittorrent 自己下完，bridge 不会删除对应的死种，需要手动清理。
+- 只要该影片有任一种子由 qBittorrent 自己下完，bridge 就不会删除死种，需要手动清理。
 
 ## 参考 (References)
 
@@ -116,3 +116,5 @@ D9. **仅限数据库模式。** 这些规则依赖 `AcquisitionOutcome`，而 C
   替换；死种可能在替代种子的文件仍在同一磁盘上时被删除。
 - 2026-12-30：公开发布的第二轮代码审查后修订 D7：只有 `offloaded` 才允许删除，`in_library` 不再算数。
   D5 补充写明代码原本就计入的 PikPak 成功转存。
+- 2026-12-31：再次修订 D7：即使已有种子 `offloaded`，只要该影片还有 `completed` 或 `in_library` 的种子，
+  也不删除死种。

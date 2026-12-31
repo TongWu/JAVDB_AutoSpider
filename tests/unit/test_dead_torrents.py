@@ -112,9 +112,13 @@ def test_repo_obtained_by_video_code(repo):
     _outcome(repo, 8, "A-8", state="completed", completed_at="2026-12-08T00:00:00Z")
     # The same, for a movie that was in the library before: landing matches the video code.
     _outcome(repo, 9, "A-9", state="in_library", completed_at="2026-12-08T00:00:00Z")
-    codes = ["A-1", "A-4", "A-5", "A-6", "A-7", "A-8", "A-9"] + [f"B-{i}" for i in range(200)]
+    _outcome(repo, 10, "A-10", state="offloaded", queued_at="2026-12-02T00:00:00Z")
+    _outcome(repo, 11, "A-10", state="offloaded", queued_at="2026-12-05T00:00:00Z")
+    _outcome(repo, 12, "A-10", state="downloading", queued_at="2026-12-09T00:00:00Z")
+    codes = ["A-1", "A-4", "A-5", "A-6", "A-7", "A-8", "A-9", "A-10"] + [f"B-{i}" for i in range(200)]
     assert repo.obtained_by_video_code(codes) == {
-        "A-1": "2026-12-05T00:00:00Z", "A-4": "", "A-5": "", "A-7": "",
+        # One torrent is on PikPak, but the files of the finished one may be on qB's disk.
+        "A-1": "", "A-10": "2026-12-05T00:00:00Z", "A-4": "", "A-5": "", "A-7": "",
         "A-8": "", "A-9": "",
     }
 

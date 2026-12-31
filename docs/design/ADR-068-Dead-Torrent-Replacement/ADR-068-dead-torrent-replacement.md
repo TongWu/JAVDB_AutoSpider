@@ -88,9 +88,9 @@ the detail pages of the normal run and share its session, CSV and rollback.
 
 D7. **The dead torrent stays in qBittorrent until a replacement is safe.** The bridge
 deletes it, with any partial files, once a torrent of the same movie that was queued
-after it was added to qBittorrent is `offloaded`. `completed` or `in_library` is not
-enough: the finished files may still be on the qBittorrent disk under the same path, and
-deleting the dead torrent would delete them. `in_library` is set by video code, so it can
+after it was added to qBittorrent is `offloaded`, and no other torrent of it is
+`completed` or `in_library`: those files may still be on the qBittorrent disk under the
+same path, and deleting the dead torrent would delete them. `in_library` is set by video code, so it can
 mean a copy that was in the library before. If the dead torrent
 finishes first, it is kept. So is a copy that was added to its qBittorrent instance less than
 8 days ago. The bridge asks qBittorrent for the copy again right before
@@ -119,8 +119,8 @@ does not have. There, nothing changes.
 - A connection timeout can also be a temporary PikPak fault. The cost is one extra
   download, because the old torrent stays in qBittorrent until D7 applies.
 - When both torrents finish, both copies are kept.
-- A dead torrent whose replacement qBittorrent itself finished is never deleted by the
-  bridge. It has to be removed by hand.
+- When qBittorrent itself finished any torrent of the movie, the bridge never deletes the
+  dead one. It has to be removed by hand.
 
 ## References
 
@@ -139,3 +139,5 @@ does not have. There, nothing changes.
 - 2026-12-30: D7 amended after the second review of the public release: only `offloaded`
   allows the delete, no longer `in_library`. D5 now names the PikPak transfer that the code
   already counted.
+- 2026-12-31: D7 amended again: a `completed` or `in_library` torrent of the movie now blocks
+  the delete even if another one is `offloaded`.
