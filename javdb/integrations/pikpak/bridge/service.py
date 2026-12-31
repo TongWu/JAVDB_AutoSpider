@@ -659,7 +659,7 @@ def load_expired_pikpak_hashes():
 
 
 def _delete_replaced_dead_torrents(scanned_copies, dry_run):
-    """Delete dead torrents from qB once a later torrent of the movie is stored elsewhere (ADR-068 D7).
+    """Delete dead torrents from qB once a later torrent of the movie is on PikPak (ADR-068 D7).
 
     *scanned_copies* are the ``(client, torrent)`` pairs of unfinished torrents.
     Best effort: whatever cannot be checked or deleted stays for the next run.
@@ -692,7 +692,7 @@ def _delete_replaced_dead_torrents(scanned_copies, dry_run):
                     continue
                 logger.info(
                     f"{'[Dry-Run] Would delete' if dry_run else 'Deleting'} dead torrent "
-                    f"{torrent['name']}: another torrent of the movie is stored"
+                    f"{torrent['name']}: another torrent of the movie is on PikPak"
                 )
                 if not dry_run:
                     # With nothing downloaded, a file at its path belongs to another torrent.

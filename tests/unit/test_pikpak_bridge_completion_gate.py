@@ -417,7 +417,7 @@ def test_final_pikpak_failures_block_resubmission(bridge, monkeypatch, message, 
     assert FakePikPak.instances_downloads == ([] if skipped else [TORRENT["magnet_uri"]])
 
 
-# ADR-068 D7: the dead torrent goes only once a later torrent has finished.
+# ADR-068 D7: the dead torrent goes only once a later torrent is on PikPak.
 @pytest.mark.parametrize("case, deleted", [
     ("partial data", [([HASH], True)]),
     ("no data", [([HASH], False)]),
@@ -425,7 +425,7 @@ def test_final_pikpak_failures_block_resubmission(bridge, monkeypatch, message, 
     ("added after the replacement", []),
     ("younger copy on this instance", []),
     ("finished itself", []),
-    ("only in library", []),
+    ("only finished or in library", []),
     ("dry run", []),
     ("finished after the scan", []),
     ("added again after the scan", []),
@@ -444,7 +444,7 @@ def test_replaced_dead_torrent_is_deleted(bridge, monkeypatch, case, deleted):
         copy["added_on"] = (datetime.now() - timedelta(days=7)).timestamp()
     elif case == "finished itself":
         copy["progress"] = 1
-    elif case == "only in library":
+    elif case == "only finished or in library":
         finished = {"ABC-001": ""}
     repo = SimpleNamespace(list_dead_torrents=lambda: {HASH: "ABC-001"},
                            obtained_by_video_code=lambda codes: finished)

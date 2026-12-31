@@ -411,16 +411,13 @@ class AcquisitionOutcomeRepo:
         return {row["qb_hash"]: row["code"] for row in rows}
 
     def obtained_by_video_code(self, video_codes) -> dict[str, str]:
-        """``{upper-case code: queued_at of its newest stored torrent}`` for the
-        *video_codes* we have; ``''`` when no single torrent is known to be stored
-        away from qB's disk: it only 'completed' (qB no longer lists it, but its
-        files may still be there, under the same path as a dead torrent's), the
-        movie is only 'in_library', or a PikPak success may belong to an earlier
-        download of a torrent that was queued again.
-
-        shortcut: landing matches the video code, so for a movie that was in the
-        library before, 'in_library' does not prove the upload of the new files;
-        compare the file paths if such movies share them.
+        """``{upper-case code: queued_at of its newest 'offloaded' torrent}`` for the
+        *video_codes* we have; ``''`` when no torrent is known to be stored away
+        from qB's disk: it only 'completed' (qB no longer lists it, but its files
+        may still be there, under the same path as a dead torrent's), the movie is
+        'in_library' (landing matches the video code, so that may be an older
+        copy), or a PikPak success may belong to an earlier download of a torrent
+        that was queued again.
         """
         codes = sorted({code.upper() for code in video_codes if code})
         out: dict[str, str] = {}
@@ -429,7 +426,6 @@ class AcquisitionOutcomeRepo:
             rows = self._read(
                 "SELECT code, MAX(queued) AS queued FROM ("
                 "SELECT UPPER(a.video_code) AS code, CASE WHEN a.state = 'offloaded' "
-                "OR (a.state = 'in_library' AND a.completed_at >= a.queued_at) "
                 "THEN COALESCE(a.queued_at, '') "
                 "WHEN a.state IN ('completed', 'in_library') "
                 "OR a.completed_at >= a.queued_at OR EXISTS (SELECT 1 FROM PikpakHistory s "

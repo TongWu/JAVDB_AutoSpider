@@ -110,11 +110,12 @@ def test_repo_obtained_by_video_code(repo):
     _pikpak(repo, 7, ("success", ""))
     # Finished, but its files may still be on qB's disk under the dead torrent's path.
     _outcome(repo, 8, "A-8", state="completed", completed_at="2026-12-08T00:00:00Z")
+    # The same, for a movie that was in the library before: landing matches the video code.
     _outcome(repo, 9, "A-9", state="in_library", completed_at="2026-12-08T00:00:00Z")
     codes = ["A-1", "A-4", "A-5", "A-6", "A-7", "A-8", "A-9"] + [f"B-{i}" for i in range(200)]
     assert repo.obtained_by_video_code(codes) == {
         "A-1": "2026-12-05T00:00:00Z", "A-4": "", "A-5": "", "A-7": "",
-        "A-8": "", "A-9": "2026-12-01T00:00:00Z",
+        "A-8": "", "A-9": "",
     }
 
 

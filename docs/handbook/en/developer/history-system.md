@@ -240,7 +240,7 @@ In GitHub Actions, re-download is enabled by default for scheduled daily runs an
 
 A torrent is **dead** when PikPak could not connect to it and qBittorrent has not finished it either, 8 days after it was submitted to PikPak (or added to qBittorrent, when PikPak refused it at once). The spider then tries another torrent of the same movie ([ADR-068](../../../design/ADR-068-Dead-Torrent-Replacement/ADR-068-dead-torrent-replacement.md)). This needs database mode and an rclone inventory.
 
-- **Which movies:** those that are not in the rclone inventory and have no other finished torrent. After 3 replacements the movie is only named in the spider log.
+- **Which movies:** those that are not in the rclone inventory and have no other torrent that finished or that PikPak transferred. After 3 replacements the movie is only named in the spider log.
 - **Which torrent:** dead torrents are left out of the page, and the normal rules pick the next one. If there is none, the page is fetched again every 7 days.
 - **When:** scheduled daily runs pass `--replace-dead-torrents`, which adds up to 20 detail pages to Phase 1. Other runs only leave the dead torrents out.
-- **The old torrent** stays in qBittorrent. The PikPak bridge deletes it once a torrent of the same movie that was queued later is on PikPak or in the library. A finished download alone is not enough, because its files may still be on the same disk under the same path.
+- **The old torrent** stays in qBittorrent. The PikPak bridge deletes it once a torrent of the same movie that was queued later is on PikPak. If qBittorrent finished the later torrent itself, remove the old one by hand: the finished files may still be on the same disk under the same path, so the bridge does not touch it.
