@@ -5,7 +5,7 @@ name: Backfill Torrent Quality
 # them. Runs apps.cli.ops.backfill_torrent_quality in batches, feeding each
 # batch's next_after_id into the next, until count=0 or max_batches. Dry run by
 # default; a real run needs dry_run=false AND confirm_production=I-UNDERSTAND.
-# Re-dispatch with after_id = the next_after_id in the job summary to resume,
+# Re-dispatch with the after_id and requests_so_far in the job summary to resume,
 # after re-running any write/fetch-failed ids the summary lists (procedure step 4-5).
 # Procedure: docs/handbook/en/ops/migration-scripts.md#backfill_torrent_quality-bfr-052
 
@@ -27,6 +27,11 @@ on:
         type: string
       after_id:
         description: 'Start after this MovieHistory Id (next_after_id of the previous run; 0 = start)'
+        required: false
+        default: '0'
+        type: string
+      requests_so_far:
+        description: 'requests_so_far of the previous run, unless that ended over 24 hours ago (0 = new job)'
         required: false
         default: '0'
         type: string
@@ -72,6 +77,7 @@ jobs:
       INPUT_DRY_RUN: ${{ inputs.dry_run }}
       INPUT_CONFIRM_PRODUCTION: ${{ inputs.confirm_production }}
       INPUT_AFTER_ID: ${{ inputs.after_id || '0' }}
+      INPUT_REQUESTS_SO_FAR: ${{ inputs.requests_so_far || '0' }}
       INPUT_LIMIT: ${{ inputs.limit || '500' }}
       INPUT_MAX_BATCHES: ${{ inputs.max_batches || '10' }}
       INPUT_SINCE: ${{ inputs.since }}
@@ -88,9 +94,9 @@ jobs:
 
       - name: Validate inputs
         run: |
-          for v in "$INPUT_AFTER_ID" "$INPUT_LIMIT" "$INPUT_MAX_BATCHES"; do
+          for v in "$INPUT_AFTER_ID" "$INPUT_REQUESTS_SO_FAR" "$INPUT_LIMIT" "$INPUT_MAX_BATCHES"; do
             if ! [[ "$v" =~ ^[0-9]+$ ]]; then
-              echo "::error::after_id, limit and max_batches must be non-negative integers (got '$v')"
+              echo "::error::after_id, requests_so_far, limit and max_batches must be non-negative integers (got '$v')"
               exit 1
             fi
           done
@@ -123,6 +129,7 @@ jobs:
           VAR_PROXY_POOL_MAX_FAILURES: ${{ vars.PROXY_POOL_MAX_FAILURES || 3 }}
           VAR_PROXY_MODULES_JSON: ${{ vars.PROXY_MODULES_JSON }}
           VAR_LOGIN_PROXY_NAME: ${{ vars.LOGIN_PROXY_NAME || '' }}
+          VAR_SHARE_LOGIN_SESSION: ${{ vars.SHARE_LOGIN_SESSION || 'True' }}
           # ADR-063 D9: the all-blocked alert email needs SMTP in this run.
           VAR_SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
           VAR_SMTP_PORT: ${{ vars.SMTP_PORT }}
@@ -154,17 +161,20 @@ jobs:
           VAR_D1_HISTORY_DB_ID: ${{ secrets.D1_HISTORY_DB_ID }}
           VAR_D1_REPORTS_DB_ID: ${{ secrets.D1_REPORTS_DB_ID }}
           VAR_D1_OPERATIONS_DB_ID: ${{ secrets.D1_OPERATIONS_DB_ID }}
-        run: python3 -m apps.cli.ops.config_generator --github-actions
+        run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool ${{ inputs.no_proxy && 'optional' || 'required' }}
 
       - name: Run backfill batches
         run: |
           set -o pipefail
           after="$INPUT_AFTER_ID"
           rc=0
+          requests="$INPUT_REQUESTS_SO_FAR"
+          stop=""
           for i in $(seq 1 "$INPUT_MAX_BATCHES"); do
             out="$(mktemp)"
             CMD=(python3 -m apps.cli.ops.backfill_torrent_quality
-                 --after-id "$after" --limit "$INPUT_LIMIT" --github-output "$out")
+                 --after-id "$after" --limit "$INPUT_LIMIT"
+                 --requests-so-far "$requests" --github-output "$out")
             [ -n "$INPUT_SINCE" ] && CMD+=(--since "$INPUT_SINCE")
             [ "$INPUT_DRY_RUN" = "false" ] && CMD+=(--apply)
             [ "$INPUT_NO_PROXY" = "true" ] && CMD+=(--no-proxy)
@@ -175,10 +185,14 @@ jobs:
             sed -n 's/^fetch_failed_ids=//p' "batch_$i.log" | tr ',' '\n' >> fetch_failed.txt
             count="$(sed -n 's/^count=//p' "$out" | tail -1)"
             next="$(sed -n 's/^next_after_id=//p' "$out" | tail -1)"
+            used="$(sed -n 's/^requests_per_proxy=//p' "$out" | tail -1)"
+            requests="${used:-$requests}"
+            stop="$(sed -n 's/^stop_reason=//p' "$out" | tail -1)"
             echo "| $i | $after | ${count:-?} | ${next:-?} | $rc |" >> batches.md
+            # ADR-067: a stop reason ends the job; it resumes from the cursor later.
             # A failed write (exit 1, write_failed_ids=) stops the loop; the cursor
             # already moved past those movies, so the summary lists them to re-run.
-            if [ "$rc" -ne 0 ] || [ -z "$next" ] || [ "${count:-0}" = "0" ]; then
+            if [ "$rc" -ne 0 ] || [ -z "$next" ] || [ -n "$stop" ] || [ "${count:-0}" = "0" ]; then
               break
             fi
             after="$next"
@@ -199,14 +213,20 @@ jobs:
             if [ -n "$wf" ]; then
               echo "**Write failed for MovieHistory ids \`$wf\`.** Fix the cause, then, before resuming, run:"
               echo ""
-              echo "    python3 -m apps.cli.ops.backfill_torrent_quality --movie-ids $wf$since_arg --apply"
+              echo "    python3 -m apps.cli.ops.backfill_torrent_quality --movie-ids $wf$since_arg --apply --requests-so-far $requests"
               echo "    python3 -m apps.cli.ops.backfill_torrent_quality --recompute-hires --movie-ids $wf$since_arg --apply"
               echo ""
             fi
             if [ -n "$ff" ]; then
-              echo "Fetch failed (skipped) for MovieHistory ids \`$ff\`; re-run them with \`--movie-ids $ff$since_arg$apply_arg\`."
+              echo "Fetch failed (skipped) for MovieHistory ids \`$ff\`; re-run them with \`--movie-ids $ff$since_arg$apply_arg --requests-so-far $requests\`."
               echo ""
             fi
-            echo "Resume with \`after_id=${next:-$after}\` (count=0 means the scan is done)."
+            if [ -n "$stop" ]; then
+              echo "**Stopped early: $stop.** The scan is not done."
+              echo ""
+              echo "Resume with \`after_id=${next:-$after}\` and \`requests_so_far=$requests\`."
+            else
+              echo "Resume with \`after_id=${next:-$after}\` and \`requests_so_far=$requests\` (count=0 means the scan is done)."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"

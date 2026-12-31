@@ -3,6 +3,7 @@
 
 Filters out small files from recently added torrents in qBittorrent by setting
 the download priority to 0 (do not download) for files below the threshold.
+External subtitle files are always kept, whatever their size.
 Optionally deletes local files that have already been downloaded.
 
 CLI parsing and exit-code mapping live in ``apps.cli.qb.file_filter``; this
@@ -24,6 +25,7 @@ from javdb.infra.config import cfg
 from javdb.integrations.qb.file_filter.options import QbFileFilterOptions
 from javdb.integrations.qb.file_filter.result import QbFileFilterResult
 from javdb.ops.reconcile.service import apply_cleanup_completed as _apply_cleanup_completed
+from javdb.quality.features import SUBTITLE_EXTENSIONS
 
 QB_HOST = cfg('QB_HOST', 'your_qbittorrent_ip')
 QB_PORT = cfg('QB_PORT', 'your_qbittorrent_port')
@@ -556,6 +558,11 @@ def filter_small_files(
 
             # Only filter files that are currently set to download (priority > 0)
             if file_size < min_size_bytes and current_priority > 0:
+                if os.path.splitext(file_name)[1].lower() in SUBTITLE_EXTENSIONS:
+                    # Not counted in torrent_kept: a subtitle alone must not
+                    # let every (small) video of the torrent be deselected.
+                    stats['files_kept'] += 1
+                    continue
                 files_to_filter.append({
                     'id': idx,
                     'name': file_name,
@@ -651,7 +658,7 @@ def print_summary(stats, min_size_mb, days, dry_run=False, delete_local_files_fl
     logger.info(f"Torrents pending metadata: {stats.get('pending_metadata', 0)}")
     logger.info(f"Torrents with filtered files: {stats['torrents_with_filtered_files']}")
     logger.info(f"Files filtered (set to not download): {stats['files_filtered']}")
-    logger.info(f"Files kept (above threshold): {stats['files_kept']}")
+    logger.info(f"Files kept (above threshold or subtitles): {stats['files_kept']}")
     logger.info(f"Total size saved: {format_size(stats['size_saved'])}")
 
     if delete_local_files_flag:

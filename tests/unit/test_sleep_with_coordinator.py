@@ -611,8 +611,8 @@ class TestSetActiveRunners:
         throttle = TripleWindowThrottle()
         mgr = MovieSleepManager(0.01, 0.02, throttle=throttle)
         mgr.set_active_runners(3)
-        assert throttle.long_max == 10
-        assert throttle.extra_max == 66
+        assert throttle.long_max == 7
+        assert throttle.extra_max == 36
 
     def test_noop_when_no_throttle(self):
         mgr = MovieSleepManager(0.01, 0.02, throttle=None)

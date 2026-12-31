@@ -65,9 +65,18 @@ _SUBMITTED_AT_SEP = ' submitted_at='
 # A submitted task not COMPLETE after this long is given up: the qB torrent is
 # resumed and the row marked ``failed`` so nothing stays paused forever.
 PIKPAK_SUBMITTED_DEADLINE = timedelta(days=7)
+# PikPak usually finishes a task within seconds: wait this long after the last
+# submission, then finalize what is done in the same run.
+PIKPAK_FINISH_WAIT = 30
 # Part of the ``failed`` ErrorMessage written at that deadline. A hash whose
 # latest row carries it (with a confirmed phase) is never offloaded again.
 _EXPIRED_MARKER = ' not complete after '
+# End of the ``failed`` ErrorMessage of a task whose file was removed on PikPak
+# ("File deleted" is PikPak's own text, compared in lower case). A hash whose
+# latest row carries it is never offloaded again either.
+_FILE_DELETED_SUFFIX = ' failed: file deleted'
+# PikPak found no source for the torrent.
+_CONNECTION_TIMEOUT_MARKER = ' failed: Task connection timeout'
 
 PROXY_HTTP = cfg('PROXY_HTTP', None)
 PROXY_HTTPS = cfg('PROXY_HTTPS', None)
@@ -92,6 +101,7 @@ from javdb.integrations.pikpak.bridge.result import PikPakBridgeResult
 from javdb.workflow.stats_sink import PikPakStats, save_pikpak_stats
 from javdb.workflow.git_side_effects import GitCommitRequest, commit_workflow_outputs
 from javdb.ops.reconcile.service import apply_cleanup_completed as _apply_cleanup_completed
+from javdb.ops.reconcile.persistence import open_outcome_repo
 from javdb.ops.reconcile.service import mark_offloaded as _mark_offloaded
 
 # --------------------------
@@ -476,7 +486,7 @@ async def process_pikpak_single(magnet, email, password, root_folder=None, categ
 
 
 async def fetch_pikpak_task_phases(email, password):
-    """Return ``{task_id: phase}`` for every offline task on the PikPak account."""
+    """Return ``{task_id: (phase, message)}`` for every offline task on the PikPak account."""
     client = PikPakApi(username=email, password=password)
     await client.login()
     await client.refresh_access_token()
@@ -489,7 +499,7 @@ async def fetch_pikpak_task_phases(email, password):
         ) or {}
         for task in page.get('tasks') or []:
             if task.get('id'):
-                phases[task['id']] = task.get('phase') or ''
+                phases[task['id']] = (task.get('phase') or '', task.get('message') or '')
         page_token = page.get('next_page_token')
         if not page_token:
             return phases
@@ -564,7 +574,8 @@ def save_to_pikpak_history(torrent_info, transfer_status, error_msg=None,
 
 def _latest_pikpak_history_rows():
     """Return ``{torrent_hash: latest PikpakHistory row}``, or ``None`` when
-    the history cannot be read."""
+    the history cannot be read. ed2k rows (ADR-066) are left out: they have no
+    torrent in qBittorrent."""
     from javdb.infra.config import use_sqlite
 
     try:
@@ -588,7 +599,7 @@ def _latest_pikpak_history_rows():
 
     latest = {}
     for row in rows:
-        if row.get('TorrentHash'):
+        if row.get('TorrentHash') and not (row.get('MagnetUri') or '').startswith('ed2k://'):
             latest[row['TorrentHash']] = row
     return latest
 
@@ -619,20 +630,90 @@ def load_submitted_pikpak_tasks():
 
 def load_expired_pikpak_hashes():
     """Return hashes whose latest PikpakHistory row is a ``failed`` deadline
-    expiry with a confirmed unfinished (pending/running) phase. Such a torrent
-    stays in qB and is not submitted again, or it would be paused again every
-    ~8 days.
+    expiry with a confirmed unfinished (pending/running) phase, or a ``failed``
+    task whose file was deleted on PikPak or, in DB mode, that PikPak could not
+    connect to (ADR-068: another torrent replaces it). Such a torrent stays in qB and is not
+    submitted again: an expired one would be paused again every ~8 days, a
+    deleted one would fill the PikPak drive a second time.
 
-    Any other phase is not counted: ``unknown`` (task list unreadable) or an
-    empty phase means the task may be complete. Best effort: on a read failure
-    returns an empty set (the torrent is just re-submitted once).
+    Any other expiry phase is not counted: ``unknown`` (task list unreadable) or
+    an empty phase means the task may be complete. Returns ``None`` when the
+    history cannot be read: the caller must not submit anything new then.
     """
+    from javdb.infra.config import use_sqlite
+
+    latest = _latest_pikpak_history_rows()
+    if latest is None:
+        return None
+    db_mode = use_sqlite()
     return {
-        h for h, row in (_latest_pikpak_history_rows() or {}).items()
+        h for h, row in latest.items()
         if row.get('TransferStatus') == 'failed'
-        and _EXPIRED_MARKER in (row.get('ErrorMessage') or '')
-        and any(f"(phase={p})" in row['ErrorMessage'] for p in _PIKPAK_UNFINISHED_PHASES)
+        and (
+            (row.get('ErrorMessage') or '').lower().endswith(_FILE_DELETED_SUFFIX)
+            or (db_mode and _CONNECTION_TIMEOUT_MARKER in (row.get('ErrorMessage') or ''))
+            or (_EXPIRED_MARKER in (row.get('ErrorMessage') or '')
+                and any(f"(phase={p})" in row['ErrorMessage'] for p in _PIKPAK_UNFINISHED_PHASES))
+        )
     }
+
+
+def _delete_replaced_dead_torrents(scanned_copies, dry_run):
+    """Delete dead torrents from qB once a later torrent of the movie is on PikPak (ADR-068 D7).
+
+    *scanned_copies* are the ``(client, torrent)`` pairs of unfinished torrents.
+    Best effort: whatever cannot be checked or deleted stays for the next run.
+    """
+    from javdb.infra.config import use_sqlite
+    from javdb.storage.repos.acquisition_outcome_repo import DEAD_AFTER_DAYS
+
+    if not use_sqlite():
+        return
+    dead_since = (datetime.now() - timedelta(days=DEAD_AFTER_DAYS)).timestamp()
+    try:
+        with open_outcome_repo() as repo:
+            dead = repo.list_dead_torrents()
+            obtained = repo.obtained_by_video_code(
+                dead[t['hash']] for _, t in scanned_copies if t['hash'] in dead
+            )
+    except Exception as e:
+        logger.warning(f"Could not check for replaced dead torrents: {e}")
+        return
+    for client, scanned in scanned_copies:
+        queued_at = obtained.get(dead.get(scanned['hash']))
+        if not queued_at:
+            continue
+        replaced_at = datetime.fromisoformat(queued_at.replace('Z', '+00:00')).timestamp()
+        try:
+            # Asked again: the copy may have finished or been replaced since the scan.
+            # The hash can be dead because of an older copy on the other qB instance.
+            for torrent in client.get_torrents_by_hashes([scanned['hash']]):
+                if torrent.get('progress', 1) >= 1 or torrent['added_on'] >= min(replaced_at, dead_since):
+                    continue
+                logger.info(
+                    f"{'[Dry-Run] Would delete' if dry_run else 'Deleting'} dead torrent "
+                    f"{torrent['name']}: another torrent of the movie is on PikPak"
+                )
+                if not dry_run:
+                    # With nothing downloaded, a file at its path belongs to another torrent.
+                    client.delete_torrents(
+                        [torrent['hash']], delete_files=torrent.get('completed', 0) > 0)
+        except Exception as e:
+            logger.warning(f"Failed to delete dead torrent {scanned['name']}: {e}")
+
+
+def _close_submitted_history(submissions, session_id):
+    """Record ``success`` for ``(hash, ErrorMessage)`` submitted rows; returns the rows added.
+
+    shortcut: DB backend only, the CSV history keeps the 'submitted' rows; also
+    write them there if CSV-only mode ever needs it.
+    """
+    from javdb.infra.config import use_sqlite
+
+    if not use_sqlite():
+        return 0
+    from javdb.storage.repos.operations_repo import OperationsRepo
+    return OperationsRepo(session_id=session_id).close_submitted_pikpak_history(submissions)
 
 
 # --------------------------
@@ -699,6 +780,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     torrent_qb_map: dict = {}  # torrent_hash -> set[QBittorrentClient]
     for t in torrents:
         torrent_qb_map.setdefault(t['hash'], set()).add(qb)
+    scanned_copies = [(qb, t) for t in torrents]
 
     # Scan adhoc QB instance if configured
     qb_adhoc = None
@@ -718,7 +800,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             logger.warning(f"Failed to connect to adhoc qBittorrent: {e}")
             logger.warning("Continuing with primary QB only")
         else:
-            adhoc_categories = [TORRENT_CATEGORY_ADHOC]
+            adhoc_categories = list(dict.fromkeys([TORRENT_CATEGORY_ADHOC, "顶级"]))
             try:
                 adhoc_cleanup_stats = remove_completed_torrents_keep_files(
                     qb_adhoc, adhoc_categories, dry_run=dry_run, qb_label="Adhoc QB"
@@ -745,6 +827,7 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             # primary are *not* re-added to ``torrents`` (to avoid double
             # processing), but their adhoc QB is still tracked so deletion
             # after upload cleans up both copies.
+            scanned_copies += [(qb_adhoc, t) for t in adhoc_torrents]
             existing_hashes = {t['hash'] for t in torrents}
             for t in adhoc_torrents:
                 torrent_qb_map.setdefault(t['hash'], set()).add(qb_adhoc)
@@ -758,15 +841,31 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                 else:
                     logger.debug(f"Skipping duplicate torrent from adhoc QB: {t['name']}")
 
+    _delete_replaced_dead_torrents(scanned_copies, dry_run)
+
     # Torrents this bridge paused for a PikPak task are polled by hash: a
     # stopped torrent may fall outside the 'downloading' filter on some qB
     # builds, and must still reach the completion / failure / deadline checks.
     submitted_tasks = load_submitted_pikpak_tasks()
-    # Hashes PikPak already had 7 days for stay in qB (disjoint from
-    # submitted_tasks: a hash has one latest row).
+    # Hashes PikPak already had 7 days for, or whose PikPak file was deleted,
+    # stay in qB (disjoint from submitted_tasks: a hash has one latest row).
     expired_hashes = load_expired_pikpak_hashes()
     if expired_hashes:
-        logger.info(f"{len(expired_hashes)} hashes had a PikPak task expire; they stay in qBittorrent")
+        logger.info(f"{len(expired_hashes)} hashes had a PikPak task expire, its file deleted or no connection; they stay in qBittorrent")
+
+    def _is_re_added(t):
+        """Added to qB after the hash was submitted: not that task's copy."""
+        submitted_at = submitted_tasks.get(t['hash'], (None, None))[1]
+        return submitted_at is not None and datetime.fromtimestamp(t['added_on']) >= submitted_at
+
+    re_added: dict = {}  # torrent_hash -> set[QBittorrentClient]
+    for client, t in scanned_copies:
+        if _is_re_added(t):
+            torrent_qb_map[t['hash']].discard(client)
+            re_added.setdefault(t['hash'], set()).add(client)
+    has_newer_copy = set(re_added)
+    unscanned = set()  # hashes with a newer copy only the lookup found
+    replaced = set()  # hashes whose scanned copy was replaced before the lookup
     # Every instance is asked for every submitted hash: a copy paused on one
     # instance must be resumed too. If any lookup fails, no submitted task may
     # be finalized as 'failed' this run (a paused copy could be left behind).
@@ -780,19 +879,51 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             logger.warning(f"Failed to look up submitted PikPak torrents by hash: {e}")
             continue
         for t in found:
+            if _is_re_added(t):
+                has_newer_copy.add(t['hash'])
+                if client not in re_added.get(t['hash'], ()):
+                    unscanned.add(t['hash'])
+                if client in torrent_qb_map.get(t['hash'], ()):
+                    torrent_qb_map[t['hash']].discard(client)
+                    replaced.add(t['hash'])
+                continue
             if t.get('hash') not in torrent_qb_map:
                 torrents.append(t)
             torrent_qb_map.setdefault(t['hash'], set()).add(client)
+
+    for h in has_newer_copy & torrent_qb_map.keys():
+        if torrent_qb_map[h]:
+            continue
+        if submitted_lookup_failed or h in replaced:
+            # The unchecked instance may still hold the task's paused copy, or
+            # the scan is stale: keep the task and leave the newer copies alone
+            # this run.
+            logger.warning(f"Skipping re-added torrent {h} this run: its qB copies could not be confirmed")
+            torrents = [t for t in torrents if t['hash'] != h]
+        else:
+            # Only newer copies are left: treat them like any new torrent.
+            logger.info(f"Torrent {h} was added again after its PikPak submission; ignoring the old task")
+            torrent_qb_map[h] = re_added[h]
+            if h not in unscanned:
+                has_newer_copy.discard(h)  # this run handles every copy
+            del submitted_tasks[h]
 
     old_torrents = [
         t for t in torrents
         if t['hash'] in submitted_tasks
         or (datetime.fromtimestamp(t['added_on']).date() <= cutoff_date
-            and t['hash'] not in expired_hashes)
+            and t['hash'] not in (expired_hashes or ()))
     ]
     logger.info(f"Filtered {len(old_torrents)} torrents older than {days} days")
 
-    if not old_torrents:
+    # Submitted tasks with no qB copy left on any instance: an earlier run deleted
+    # it but could not record the success. Not trusted when a lookup failed.
+    without_copy = [] if submitted_lookup_failed else [
+        h for h, (_, submitted_at) in submitted_tasks.items()
+        if submitted_at and h not in torrent_qb_map and h not in has_newer_copy
+    ]
+
+    if not old_torrents and not without_copy:
         logger.info("No torrents to process.")
         return {
             'total_torrents': len(torrents),
@@ -846,9 +977,10 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
     successfully_transferred = []
     failed_transfers = []
     awaiting_pikpak = []  # submitted to PikPak, not finished: paused in qB
+    just_submitted = []  # (torrent, task_id, submitted_at) of this run's unfinished tasks
     delete_failed_count = 0
     # Systemic failures (PikPak login/token, task list unreadable, unexpected
-    # batch error, PikpakHistory write failure) -> exit 1. Per-magnet
+    # batch error, PikpakHistory read or write failure) -> exit 1. Per-magnet
     # rejections are only counted as failed transfers.
     errors = []
     
@@ -924,8 +1056,10 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             # (the D1 CHECK rejects 'offloaded' until its migration is applied);
             # only a failed revoke is systemic. CSV-only mode has no
             # AcquisitionOutcome (nor a DB purge gate), like save_to_pikpak_history.
+            # A newer copy still in qB owns the row now, so leave it alone.
             from javdb.infra.config import use_sqlite
-            if use_sqlite() and not _mark_offloaded(torrent['hash']):
+            if (use_sqlite() and torrent['hash'] not in has_newer_copy
+                    and not _mark_offloaded(torrent['hash'])):
                 errors.append(
                     f"AcquisitionOutcome completion revoke failed for {torrent['name']}"
                 )
@@ -978,11 +1112,30 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
         )
         _pause(torrent)
         awaiting_pikpak.append(torrent)
+        if phase != PIKPAK_PHASE_COMPLETE:
+            just_submitted.append((torrent, task_id, submitted_at))
+
+    def _added_again(torrent, submitted_at):
+        """True unless every qB copy is known to be older than the submission."""
+        since = datetime.strptime(submitted_at, "%Y-%m-%d %H:%M:%S").timestamp()
+        try:
+            return any(
+                t['added_on'] >= since
+                for client in [qb] + ([qb_adhoc] if qb_adhoc else [])
+                for t in client.get_torrents_by_hashes([torrent['hash']])
+            )
+        except Exception as e:
+            logger.warning(f"Could not check the qB copy of {torrent['name']}, the next run will: {e}")
+            return True
 
     # Finalize torrents submitted by earlier runs before uploading anything new.
     to_upload = [t for t in old_torrents if t['hash'] not in submitted_tasks]
+    if to_upload and expired_hashes is None:
+        logger.error("PikpakHistory is unreadable; submitting nothing new to PikPak this run")
+        errors.append("PikpakHistory unreadable")
+        to_upload = []
     awaiting_check = [t for t in old_torrents if t['hash'] in submitted_tasks]
-    if awaiting_check:
+    if awaiting_check or without_copy:
         logger.info(f"Checking {len(awaiting_check)} previously submitted PikPak tasks...")
         try:
             task_phases = asyncio.run(fetch_pikpak_task_phases(PIKPAK_EMAIL, PIKPAK_PASSWORD))
@@ -992,7 +1145,9 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
             task_phases = None
         for torrent in awaiting_check:
             task_id, submitted_at = submitted_tasks[torrent['hash']]
-            phase = task_phases.get(task_id) if task_phases is not None else 'unknown'
+            phase, message = (
+                task_phases.get(task_id, (None, '')) if task_phases is not None else ('unknown', '')
+            )
             expired = (
                 submitted_at is not None
                 and datetime.now() - submitted_at > PIKPAK_SUBMITTED_DEADLINE
@@ -1011,12 +1166,31 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                     logger.warning(f"{error_msg}: {torrent['name']}; resuming in qBittorrent")
                 else:
                     error_msg = f"PikPak offline task {task_id} {'failed' if phase else 'not found'}"
+                    if message:
+                        error_msg += f": {message}"
                     logger.error(f"{error_msg}: {torrent['name']}; resuming in qBittorrent")
                 _mark_failed(torrent, error_msg)
             else:
                 logger.info(f"PikPak task {task_id} still {phase}: {torrent['name']}")
                 _pause(torrent)  # re-pause in case an earlier pause failed
                 awaiting_pikpak.append(torrent)
+        if without_copy and task_phases is not None:
+            completed = [
+                (h, f"{task_id}{_SUBMITTED_AT_SEP}{submitted_at:%Y-%m-%d %H:%M:%S}")
+                for h in without_copy
+                for task_id, submitted_at in [submitted_tasks[h]]
+                if task_phases.get(task_id, ('',))[0] == PIKPAK_PHASE_COMPLETE
+            ]
+            try:
+                closed = _close_submitted_history(completed, session_id) if completed else 0
+                logger.info(
+                    f"{len(without_copy)} submitted PikPak tasks have no qBittorrent copy: "
+                    f"{closed} completed ones recorded as success, "
+                    f"{len(without_copy) - len(completed)} not confirmed by PikPak and left as is"
+                )
+            except Exception as e:
+                logger.error(f"Failed to record completed PikPak tasks: {e}")
+                errors.append(f"PikpakHistory success backfill failed: {e}")
 
     if batch_mode:
         logger.info("Using batch mode: uploading all torrents in one session")
@@ -1101,6 +1275,21 @@ def _pikpak_bridge_impl(days, dry_run, batch_mode=True, use_proxy=None, from_pip
                 logger.debug(f"Waiting {PIKPAK_REQUEST_DELAY} seconds before processing next torrent...")
                 time.sleep(PIKPAK_REQUEST_DELAY)
     
+    if just_submitted:
+        # Only COMPLETE is acted on; anything else is left to the next run.
+        logger.info(f"Checking {len(just_submitted)} PikPak tasks submitted in this run...")
+        time.sleep(PIKPAK_FINISH_WAIT)
+        try:
+            task_phases = asyncio.run(fetch_pikpak_task_phases(PIKPAK_EMAIL, PIKPAK_PASSWORD))
+        except Exception as e:
+            logger.warning(f"Could not check them now, the next run will: {e}")
+            task_phases = {}
+        for torrent, task_id, submitted_at in just_submitted:
+            if (task_phases.get(task_id, ('',))[0] == PIKPAK_PHASE_COMPLETE
+                    and not _added_again(torrent, submitted_at)
+                    and _finalize_completed(torrent)):
+                awaiting_pikpak.remove(torrent)
+
     # Detailed Summary
     total_processed = len(old_torrents)
     successful_count = len(successfully_transferred)

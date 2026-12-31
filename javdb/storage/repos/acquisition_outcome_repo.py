@@ -30,6 +30,8 @@ _ACTIVE_STATES = tuple(
     state for state in ACQUISITION_STATES if state not in TERMINAL_STATES
 )
 
+DEAD_AFTER_DAYS = 8  # since the PikPak submission, about 7 days back in qB
+
 
 def _upsert_assignment(column: str) -> str:
     if column in {"completed_at", "landed_at", "state_changed_at"}:
@@ -137,14 +139,15 @@ class AcquisitionOutcomeRepo:
         state_changed_at: Optional[str] = None,
         expected_state: Optional[str] = None,
         keep_states: tuple[str, ...] = (),
+        queued_by: Optional[str] = None,
     ) -> bool:
         """Update state in place, inserting a minimal row when qb_hash is new.
 
         With *expected_state*, an existing row is only updated while it is still
         in that state (compare-and-set, see :meth:`upsert`). An existing row in
         one of *keep_states* is left untouched, checked in the same statement so
-        a concurrent writer cannot slip in between. Returns whether a row was
-        written.
+        a concurrent writer cannot slip in between. With *queued_by*, so is a row
+        queued after that time. Returns whether a row was written.
 
         Both timestamps only advance when the state actually changes. The caller
         names a target state, not necessarily a transition: the hourly
@@ -167,6 +170,13 @@ class AcquisitionOutcomeRepo:
                 f"AcquisitionOutcome.state NOT IN ({', '.join('?' * len(keep_states))})"
             )
             guard_values.extend(keep_states)
+        if queued_by is not None:
+            # Without the Z, "…00" sorts before "…00.5" as text.
+            conditions.append(
+                "(AcquisitionOutcome.queued_at IS NULL "
+                "OR rtrim(AcquisitionOutcome.queued_at, 'Z') <= rtrim(?, 'Z'))"
+            )
+            guard_values.append(queued_by)
         where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
         cur = self._conn.execute(
             """
@@ -368,6 +378,73 @@ class AcquisitionOutcomeRepo:
             and (row.state == "completed" or row.completed_at is not None)
         ):
             raise RuntimeError(f"completion revoke for {qb_hash} did not land")
+
+    def list_dead_torrents(self) -> dict[str, str]:
+        """``{hash: upper-case video code or ''}`` of torrents neither PikPak nor
+        qBittorrent could download (ADR-068 D1).
+
+        A failure row has no time of its own, so the age is taken from the
+        submission, one day earlier, or, when no submission time was recorded
+        (PikPak refused at once), from when the torrent was added to qB.
+        """
+        submitted_before = (
+            datetime.now() - timedelta(days=DEAD_AFTER_DAYS)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        rows = self._read(
+            "SELECT f.TorrentHash AS qb_hash, UPPER(COALESCE(a.video_code, '')) AS code "
+            "FROM PikpakHistory f "
+            "LEFT JOIN AcquisitionOutcome a ON a.qb_hash = f.TorrentHash "
+            "WHERE f.TransferStatus = 'failed' "
+            "AND f.ErrorMessage LIKE '%: Task connection timeout%' "
+            "AND f.Id = (SELECT MAX(l.Id) FROM PikpakHistory l WHERE l.TorrentHash = f.TorrentHash) "
+            "AND NOT EXISTS (SELECT 1 FROM PikpakHistory s "
+            "WHERE s.TorrentHash = f.TorrentHash AND s.TransferStatus = 'success') "
+            "AND COALESCE((SELECT CASE WHEN instr(p.ErrorMessage, ' submitted_at=') > 0 "
+            "THEN substr(p.ErrorMessage, instr(p.ErrorMessage, ' submitted_at=') + 14) END "
+            "FROM PikpakHistory p WHERE p.TorrentHash = f.TorrentHash "
+            "AND p.TransferStatus = 'submitted' ORDER BY p.Id DESC LIMIT 1), "
+            "f.DateTimeAddedToQb) <= ? "
+            "AND a.completed_at IS NULL "
+            "AND COALESCE(a.state, '') NOT IN ('completed', 'offloaded')",
+            [submitted_before],
+        ).fetchall()
+        return {row["qb_hash"]: row["code"] for row in rows}
+
+    def obtained_by_video_code(self, video_codes) -> dict[str, str]:
+        """``{upper-case code: queued_at of its newest 'offloaded' torrent}`` for the
+        *video_codes* we have; ``''`` when any torrent of the movie may have left
+        its files on qB's disk, under the same path as a dead torrent's: it
+        'completed' (qB no longer lists it), it is 'in_library' (landing matches
+        the video code, so that may be an older copy), or a PikPak success may
+        belong to an earlier download of a torrent that was queued again.
+        """
+        codes = sorted({code.upper() for code in video_codes if code})
+        out: dict[str, str] = {}
+        for i in range(0, len(codes), 90):
+            chunk = codes[i:i + 90]
+            rows = self._read(
+                "SELECT code, CASE WHEN MIN(queued) = '' THEN '' ELSE MAX(queued) END AS queued FROM ("
+                "SELECT UPPER(a.video_code) AS code, CASE WHEN a.state = 'offloaded' "
+                "THEN COALESCE(a.queued_at, '') "
+                "WHEN a.state IN ('completed', 'in_library') "
+                "OR a.completed_at >= a.queued_at OR EXISTS (SELECT 1 FROM PikpakHistory s "
+                "WHERE s.TorrentHash = a.qb_hash AND s.TransferStatus = 'success') "
+                "THEN '' END AS queued "
+                "FROM AcquisitionOutcome a "
+                f"WHERE UPPER(a.video_code) IN ({', '.join(['?'] * len(chunk))})"
+                ") WHERE queued IS NOT NULL GROUP BY code",
+                chunk,
+            ).fetchall()
+            out.update((row["code"], row["queued"]) for row in rows)
+        return out
+
+    def has_category(self, video_code: str, category: str) -> bool:
+        """True when a *category* torrent for *video_code* was ever queued."""
+        return self._read(
+            "SELECT 1 FROM AcquisitionOutcome "
+            "WHERE UPPER(video_code) = UPPER(?) AND category = ? LIMIT 1",
+            [video_code, category],
+        ).fetchone() is not None
 
     def has_completed_since(self, video_code: str, category: str, since: str) -> bool:
         """True when a *category* torrent for *video_code* queued at or after *since* has completed.

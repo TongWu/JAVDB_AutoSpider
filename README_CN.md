@@ -13,7 +13,7 @@
 - **模块化爬虫** — `javdb/spider/` 下 14 个专用模块，抓取并过滤含字幕/今日标签的条目，按优先级提取磁力链接
 - **Rust 加速**（可选）— PyO3 + maturin 扩展，HTML 解析速度提升 5-10 倍；未安装时自动回退到纯 Python
 - **并行处理** — 每个代理一个工作线程的多线程详情页抓取；在代理池模式下 2+ 代理时自动激活
-- **种子分类** — 基于优先级的分类：字幕 (subtitle)、hacked (UC无码破解 > UC > U无码破解 > U)、no_subtitle
+- **种子分类** — 基于优先级的分类：字幕 (subtitle)、hacked (LTX 优先，其次 UC无码破解 > UC > U无码破解 > U)、no_subtitle
 - **双模式** — 日常模式（默认页面）和 Ad Hoc 模式（自定义 URL，如演员、标签等）
 - **qBittorrent 集成** — 自动上传种子，支持分类、文件大小过滤和重复预防
 - **PikPak 桥接** — 将旧种子从 qBittorrent 转移到 PikPak 云存储

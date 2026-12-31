@@ -426,7 +426,7 @@ jobs:
           # — flip the GitHub Variable RUNNER_REGISTRY_ENABLED to 'true' to
           # let migration runs participate in cohort signalling.
           VAR_RUNNER_REGISTRY_ENABLED: ${{ vars.RUNNER_REGISTRY_ENABLED || 'false' }}
-        run: python3 -m apps.cli.ops.config_generator --github-actions
+        run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool ${{ ((inputs.backfill_actors && !inputs.no_proxy) || (inputs.align_inventory_history && !inputs.align_no_proxy) || (inputs.backfill_metadata && !inputs.backfill_metadata_no_proxy)) && 'required' || 'optional' }}
 
       - name: Pull latest changes
         run: |

@@ -129,6 +129,8 @@ class MovieDetail:
     # True when actor panel has placeholder text (e.g. N/A) and no /actors/ links.
     no_actor_listing: bool = False
     magnets: List[MagnetInfo] = field(default_factory=list)
+    # ed2k:// rows of the same list; never mixed into ``magnets`` (qBittorrent rejects them).
+    ed2k_links: List[MagnetInfo] = field(default_factory=list)
     review_count: int = 0
     want_count: int = 0
     watched_count: int = 0

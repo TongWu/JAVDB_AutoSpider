@@ -7,6 +7,7 @@ PikPak bridge CLI — transfers older torrents to PikPak when the qBittorrent pa
 | File | Purpose |
 |---|---|
 | `bridge.py` | Real CLI adapter (argparse + exit-code mapping) for the bridge service `javdb.integrations.pikpak.bridge`. Supports `--days <N>` (age threshold), `--dry-run`, `--individual`, proxy flags, `--from-pipeline`, `--session-id`, and `--root-folder`. |
+| `ltx_ed2k.py` | Submits queued LTX releases that exist only as ed2k links to aMule, with PikPak offline download as fallback (ADR-066). |
 
 ## Invoked by
 

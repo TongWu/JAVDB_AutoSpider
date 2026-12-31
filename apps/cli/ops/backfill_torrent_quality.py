@@ -18,6 +18,11 @@ TorrentHistory rows of movies with a row written since ``--since`` (same cursor,
 dry run unless ``--apply``, idempotent). ``--movie-ids`` limits either mode to
 exactly those MovieHistory Ids (the recovery path for failed ids).
 
+Bulk rules (ADR-067): with a proxy, it stops before the next batch from 19:40 to
+22:30 Singapore time, after any new ban, and at 2,400 requests per proxy; pass
+the printed ``requests_per_proxy`` as ``--requests-so-far`` to the next run of
+the same job. A stop is not an error: it prints ``stop_reason=`` and exits 0.
+
   python3 -m apps.cli.ops.backfill_torrent_quality --after-id 0 --limit 500
   python3 -m apps.cli.ops.backfill_torrent_quality --after-id 0 --limit 500 --apply
   python3 -m apps.cli.ops.backfill_torrent_quality --recompute-hires --since 2026-09-01 --apply
@@ -29,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 from itertools import groupby
 from urllib.parse import urljoin
 
@@ -61,6 +67,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--since", default="",
                    help="Only TorrentHistory rows written on/after this date "
                         "(e.g. the date the Rust wheel went live; default: all)")
+    p.add_argument("--requests-so-far", type=int, default=0,
+                   help="Requests per proxy that earlier runs of this job already used "
+                        "(default: 0)")
     proxy = p.add_mutually_exclusive_group()
     proxy.add_argument("--use-proxy", action="store_true", help="Force the proxy on")
     proxy.add_argument("--no-proxy", action="store_true", help="Force the proxy off")
@@ -145,6 +154,7 @@ def run(args, fetch=fetch_movie_details) -> dict:
     if args.recompute_hires:
         return recompute_hires(args)
     from javdb.proxy.policy import resolve_proxy_override, should_proxy_module
+    from javdb.spider.runtime.bulk import BulkGuard, BulkStop
     from javdb.spider.runtime.config import PROXY_MODE, PROXY_MODULES
 
     use_proxy = should_proxy_module(
@@ -154,7 +164,25 @@ def run(args, fetch=fetch_movie_details) -> dict:
     stats = {"count": 0, "fetch_failed": 0, "rows_updated": 0, "rows_unresolved": 0,
              "next_after_id": args.after_id, "failed_ids": [], "write_failed_ids": []}
     verb = "Updated" if args.apply else "Would update"
-    while stats["count"] < args.limit:
+    guard = BulkGuard(args.requests_so_far) if use_proxy else None
+
+    def may_go_on() -> bool:
+        if guard is None:
+            return True
+        try:
+            while pause := guard.check():
+                logger.warning("JavDB pushed back; pausing for %.0f min (next_after_id=%s)",
+                               pause / 60, stats["next_after_id"])
+                time.sleep(pause)
+        except BulkStop as stop:
+            logger.warning("Stopped before the next batch: %s", stop)
+            stats["stop_reason"] = str(stop)
+            return False
+        return True
+
+    # Ask first, also after the last batch: the next process of the same job
+    # cannot see what happened in this one.
+    while may_go_on() and stats["count"] < args.limit:
         batch = min(args.batch_size, args.limit - stats["count"])
         with get_db(HISTORY_DB_PATH) as conn:
             rows = HistoryRepo.list_torrents_missing_quality(
@@ -191,6 +219,8 @@ def run(args, fetch=fetch_movie_details) -> dict:
                         ", ".join(f"#{t} res={r} files={f}" for t, r, f in updates))
         stats["count"] += len(movies)
         stats["next_after_id"] = movies[-1]["MovieId"]
+    if guard is not None:
+        stats["requests_per_proxy"] = guard.requests_per_proxy()
     return stats
 
 
@@ -261,11 +291,15 @@ def main(argv: list[str] | None = None) -> int:
     write_failed = stats.get("write_failed_ids") or []
     if write_failed:
         print("write_failed_ids=" + ",".join(map(str, write_failed)))
-    print(f"count={stats['count']}")
-    print(f"next_after_id={stats['next_after_id']}")
+    outputs = "".join(
+        f"{key}={stats[key]}\n"
+        for key in ("count", "next_after_id", "requests_per_proxy", "stop_reason")
+        if key in stats
+    )
+    print(outputs, end="")
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as f:
-            f.write(f"count={stats['count']}\nnext_after_id={stats['next_after_id']}\n")
+            f.write(outputs)
     return 1 if write_failed else 0
 
 

@@ -1021,9 +1021,6 @@ def _run_alignment_core(
     if use_proxy and PROXY_POOL:
         from javdb.spider.fetch.fetch_engine import FetchEngine
 
-        movie_sleep_mgr.apply_volume_multiplier(
-            total, num_workers=len(PROXY_POOL),
-        )
         stop_event = threading.Event()
 
         engine = FetchEngine(

@@ -43,7 +43,7 @@ Spider 包含一个智能历史记录系统，用于跟踪每部电影已找到�
 
 ### Phase 1（字幕条目）
 
-Phase 1 针对带有字幕标签的电影（"含中字磁鏈"及类似语言变体）。处理规则：
+Phase 1 针对带有字幕标签的电影（"含中字磁鏈"、LTX 卡片上单独的"字幕"标签，及其语言变体）。处理规则：
 
 - **新电影**：无论历史记录如何，始终处理
 - **已有电影**：仅在根据优先级规则缺少种子类型时才处理
@@ -72,6 +72,13 @@ Phase 2 针对没有字幕标签但满足质量条件的电影。处理规则：
 **完整收藏目标：** 每部电影理想情况下应同时拥有两个类别组的代表（一个破解变体 + 一个字幕变体）。
 
 **同类别内的选择：** 同一类别有多个磁链时选画质最好的：先比分辨率（8K > 4K > 2K > 1080p > 720p，标签和文件名分别推断后取较高者），再比体积（越大越好），最后以上传日期较新者作为平局决胜。文件名带任一破解标记（`-U`、`-UC`、`.无码破解` 等）的磁链即使带「字幕」标签，也不会归入 `subtitle`/`no_subtitle`。
+
+**LTX 版本：** LTX 是由 AI 重新生成画面的无码破解（JavDB 影片标签 `LTX破解`），不单独设类别：
+
+- 文件名中有独立的 `LTX` 即归为破解；`<番号>.restored`、`<番号>-uncensored` 和 `[无码破解]` 命名同样归为破解。没有 `-UC` 一类标记时，由「字幕」标签决定归入 `hacked_subtitle` 还是 `hacked_no_subtitle`。
+- 在同一破解类别内，LTX 先于分辨率和体积比较胜出。未显示体积的 LTX 不享受优先。
+- 字幕仍然优先：普通的 `hacked_subtitle` 胜过无字幕的 LTX。
+- `ed2k://` 行不会成为磁力。影片没有 LTX 磁力时，它的 LTX ed2k 链接可以改为排队交给 aMule 和 PikPak：见 [LTX ed2k 链接](cli-reference.md#ltx-ed2k-链接)。
 
 ---
 
@@ -203,6 +210,12 @@ href,phase,video_code,parsed_date,torrent_type
 
 启用后，spider 会检查同类别种子是否显著大于之前下载的版本，如果是则触发重新下载。
 
+在破解类别中，LTX 优先于体积：
+
+- 历史中的普通破解种子遇到 LTX 时，无论体积大小都会升级。旧版本通过已保存磁链中的 `dn=` 名称识别。
+- LTX 种子不会被普通破解种子替换，无论后者多大。
+- LTX 不会导致 GDrive 旧文件夹被删除：spider 不会为它加入删除队列；此前的升级已排队的文件夹，LTX 下载完成也不会放行（只有普通种子完成才会），需要时请手动删除。LTX 种子在 `AcquisitionOutcome` 中的类别带 `_ltx` 后缀，例如 `hacked_subtitle_ltx`。每周的文件夹去重不识别 LTX，仍按自己的规则执行。
+
 ### 配置
 
 ```python
@@ -222,3 +235,12 @@ python3 -m apps.cli.spider --enable-redownload --redownload-threshold 0.50
 ```
 
 在 GitHub Actions 中，计划的每日运行默认启用重新下载，可通过 `enable_redownload` workflow dispatch 输入进行切换。
+
+## 死种替换
+
+如果 PikPak 无法连接某个种子，而且提交给 PikPak 8 天后（PikPak 当场拒绝时，从加入 qBittorrent 算起）qBittorrent 也没有下完，它就是**死种**。爬虫会改为尝试同一影片的另一个种子（[ADR-068](../../../design/ADR-068-Dead-Torrent-Replacement/ADR-068-dead-torrent-replacement.zh.md)）。此功能需要数据库模式和 rclone 库存数据。
+
+- **哪些影片：** 不在 rclone 库存中，且没有其他已下完或已由 PikPak 转存的种子。替换 3 次后，该影片只在爬虫日志中列出。
+- **选哪个种子：** 从页面中排除死种，再由正常规则选出下一个。没有可选的种子时，每 7 天重新抓取一次该页面。
+- **何时运行：** 定时的每日运行会传入 `--replace-dead-torrents`，最多向 Phase 1 增加 20 个详情页。其他运行只排除死种。
+- **旧种子** 留在 qBittorrent 中。同一影片中入队更晚的种子已在 PikPak 后，PikPak bridge 才会删除它。如果该影片有任一种子由 qBittorrent 自己下完，请手动删除旧种子：下完的文件可能还在同一磁盘的同一路径上，所以 bridge 不会动它。

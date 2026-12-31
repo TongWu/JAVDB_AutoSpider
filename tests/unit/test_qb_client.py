@@ -5,6 +5,7 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, project_root)
@@ -129,6 +130,49 @@ class TestGetTorrentsMultipleCategories:
 
 
 # ---------------------------------------------------------------------------
+# QBittorrentClient.get_torrents_by_hashes
+# ---------------------------------------------------------------------------
+
+
+class TestGetTorrentsByHashes:
+    HASHES = [f"{i:040x}" for i in range(238)]
+
+    @staticmethod
+    def _client(fail_on_request=None):
+        """Client behind a proxy that answers 414 above nginx's 8 KiB default."""
+        client, session = _make_client()
+
+        def get(url, params=None, **_kwargs):
+            resp = requests.Response()
+            resp.url = requests.Request("GET", url, params=params).prepare().url
+            resp.status_code = 414 if len(resp.url) > 8192 else 200
+            if session.get.call_count == fail_on_request:
+                resp.status_code = 502
+            resp.json = lambda: [{"hash": h} for h in params["hashes"].split("|")]
+            return resp
+
+        session.get.side_effect = get
+        return client, session
+
+    def test_many_hashes_are_split_and_merged(self):
+        client, _ = self._client()
+        rows = client.get_torrents_by_hashes(self.HASHES)
+        assert [r["hash"] for r in rows] == self.HASHES
+
+    def test_any_failed_chunk_raises(self):
+        # The PikPak bridge needs the exception to know a torrent went unchecked.
+        client, session = self._client(fail_on_request=2)
+        with pytest.raises(requests.HTTPError, match="502"):
+            client.get_torrents_by_hashes(self.HASHES)
+        assert session.get.call_count == 2
+
+    def test_empty_hashes_is_noop(self):
+        client, session = self._client()
+        assert client.get_torrents_by_hashes(["", None]) == []
+        session.get.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # QBittorrentClient.delete_torrents
 # ---------------------------------------------------------------------------
 
@@ -196,6 +240,7 @@ class TestRemoveCompletedTorrentsKeepFiles:
         mock_client.delete_torrents.assert_called_once_with(
             ['h1', 'h2'], delete_files=False
         )
+        assert result.pop('observed_at')
         assert result == {
             'scanned': 2,
             'deleted': 2,

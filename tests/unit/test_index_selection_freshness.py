@@ -13,6 +13,7 @@ from javdb.pipeline.index_selection import (
     _is_today_release,
     _is_yesterday_release,
     count_new_release_entries,
+    page1_health,
     select_index_entries,
 )
 
@@ -135,3 +136,46 @@ def test_first_magnet_cards_flow_through_phase1_selection():
     assert by_code['VRPRD-204']['is_yesterday_release'] is False
     assert by_code['AGMX-271']['is_today_release'] is False
     assert by_code['AGMX-271']['is_yesterday_release'] is True
+
+
+# --- LTX labels (2026-12-28) ---------------------------------------------------
+#
+# An LTX card carries 含LTX磁鏈 instead of 含磁鏈 / 含中字磁鏈, and shows its
+# subtitle as a separate 字幕 badge. Markup copied from live javdb.com.
+_LTX_CARD = """
+  <div class="item"><a href="/v/{code}" class="box" title="t">
+    <div class="video-title"><strong>{code}</strong> t</div>
+    <div class="score"><span class="value">4.5分, 由200人評價</span></div>
+    <div class="meta">2026-12-20</div>
+    <div class="tags has-addons">
+      <span class="tag is-crack-magnet">{magnet}</span>
+      {subtitle}
+      <span class="tag is-info" title="本片今天新增了磁鏈">{badge}</span>
+    </div></a></div>
+"""
+
+
+@pytest.mark.parametrize('magnet, subtitle, badge', [
+    ('含LTX磁鏈', '字幕', '今日新種'),
+    ('LTX DL', 'SUB', 'Today'),
+])
+@pytest.mark.parametrize('is_adhoc_mode', [False, True])
+def test_ltx_cards_are_labelled_and_split_by_subtitle(magnet, subtitle, badge, is_adhoc_mode):
+    page = parse_index_page(
+        '<div class="movie-list h cols-4 vcols-8">'
+        + _LTX_CARD.format(code='SUB-001', magnet=magnet, badge=badge,
+                           subtitle=f'<span class="tag is-warning">{subtitle}</span>')
+        + _LTX_CARD.format(code='RAW-002', magnet=magnet, badge=badge, subtitle='')
+        + '</div>',
+        page_num=1,
+    )
+
+    assert page1_health(page) == {
+        'page1_cards': 2, 'page1_fresh': 2, 'page1_fresh_unlabeled': 0,
+    }
+    codes = {
+        phase: [e['video_code'] for e in select_index_entries(
+            page, page_num=1, phase=phase, is_adhoc_mode=is_adhoc_mode)]
+        for phase in (1, 2)
+    }
+    assert codes == {1: ['SUB-001'], 2: ['RAW-002']}

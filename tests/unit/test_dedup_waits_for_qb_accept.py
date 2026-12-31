@@ -251,6 +251,37 @@ def test_filter_keeps_ready_rows_and_holds_on_lookup_error(monkeypatch, repo):
     assert service._filter_accepted_replacements([_row("中字"), _inv_row()]) == [_inv_row()]
 
 
+# An older ordinary upgrade left the folder pending, then an LTX torrent was
+# queued for the same movie. AI-generated footage never releases the purge,
+# neither by completing nor through the larger copy it lands on GDrive. Nothing
+# is in history here: the pick may be uncommitted or rolled back.
+@pytest.mark.parametrize("names,released", [
+    (["ABC-123-UC"], True),
+    (["ABC-123-LTX-C"], False),
+    (["ABC-123-%4C%54%58-C"], False),
+    (["ABC-123-LTX-C", "ABC-123-UC"], True),  # the ordinary one still counts
+])
+@pytest.mark.parametrize("landed", [False, True])
+def test_ltx_replacement_never_releases_a_purge(monkeypatch, repo, names, released, landed):
+    from javdb.ops.reconcile.service import record_queued
+
+    @contextlib.contextmanager
+    def fake_open():
+        yield repo
+
+    monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
+    monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory", lambda _p: {
+        "ABC-123": [_entry("/new", 900, sensor="无码破解")] if landed else []})
+    for i, name in enumerate(names):
+        qb_hash = str(i) * 40
+        record_queued({"magnet": f"magnet:?xt=urn:btih:{qb_hash}&dn={name}", "href": "/v/a",
+                       "video_code": "ABC-123", "type": "hacked_subtitle"}, "S1", repo=repo)
+        repo.mark_state(qb_hash, "completed", completed_at="2099-01-01T00:00:00Z")
+    row = {**_row("hacked_subtitle"), "ExistingSensor": "无码破解", "ExistingSubtitle": "中字",
+           "ExistingGdrivePath": "/old", "ExistingFolderSize": 500}
+    assert service._filter_accepted_replacements([row]) == ([row] if released else [])
+
+
 # BFR-052: the uploader handed off a 'queued' write that resets an older
 # completion. The dedup executor runs before the commit, so it retries the
 # hand-off first, and trusts no completion while one is still pending.
@@ -278,6 +309,34 @@ def test_pending_queued_handoff_holds_completion_releases(monkeypatch, repo, tmp
 
     assert released == ([_row("中字")] if retry_lands else [])
     assert os.path.exists(queued_retry.retry_file_path("S1")) is not retry_lands
+
+
+# The unwritten hand-off may be the LTX torrent that landed as the larger copy,
+# so a landed copy releases only 有码 folders until it is written.
+@pytest.mark.parametrize("sensor,category,released", [
+    ("无码破解", "hacked_subtitle", False), ("有码", "subtitle", True),
+])
+def test_pending_ltx_handoff_holds_landed_release(monkeypatch, repo, tmp_path, sensor, category, released):
+    from javdb.storage.sessions import queued_retry
+
+    @contextlib.contextmanager
+    def fake_open():
+        yield repo
+
+    monkeypatch.setenv("REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr("javdb.ops.reconcile.persistence.open_outcome_repo", fake_open)
+    monkeypatch.setattr("javdb.spider.services.dedup_store.load_rclone_inventory", lambda _p: {
+        "ABC-123": [_entry("/new", 900, sensor=sensor)]})
+    queued_retry.record_failed_queued("S1", {
+        "qb_hash": "h2", "video_code": "ABC-123", "category": "hacked_subtitle_ltx", "state": "queued",
+        "queued_at": "2026-11-21T00:00:00Z", "last_seen_at": "2026-11-21T00:00:00Z"})
+
+    def _boom(sid):
+        raise RuntimeError("D1 down")
+    monkeypatch.setattr(queued_retry, "_retry_locked", _boom)
+    row = {**_row(category), "ExistingSensor": sensor, "ExistingSubtitle": "中字",
+           "ExistingGdrivePath": "/old", "ExistingFolderSize": 500}
+    assert service._filter_accepted_replacements([row]) == ([row] if released else [])
 
 
 def test_dry_run_holds_on_a_pending_handoff_without_replaying_it(monkeypatch, repo, tmp_path):

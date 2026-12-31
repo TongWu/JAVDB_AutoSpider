@@ -214,13 +214,14 @@ def _parse_magnets(soup: BeautifulSoup) -> tuple:
     """Parse magnet links from ``#magnets-content``.
 
     Returns:
-        (magnets_list, parse_success)
+        (magnets_list, ed2k_links, parse_success)
     """
     magnets_content = soup.find('div', id='magnets-content')
     if not magnets_content:
-        return [], False
+        return [], [], False
 
     magnets = []
+    ed2k_links = []
     # Match the 'item' class token: the 2026-11 redesign dropped
     # 'columns is-desktop' (now <div class="item " data-files=...>).
     for item in magnets_content.find_all('div', class_='item'):
@@ -233,8 +234,9 @@ def _parse_magnets(soup: BeautifulSoup) -> tuple:
             continue
 
         magnet_href = magnet_a.get('href', '')
-        if not magnet_href.startswith('magnet:'):
-            # The list also carries ed2k:// rows (2026-11); qBittorrent can't add them.
+        is_ed2k = magnet_href.startswith('ed2k://')
+        if not is_ed2k and not magnet_href.startswith('magnet:'):
+            # Anonymous visitors get "/login" in place of an ed2k link.
             continue
         name_span = magnet_a.find('span', class_='name')
         name = name_span.get_text(strip=True) if name_span else ''
@@ -268,7 +270,8 @@ def _parse_magnets(soup: BeautifulSoup) -> tuple:
                 if isinstance(span, Tag):
                     tags.append(span.get_text(strip=True))
 
-        magnets.append(MagnetInfo(
+        # qBittorrent can't add ed2k:// rows (2026-11), so they never join the magnets.
+        (ed2k_links if is_ed2k else magnets).append(MagnetInfo(
             href=magnet_href,
             name=name,
             tags=tags,
@@ -277,7 +280,7 @@ def _parse_magnets(soup: BeautifulSoup) -> tuple:
             timestamp=timestamp,
         ))
 
-    return magnets, True
+    return magnets, ed2k_links, True
 
 
 # ---------------------------------------------------------------------------
@@ -414,8 +417,9 @@ def parse_detail_page(html_content: str) -> MovieDetail:
                 detail.watched_count = int(watched_match.group(1))
 
     # --- Magnets ---
-    magnets, parse_success = _parse_magnets(soup)
+    magnets, ed2k_links, parse_success = _parse_magnets(soup)
     detail.magnets = magnets
+    detail.ed2k_links = ed2k_links
     detail.parse_success = parse_success
 
     logger.debug(

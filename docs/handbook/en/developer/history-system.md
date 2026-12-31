@@ -43,7 +43,7 @@ See [ADR-042](../../../design/_archive/ADR-042-D1-Atomic-Commit-Boundaries/ADR-0
 
 ### Phase 1 (Subtitle Entries)
 
-Phase 1 targets movies with subtitle tags ("含中字磁鏈" and similar language variations). Processing rules:
+Phase 1 targets movies with subtitle tags ("含中字磁鏈", the separate "字幕" badge on LTX cards, and their language variations). Processing rules:
 
 - **New movies**: Always processed, regardless of history
 - **Existing movies**: Only processed if they are missing torrent types based on the preference rules
@@ -72,6 +72,13 @@ The system follows a strict preference hierarchy within each category:
 **Complete collection goal:** Each movie should ideally have both category groups represented (one hacked variant + one subtitle variant).
 
 **Pick within a category:** when several magnets fall into the same category, the best quality wins: highest resolution first (8K > 4K > 2K > 1080p > 720p, the higher of what the tags and the file name indicate), then the largest size, then the newest upload date as a tie-break. A name with any hacked marker (`-U`, `-UC`, `.无码破解`, …) is never counted as `subtitle`/`no_subtitle`, even when it carries a 字幕 tag.
+
+**LTX releases:** LTX is an AI-regenerated 无码破解 (JavDB movie tag `LTX破解`). It has no category of its own:
+
+- Any name with a standalone `LTX` is hacked. So are `<code>.restored`, `<code>-uncensored` and `[无码破解]` names. Without a `-UC` style marker, the 字幕 tag decides between `hacked_subtitle` and `hacked_no_subtitle`.
+- Inside a hacked category LTX is picked before the resolution and size comparison. An LTX row that shows no size gets no preference.
+- Subtitles still come first: an ordinary `hacked_subtitle` beats an LTX without subtitles.
+- `ed2k://` rows never become magnets. When a movie has no LTX magnet, its LTX ed2k link can be queued for aMule and PikPak instead: see [LTX ed2k links](cli-reference.md#ltx-ed2k-links).
 
 ---
 
@@ -203,6 +210,12 @@ When updating existing records, new torrent types are merged with existing ones:
 
 When enabled, the spider checks if a same-category torrent is significantly larger than the previously downloaded one and triggers a re-download.
 
+In the hacked categories LTX outranks size:
+
+- An ordinary hacked torrent in history is upgraded to an LTX one whatever the sizes. The old copy is recognised by the `dn=` name in its stored magnet.
+- An LTX torrent is never replaced by an ordinary one, however large.
+- LTX never gets an old GDrive folder deleted: the spider queues none for it, and an LTX download never releases a folder already queued by an earlier upgrade (only an ordinary torrent completing does). Delete such folders yourself. In `AcquisitionOutcome` an LTX torrent carries the category suffix `_ltx`, e.g. `hacked_subtitle_ltx`. The weekly folder dedup does not know about LTX and still applies its own rules.
+
 ### Configuration
 
 ```python
@@ -222,3 +235,12 @@ python3 -m apps.cli.spider --enable-redownload --redownload-threshold 0.50
 ```
 
 In GitHub Actions, re-download is enabled by default for scheduled daily runs and can be toggled via the `enable_redownload` workflow dispatch input.
+
+## Dead Torrent Replacement
+
+A torrent is **dead** when PikPak could not connect to it and qBittorrent has not finished it either, 8 days after it was submitted to PikPak (or added to qBittorrent, when PikPak refused it at once). The spider then tries another torrent of the same movie ([ADR-068](../../../design/ADR-068-Dead-Torrent-Replacement/ADR-068-dead-torrent-replacement.md)). This needs database mode and an rclone inventory.
+
+- **Which movies:** those that are not in the rclone inventory and have no other torrent that finished or that PikPak transferred. After 3 replacements the movie is only named in the spider log.
+- **Which torrent:** dead torrents are left out of the page, and the normal rules pick the next one. If there is none, the page is fetched again every 7 days.
+- **When:** scheduled daily runs pass `--replace-dead-torrents`, which adds up to 20 detail pages to Phase 1. Other runs only leave the dead torrents out.
+- **The old torrent** stays in qBittorrent. The PikPak bridge deletes it once a torrent of the same movie that was queued later is on PikPak. If qBittorrent itself finished any torrent of the movie, remove the old one by hand: the finished files may still be on the same disk under the same path, so the bridge does not touch it.

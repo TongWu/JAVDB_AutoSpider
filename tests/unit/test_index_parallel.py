@@ -518,10 +518,10 @@ def test_parse_all_daily_mode_opens_the_full_window_up_front(monkeypatch, tmp_pa
     assert backend.submitted_at_result[0] == 16  # max(len(PROXY_POOL) * 2, 4)
 
 
-def _login_failed_result(page_num: int, *, login_exhausted: bool) -> _FakeResult:
+def _login_failed_result(page_num: int, *, login_exhausted: bool, error="all_proxies_failed") -> _FakeResult:
     task = EngineTask(url=f"page-{page_num}", meta={"page_num": page_num})
     task.login_exhausted = login_exhausted
-    return _FakeResult(success=False, error="all_proxies_failed", worker_name="w1", task=task)
+    return _FakeResult(success=False, error=error, worker_name="w1", task=task)
 
 
 def test_cookie_mode_login_exhausted_page_aborts_the_run(monkeypatch, tmp_path):
@@ -541,6 +541,17 @@ def test_cookie_mode_login_exhausted_page_aborts_the_run(monkeypatch, tmp_path):
 
 def test_cookie_mode_plain_page_failure_does_not_abort(monkeypatch, tmp_path):
     backend = _FakeBackend([_login_failed_result(1, login_exhausted=False)])
+    result = _run_index_fetch(
+        monkeypatch, tmp_path, backend,
+        custom_url="https://javdb.com/actors/EvkJ", parse_all=False, end_page=1,
+    )
+    assert result["all_index_results_phase1"] == []
+
+
+def test_cookie_mode_missing_page_is_not_a_login_failure(monkeypatch, tmp_path):
+    """The flag stays on a task that login gave up on and that then got a 404."""
+    backend = _FakeBackend([
+        _login_failed_result(1, login_exhausted=True, error="page not found (404)")])
     result = _run_index_fetch(
         monkeypatch, tmp_path, backend,
         custom_url="https://javdb.com/actors/EvkJ", parse_all=False, end_page=1,

@@ -44,7 +44,7 @@ The `config_generator` CLI (`python3 -m apps.cli.ops.config_generator --github-a
 | `SMTP_PASSWORD` | SMTP app password | |
 | `EMAIL_FROM` | Sender email address | `you@gmail.com` |
 | `EMAIL_TO` | Recipient email address | `you@gmail.com` |
-| `PROXY_POOL_JSON` | JSON array of proxy objects | `[{"name":"Proxy-1","http":"http://1.2.3.4:7890","https":"http://1.2.3.4:7890"}]` |
+| `PROXY_POOL_JSON` | JSON array of proxy objects. Leave it unset to use the [coordinator's proxy roster](proxy-coordinator.md#22-proxy-roster-adr-065) | `[{"name":"Proxy-1","http":"http://1.2.3.4:7890","https":"http://1.2.3.4:7890"}]` |
 | `JAVDB_USERNAME` | JavDB login email/username | |
 | `JAVDB_PASSWORD` | JavDB login password | |
 | `JAVDB_SESSION_COOKIE` | JavDB `_jdb_session` cookie value (auto-refreshed by login) | |
@@ -52,6 +52,8 @@ The `config_generator` CLI (`python3 -m apps.cli.ops.config_generator --github-a
 | `GPT_API_KEY` | API key for the GPT captcha solver | `sk-...` |
 | `PIKPAK_EMAIL` | PikPak account email | |
 | `PIKPAK_PASSWORD` | PikPak account password | |
+| `AMULE_API_URL` | amuleapi address, for `AmuleLink.yml` and `LTX_ED2K_ENABLED` (optional) | `https://amule.example.com` |
+| `AMULE_API_PASSWORD` | amuleapi admin password, for `AmuleLink.yml` and `LTX_ED2K_ENABLED` (optional) | |
 
 ### Optional Secrets (Cloudflare D1 Storage Backend)
 
@@ -151,7 +153,7 @@ Python API or call external indexer aggregation.
 | `BASE_URL` | `https://javdb.com` | JavDB base URL |
 | `IGNORE_RELEASE_DATE_FILTER` | `False` | Skip release date filtering |
 | `INCLUDE_DOWNLOADED_IN_REPORT` | `False` | Include already-downloaded movies in reports |
-| `MOVIE_SLEEP` | (adaptive) | Override spider sleep range (e.g. `"2,5"`) |
+| `MOVIE_SLEEP` | `8.4,34.4` | Override the spider sleep range in seconds. A lower range can get proxies banned; see [Sleep Tuning](configuration.md#sleep-tuning) |
 
 ### qBittorrent Variables
 
@@ -181,6 +183,7 @@ Python API or call external indexer aggregation.
 | `CF_BYPASS_VIA_PROXY` | `False` | Reach each bypass service by tunnelling through its proxy to `127.0.0.1:{port}` |
 | `CF_BYPASS_PORT_MAP_JSON` | `{}` | JSON per-proxy port overrides, e.g. `{"10.0.0.5": 9001}`. Not set by any workflow today |
 | `LOGIN_PROXY_NAME` | (empty) | Set: only this proxy may log in (hard pin). Empty: automatic selection ([ADR-063](../../../design/ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.md)) |
+| `SHARE_LOGIN_SESSION` | `True` | Every parallel detail worker sends the login session's cookie. `False`: only the worker that owns the login does. See [JavDB Login](javdb-login.md#sharing-the-session-across-proxies) |
 
 ### Proxy Coordinator Variables
 
@@ -206,6 +209,7 @@ Python API or call external indexer aggregation.
 | `PIKPAK_LOG_FILE` | `logs/pikpak_bridge.log` | PikPak bridge log path |
 | `PIKPAK_REQUEST_DELAY` | `2` | Delay in seconds between PikPak API calls |
 | `PIKPAK_ROOT_FOLDER` | `/Javdb_AutoSpider` | PikPak root folder for offline downloads |
+| `LTX_ED2K_ENABLED` | `false` | `true` makes `DailyIngestion.yml` queue LTX releases that exist only as ed2k links and submit them to aMule, with PikPak as fallback |
 
 ### Rclone Variables
 
@@ -300,7 +304,12 @@ Go to **Actions > JavDB Ad-Hoc Ingestion Pipeline > Run workflow** and fill in:
 - **phase**: `all`, `1` (subtitle only), or `2` (non-subtitle only)
 - **history_filter**: Check history before processing
 - **date_filter**: Filter by release date
-- **qb_category**: Custom qBittorrent category (empty = default "Ad Hoc"; `顶级` uses the daily qB credentials)
+- **qb_category**: Custom qBittorrent category (empty = default "Ad Hoc"; see **qb_target** for how it affects the instance)
+- **qb_target**: Which qBittorrent instance downloads the torrents, independent of the category:
+  - `auto` (default): category `顶级` uses the primary instance (`QB_URL`); anything else uses `QB_URL_ADHOC`, or the primary instance when that is unset
+  - `primary`: always use `QB_URL`; the run fails at setup if `QB_URL`, `QB_USERNAME` or `QB_PASSWORD` is unset
+  - `adhoc`: always use `QB_URL_ADHOC`; the run fails at setup if that secret is unset
+  - After the upload, the file filter works on that instance by category, not only on this run's torrents. For **qb_category** and `顶级`, it skips small files in torrents added in the last two days (and deletes their downloaded parts if the runner can reach them), and removes completed torrents of any age while keeping their files
 
 ### SubscriptionMonitor Workflow
 
@@ -368,11 +377,13 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `SubscriptionMonitor.yml` | Daily cron / manual dispatch | Scrape followed actors through the AdHoc path, upload to qBittorrent, and write the New Works feed |
 | `WeeklyDedup.yml` | Weekly cron | Rclone deduplication |
 | `RollbackD1.yml` | Manual dispatch | Manual session rollback |
+| `RestoreRunReports.yml` | Manual dispatch | Commit a failed run's reports from its encrypted artifact (Commit Results only runs on success). Only DailyIngestion/AdHocIngestion runs from the branch it is dispatched on are accepted, and it refuses while an ingestion run on that branch is still queued or running; files changed on the branch since that run's commit are skipped, and the D1 outbox/drift logs are never restored. Input: `run_id` |
 | `StaleSessionCleanup.yml` | Daily cron | Auto-cleanup sessions stuck > 48h |
 | `CFBypassProbe.yml` | Manual dispatch / scoped branch push | Read-only diagnostic sweep over the proxy pool's CloudFlare bypass tier. Inputs: `proxies`, `limit`, `target`, `verbose`, `bench`, `ports`, `runner` |
-| `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass. Inputs: `only`, `delay`, `runner` |
+| `ProxyLoginProbe.yml` | Manual dispatch | Run the JavDB login (up to 3 attempts) through each proxy and report which pass, or test sharing the current session without logging in. Inputs: `mode`, `only`, `delay`, `runner` |
+| `AmuleLink.yml` | Manual dispatch | Show aMule downloads, or send one ed2k link and record it in D1. Inputs: `action` (`status` / `submit`), `video_code`, `link`, `save` |
 | `Migration.yml` | Manual dispatch | Database migration runner |
-| `BackfillTorrentQuality.yml` | Manual dispatch | BFR-052 one-off: re-fetch detail pages to fill TorrentHistory `ResolutionType` / `FileCount` in batches. Dry run unless `dry_run=false` + `confirm_production=I-UNDERSTAND`. Inputs: `after_id`, `limit`, `max_batches`, `since`, `no_proxy` |
+| `BackfillTorrentQuality.yml` | Manual dispatch | BFR-052 one-off: re-fetch detail pages to fill TorrentHistory `ResolutionType` / `FileCount` in batches. Dry run unless `dry_run=false` + `confirm_production=I-UNDERSTAND`. Inputs: `after_id`, `requests_so_far`, `limit`, `max_batches`, `since`, `no_proxy` |
 | `TestIngestion.yml` | Push / PR / manual dispatch | Smoke-test the full ingestion path; rollback runs on cleanup |
 | `build-rust-extension.yml` | On push/PR | Build Rust wheel for CI |
 | `unit-tests.yml` | On push/PR | Impact-based test selection |
@@ -480,22 +491,23 @@ what each mode reports.
 
 ### ProxyLoginProbe Workflow
 
-`ProxyLoginProbe.yml` runs `apps.cli.ops.login_probe`: the real JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy.
+In its default `login` mode, `ProxyLoginProbe.yml` runs `apps.cli.ops.login_probe`: the real JavDB login (up to 3 attempts) through each `PROXY_POOL` proxy. The `session-*` modes never log in; see `mode` below. In `login` mode:
 
 - Per proxy it reports whether the login passed, the login page's status and `server` / `cf-mitigated` headers, and the login error message.
 - A failed login POST reports its own `cf-mitigated` value: `none` means the 403 came from JavDB's origin rather than a Cloudflare block.
 - Read-only: the cookie is discarded; nothing is written to config, D1 or the login-state DO. Results land in the job summary.
-- Each dispatch performs up to 3 login attempts per probed proxy on the JavDB account, so use `only` to probe a few at a time.
+- Each `login` dispatch performs up to 3 login attempts per probed proxy on the JavDB account, so use `only` to probe a few at a time.
 
 Manual dispatch inputs:
 
 | Input | Default | Purpose |
 |---|---|---|
-| `only` | `''` | Comma-separated proxy names. Empty = every proxy in `PROXY_POOL`. |
-| `delay` | `20` | Seconds between proxies. |
+| `mode` | `login` | `login` logs in per proxy. `session-sequential` / `session-concurrent` never log in: they run [`session_share_probe`](../developer/cli-reference.md#session-share-probe-cli) with the coordinator's current cookie. |
+| `only` | `''` | `login` mode: comma-separated proxy names. Empty = every proxy in `PROXY_POOL`. |
+| `delay` | `20` | `login` mode: seconds between proxies. |
 | `runner` | `ubuntu-latest` | Runner type: `ubuntu-latest` or `self-hosted`. Use the tier `DailyIngestion` runs on. |
 
-It needs the same secrets and variables as the daily login: `PROXY_POOL_JSON`, `JAVDB_USERNAME`, `JAVDB_PASSWORD`, and the `CF_BYPASS_*` variables. See the [CLI Reference](../developer/cli-reference.md#proxy-login-probe-cli).
+It needs the same secrets and variables as the daily login: the proxy pool (`PROXY_POOL_JSON`, or the coordinator roster), `JAVDB_USERNAME`, `JAVDB_PASSWORD`, and the `CF_BYPASS_*` variables. The `session-*` modes get no JavDB credentials and always need `PROXY_COORDINATOR_URL` and `PROXY_COORDINATOR_TOKEN`. See the [CLI Reference](../developer/cli-reference.md#proxy-login-probe-cli).
 
 ### Media Servers secret {#media-servers-secret}
 

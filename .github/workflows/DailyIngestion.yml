@@ -233,7 +233,7 @@ jobs:
 
       # No setup-python-env here on purpose. config_generator (and the pause
       # gate above) are stdlib-only — javdb/infra/config_generator.py imports
-      # nothing but os/re/json/argparse/typing — so the system python3 is
+      # only standard-library modules — so the system python3 is
       # enough. Building a venv + installing requirements.txt + the Rust wheel
       # cost 23s on ubuntu-latest and 93s on the self-hosted fleet for a step
       # that runs in 0s, and it primed no cache for anyone: run-pipeline lands
@@ -241,6 +241,8 @@ jobs:
       # runner.os/runner.arch. Keep this job dependency-free; if
       # config_generator ever grows a third-party import, add the action back.
       - name: Generate config.py from GitHub Variables and Secrets
+        # Also keeps the proxy masks of a paused run from hiding the `paused` output.
+        if: steps.pause_gate.outputs.paused != 'true'
         env:
           # ============ SECRETS (sensitive: passwords, tokens, IPs) ============
           VAR_QB_URL: ${{ secrets.QB_URL }}
@@ -278,6 +280,7 @@ jobs:
           VAR_PROXY_QBITTORRENT_ENABLED: ${{ github.event_name == 'workflow_dispatch' && (inputs.proxy_qbittorrent && 'true' || 'false') || 'false' }}
           VAR_PROXY_PIKPAK_ENABLED: ${{ github.event_name == 'workflow_dispatch' && (inputs.proxy_pikpak && 'true' || 'false') || 'false' }}
           VAR_LOGIN_PROXY_NAME: ${{ vars.LOGIN_PROXY_NAME || '' }}
+          VAR_SHARE_LOGIN_SESSION: ${{ vars.SHARE_LOGIN_SESSION || 'True' }}
           VAR_CF_BYPASS_SERVICE_PORT: ${{ vars.CF_BYPASS_SERVICE_PORT || '8000' }}
           VAR_CF_BYPASS_ENABLED: ${{ vars.CF_BYPASS_ENABLED || 'True' }}
           # BFR-024: every proxy's bypass service binds to loopback only
@@ -318,6 +321,10 @@ jobs:
           VAR_PIKPAK_LOG_FILE: ${{ vars.PIKPAK_LOG_FILE || 'logs/pikpak_bridge.log' }}
           VAR_PIKPAK_REQUEST_DELAY: ${{ vars.PIKPAK_REQUEST_DELAY }}
           VAR_PIKPAK_ROOT_FOLDER: ${{ vars.PIKPAK_ROOT_FOLDER || '/Javdb_AutoSpider' }}
+          # Same test as Step 3b. The aMule login goes into config.py only when it is used.
+          VAR_LTX_ED2K_ENABLED: ${{ vars.LTX_ED2K_ENABLED == 'true' }}
+          VAR_AMULE_API_URL: ${{ vars.LTX_ED2K_ENABLED == 'true' && secrets.AMULE_API_URL || '' }}
+          VAR_AMULE_API_PASSWORD: ${{ vars.LTX_ED2K_ENABLED == 'true' && secrets.AMULE_API_PASSWORD || '' }}
           # Adhoc qBittorrent instance (optional — pikpak_bridge scans both when set)
           VAR_QB_URL_ADHOC: ${{ secrets.QB_URL_ADHOC }}
           VAR_QB_USERNAME_ADHOC: ${{ secrets.QB_USERNAME_ADHOC || secrets.QB_USERNAME }}
@@ -344,7 +351,7 @@ jobs:
           # drift detection and cohort summaries see this run.  Default
           # 'false' preserves single-runner behaviour.
           VAR_RUNNER_REGISTRY_ENABLED: ${{ vars.RUNNER_REGISTRY_ENABLED || 'false' }}
-        run: python3 -m apps.cli.ops.config_generator --github-actions
+        run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool required
 
       # (No "pull latest changes" step: this job's workspace is discarded when
       # it ends — the only thing that leaves is config.py.enc, which is already
@@ -352,6 +359,7 @@ jobs:
       # since the pause gate runs earlier. run-pipeline does its own pull.)
 
       - name: Encrypt config for artifact
+        if: steps.pause_gate.outputs.paused != 'true'
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
@@ -371,6 +379,7 @@ jobs:
           echo "✓ Config encrypted successfully"
 
       - name: Upload encrypted config artifact
+        if: steps.pause_gate.outputs.paused != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: config-encrypted
@@ -587,6 +596,9 @@ jobs:
             fi
             echo "🔄 Re-download (洗版) enabled (threshold: ${THRESHOLD:-0.30})"
           fi
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            SPIDER_CMD+=(--replace-dead-torrents)  # ADR-068
+          fi
           ALWAYS_BYPASS_TIME="$INPUT_ALWAYS_BYPASS_TIME"
           if [ -n "$ALWAYS_BYPASS_TIME" ]; then
             if [ "$ALWAYS_BYPASS_TIME" = "0" ]; then
@@ -761,6 +773,20 @@ jobs:
         # block today's session commit; the email reports it as FAILED.
         continue-on-error: true
 
+      - name: Step 3b - Submit LTX ed2k links to aMule / PikPak
+        # Off unless the repository variable LTX_ED2K_ENABLED is 'true' (ADR-066).
+        if: ${{ success() && vars.LTX_ED2K_ENABLED == 'true' }}
+        env:
+          SPIDER_SESSION_ID: ${{ steps.spider.outputs.session_id }}
+        run: |
+          set -euo pipefail
+          CMD_ARGS=(python3 -m apps.cli.pikpak.ltx_ed2k)
+          if [ -n "$SPIDER_SESSION_ID" ]; then
+            CMD_ARGS+=(--session-id "$SPIDER_SESSION_ID")
+          fi
+          "${CMD_ARGS[@]}"
+        continue-on-error: true
+
       - name: Step 4 - Run Rclone Dedup Executor
         id: dedup
         if: ${{ inputs.enable_dedup == true || github.event_name == 'schedule' }}
@@ -924,6 +950,14 @@ jobs:
           if [ -n "$DEDUP_CSV_PATH" ] && [ -f "$DEDUP_CSV_PATH" ]; then
             FILES_TO_ARCHIVE="$FILES_TO_ARCHIVE $DEDUP_CSV_PATH"
             echo "Including: $DEDUP_CSV_PATH"
+          fi
+          # Ship the dedup history only when this run's executor rewrote it:
+          # email and commit-results start from a fresh checkout, and an
+          # unchanged copy could overwrite a newer one on the branch.
+          DEDUP_HISTORY="$REPORTS_DIR/dedup_history.csv"
+          if [ -f "$DEDUP_HISTORY" ] && [ -n "$(git status --porcelain --ignored -- "$DEDUP_HISTORY")" ]; then
+            FILES_TO_ARCHIVE="$FILES_TO_ARCHIVE $DEDUP_HISTORY"
+            echo "Including: $DEDUP_HISTORY"
           fi
           
           if [ -n "$FILES_TO_ARCHIVE" ]; then

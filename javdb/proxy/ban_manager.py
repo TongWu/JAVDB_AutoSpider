@@ -11,7 +11,7 @@ falling back to the pure-Python implementation otherwise.
 """
 
 import logging
-from typing import Callable, Optional
+from typing import Callable, Optional, Set
 
 try:
     from javdb.rust_core import (
@@ -45,6 +45,10 @@ _remote_unban_hook: Optional[Callable[[str], None]] = None
 # remote ban back into the Worker.
 REMOTE_BAN_MIRROR_REASON = "remote_mirror"
 
+# Proxies this process banned itself. A mirrored ban is not in here: it may be
+# days old and says nothing about the running job.
+local_bans: Set[str] = set()
+
 
 def set_remote_ban_hook(hook: Optional[Callable[[str, Optional[str]], None]]) -> None:
     """Register the cross-runner ban dispatcher.
@@ -69,8 +73,11 @@ def _dispatch_remote_ban(proxy_name: str, reason: Optional[str] = None) -> None:
     Idempotency is delegated to the hook implementation (``mark_proxy_banned``
     is naturally idempotent: the Worker takes the max TTL of concurrent bans).
     """
+    if not proxy_name or reason == REMOTE_BAN_MIRROR_REASON:
+        return
+    local_bans.add(proxy_name)
     hook = _remote_ban_hook
-    if hook is None or not proxy_name or reason == REMOTE_BAN_MIRROR_REASON:
+    if hook is None:
         return
     try:
         hook(proxy_name, reason)

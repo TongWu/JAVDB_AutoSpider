@@ -19,6 +19,8 @@ python3 -m apps.cli.<command> [options]
 - [清理丢失文件种子](#清理丢失文件种子)（`apps.cli.qb.purge_missing_files`）
 - [种子质量证据](#种子质量证据)（`apps.cli.qb.quality_evidence`）
 - [PikPak Bridge](#pikpak-bridge)（`apps.cli.pikpak.bridge`）
+- [LTX ed2k 链接](#ltx-ed2k-链接)（`apps.cli.pikpak.ltx_ed2k`）
+- [aMule](#amule)（`apps.cli.amule.submit`、`apps.cli.amule.status`）
 - [Migration CLI](#migration-cli)（`apps.cli.db.migration`）
 - [Login CLI](#login-cli)（`apps.cli.login`）
 - [Rollback CLI](#rollback-cli)（`apps.cli.db.rollback`）
@@ -28,6 +30,7 @@ python3 -m apps.cli.<command> [options]
 - [事件主线消费者 CLI](#事件主线消费者-cli)（`apps.cli.ops.events`）
 - [站点契约哨兵 CLI](#站点契约哨兵-cli)（`apps.cli.ops.sentinel`）
 - [代理登录探测 CLI](#代理登录探测-cli)（`apps.cli.ops.login_probe`）
+- [会话共享探测 CLI](#会话共享探测-cli)（`apps.cli.ops.session_share_probe`）
 - [CF Bypass Probe CLI](#cf-bypass-probe-cli)（`apps.cli.ops.cf_bypass_probe`）
 - [Config Generator CLI](#config-generator-cli)（`apps.cli.ops.config_generator`）
 - [Spider 完整参数参考](#spider-完整参数参考)
@@ -167,7 +170,7 @@ python3 -m apps.cli.spider --href-file hrefs.tsv --output-file Javdb_Backfill.cs
 
 在 GitHub Actions 中，改为手动触发 `DailyIngestion.yml` 并设置 `backfill_after_id`（见 GitHub Actions 配置指南）。
 
-`apps.cli.ops.backfill_torrent_quality` 是另一个一次性工具：它重新抓取详情页，只为填补 BFR-052 之前留空的 TorrentHistory `ResolutionType` / `FileCount`（以及 `HiResIndicator`），不写其他任何数据。参数：`--apply`（默认 dry run）、`--after-id`、`--movie-ids`（精确的 MovieHistory Id，须 > 0，逗号分隔或重复传入；空值会被拒绝；不能与 `--after-id` 同用；会把 `--limit` 提高到能容纳全部 Id）、`--limit`（默认 500）、`--batch-size`（默认 50）、`--since`、`--use-proxy` / `--no-proxy`、`--github-output`、`--recompute-hires`（恢复模式：按已存储的行重新计算 `HiResIndicator`，不抓取）。有写入失败时以退出码 1 结束（`write_failed_ids=`）。操作步骤见[迁移脚本](../ops/migration-scripts.md#backfill_torrent_qualitybfr-052)。
+`apps.cli.ops.backfill_torrent_quality` 是另一个一次性工具：它重新抓取详情页，只为填补 BFR-052 之前留空的 TorrentHistory `ResolutionType` / `FileCount`（以及 `HiResIndicator`），不写其他任何数据。参数：`--apply`（默认 dry run）、`--after-id`、`--movie-ids`（精确的 MovieHistory Id，须 > 0，逗号分隔或重复传入；空值会被拒绝；不能与 `--after-id` 同用；会把 `--limit` 提高到能容纳全部 Id）、`--limit`（默认 500）、`--batch-size`（默认 50）、`--since`、`--use-proxy` / `--no-proxy`、`--github-output`、`--recompute-hires`（恢复模式：按已存储的行重新计算 `HiResIndicator`，不抓取）、`--requests-so-far`（同一任务之前各次运行已用掉的每代理请求数，取自它们输出的 `requests_per_proxy=`）。它遵守[批量任务规则](../self-hoster/configuration.md#批量任务)；停止时打印 `stop_reason=`，退出码为 0。有写入失败时以退出码 1 结束（`write_failed_ids=`）。操作步骤见[迁移脚本](../ops/migration-scripts.md#backfill_torrent_qualitybfr-052)。
 
 ### 完整示例
 
@@ -331,6 +334,7 @@ python3 -m apps.cli.qb.uploader --mode adhoc --category "Custom Category"
 
 行为说明：
 
+- 外置字幕文件（`.srt`、`.ass`、`.ssa`、`.sub`、`.idx`、`.vtt`、`.smi`）无论大小始终保留：不会被设为不下载，也不会被 `--delete-local-files` 删除。压缩包（如 `.zip`、`.rar`）内的字幕无法识别。
 - 若某个种子所有需要下载的文件都低于阈值，则保持原样不处理（记录一条 WARNING），种子照常下载。
 - 指定分类时，本次运行还会移除这些分类中已完成的种子（保留文件），并像 PikPak bridge 一样将其 hash 在 AcquisitionOutcome 中记为 `completed`。
 - 无法连接 qBittorrent、登录失败或无法读取种子列表时以 `1` 退出。种子列表为空（没有最近的种子）时以 `0` 退出。
@@ -431,6 +435,10 @@ python3 -m apps.cli.qb.quality_evidence --force --categories '["Daily Ingestion"
 
 将旧种子从 qBittorrent 转移到 PikPak 云存储。
 
+在主 qB 上扫描 `TORRENT_CATEGORY`、`TORRENT_CATEGORY_ADHOC` 和 `顶级`；配置了 `QB_URL_ADHOC` 时，还会在 adhoc qB 上扫描 `TORRENT_CATEGORY_ADHOC` 和 `顶级`。
+
+这些分类中已完成的种子会从 qBittorrent 移除，不受 `--days` 限制，也包括不是由本项目添加的种子。文件会保留且不会转移到 PikPak，但会停止做种。
+
 ### 参数
 
 | 参数 | 说明 | 默认值 |
@@ -472,7 +480,79 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 ### 退出码
 
 - `0`：正常运行，包括没有可处理的种子、dry run、PikPak 任务仍在运行，以及 PikPak 拒绝了单个磁力链接（计为失败；种子留在 qBittorrent 中，下次运行重试）。连续 3 次被拒为 `Storage space is not enough` 时停止本批次：其余种子不再尝试（不写历史记录，留在 qBittorrent 中等下次运行），日志会输出一条警告及 PikPak 配额。
-- `1`：系统性故障——PikPak 登录或 token 刷新失败、无法读取 PikPak 离线任务列表、批量上传遇到意外错误，无法写入 `PikpakHistory` 行，或 bridge 崩溃（例如主 qBittorrent 登录失败）。日志末尾会出现 `PikPak bridge failed: N error(s)`（崩溃时为 `PikPak bridge failed: unexpected error: ...`），使流水线邮件标记为 FAILED。在 `DailyIngestion.yml` / `AdHocIngestion.yml` 中该步骤为 `continue-on-error`，因此 session 仍会被提交。本地 `apps.cli.pipeline` 同样会提交 session，并在 bridge 任何失败（非零退出、超时、启动异常）时记录 `PikPak Bridge failed (non-fatal): <reason>`；这一行同样会使邮件标记为 FAILED。
+- `1`：系统性故障——PikPak 登录或 token 刷新失败、无法读取 PikPak 离线任务列表、批量上传遇到意外错误、无法读取 `PikpakHistory`（该次运行不会提交任何新任务）、无法写入 `PikpakHistory` 行，或 bridge 崩溃（例如主 qBittorrent 登录失败）。日志末尾会出现 `PikPak bridge failed: N error(s)`（崩溃时为 `PikPak bridge failed: unexpected error: ...`），使流水线邮件标记为 FAILED。在 `DailyIngestion.yml` / `AdHocIngestion.yml` 中该步骤为 `continue-on-error`，因此 session 仍会被提交。本地 `apps.cli.pipeline` 同样会提交 session，并在 bridge 任何失败（非零退出、超时、启动异常）时记录 `PikPak Bridge failed (non-fatal): <reason>`；这一行同样会使邮件标记为 FAILED。
+
+---
+
+## LTX ed2k 链接
+
+**模块：** `apps.cli.pikpak.ltx_ed2k`
+
+把 JavDB 上只有 `ed2k://` 链接的 LTX 资源提交到 [aMule](#amule)，由 PikPak 离线下载兜底，不经过 qBittorrent。
+
+启用 `LTX_ED2K_ENABLED` 后，爬虫会为每部没有 LTX 磁力的影片把链接排入队列。JavDB 只对已登录的访客显示 ed2k 链接，所以没有带登录 session 抓取的页面不会排队。仓库变量 `LTX_ED2K_ENABLED` 为 `true` 时，`DailyIngestion.yml` 会在 PikPak Bridge 之后运行此命令。
+
+每次运行先记录之前下载的结果，再提交最多 20 条链接，最早的优先。每条链接先交给 aMule。aMule 拒绝，或连续 14 天没有收到该文件的数据时，由 PikPak（`{root}/LTX ed2k`）接手。未配置 aMule 时，所有链接都交给 PikPak。只用 `apps.cli.amule.submit` 手动提交过、爬虫从未排队的链接不会转给 PikPak。
+
+- aMule 无法访问期间，链接留在队列中等下次运行。
+- 在 PikPak 上失败的链接 7 天后在 PikPak 重试，总共 3 次机会。7 天后仍未完成的 PikPak 任务算作失败。同一影片排入新链接后，失败的旧链接不再重试。
+- PikPak 空间已满时，链接留在队列中等下次运行。
+- 文件已在 PikPak 上被删除的链接不会再次提交。
+
+状态保存在 `PikpakHistory` 中（状态为 `queued`、`submitted`、`success`、`failed`；分类为 `LTX ed2k`）。aMule 的下载使用 `amule_*` 状态，分类为 `aMule`。
+
+### 参数
+
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `--dry-run` | 列出将要提交的链接；不发送也不写入 | `False` |
+| `--session-id` | 记录在 `PikpakHistory` 行上的报告 session ID | `None` |
+| `--root-folder` | PikPak 根文件夹；文件存入 `{root}/LTX ed2k` | config 中的 `PIKPAK_ROOT_FOLDER` |
+
+退出码 `1` 表示读写历史、访问 aMule、PikPak 登录或读取 PikPak 任务列表失败。单条链接被拒绝只会记录下来。日志是 `logs/ltx_ed2k.log`。
+
+---
+
+## aMule
+
+**模块：** `apps.cli.amule.submit`、`apps.cli.amule.status`
+
+把 `ed2k://` 链接交给 aMule，并读回下载状态。需要 `AMULE_API_URL` 和
+`AMULE_API_PASSWORD`（见[配置](../self-hoster/configuration.md#amule)）。
+每日任务通过 [LTX ed2k 链接](#ltx-ed2k-链接) 提交。在 GitHub Actions 中提交单条链接，
+请使用手动 workflow `AmuleLink.yml`。
+
+```bash
+# 只读：连接状态、剩余空间、下载列表
+python3 -m apps.cli.amule.status
+
+# 同时把已完成的下载记录为 amule_success
+python3 -m apps.cli.amule.status --save
+
+# 提交一条链接；链接含 '|'，必须加引号
+python3 -m apps.cli.amule.submit --video-code SNIS-170 --link 'ed2k://|file|...|/'
+```
+
+| 命令 | 参数 | 说明 |
+|------|------|------|
+| `submit` | `--link` | ed2k 文件链接（必填） |
+| `submit` | `--video-code` | 与链接一起记录的番号（必填） |
+| `status` | `--save` | 对 aMule 报告已完成的每个已提交文件，追加一行 `amule_success` |
+| `status` | `--all` | 同时列出不是本项目添加的下载；默认只显示它们的数量 |
+
+`submit` 会输出一个结果：
+
+| 结果 | 含义 | 退出码 |
+|------|------|--------|
+| `submitted` | aMule 已接受链接 | `0`；如果历史记录没有保存则为 `1`（重新执行即可） |
+| `duplicate` | aMule 或 PikPak 已有该文件，没有发送 | `0`；如果历史记录没有保存则为 `1`（重新执行即可） |
+| `rejected` | aMule 拒绝了链接，或它不是 ed2k 文件链接 | `1` |
+| `failed` | 没有发送，或结果未知；可以安全地重新执行 | `1` |
+
+- 已提交的文件如果 aMule 不再列出（下载完后被移走，或被取消），`status` 会显示 `missing`，不会重新提交。
+- 已记录为 `amule_success` 的文件会一直显示为 `completed`，即使 aMule 已不再列出它。
+- `STALLED` 表示已提交的文件 14 天没有收到数据。aMule 没有报告时间时不会标记。不会暂停或删除任何内容。
+- 未配置 aMule、无法读取，或在未启用数据库存储时使用 `--save`，`status` 以 `1` 退出。
 
 ---
 
@@ -993,6 +1073,24 @@ python3 -m apps.cli.ops.login_probe --only Milan-ARM1,USEast-VA-Node5
 
 ---
 
+## 会话共享探测 CLI
+
+**模块：** `apps.cli.ops.session_share_probe`
+
+把协调器已持有的会话 cookie 通过 `PROXY_POOL` 里的各个代理发出，逐个代理报告 JavDB 返回的是不是已登录页面。用来回答同一个会话能否在多个代理上使用。
+
+- 从不登录，不发布也不作废登录状态，不上报代理健康度。只发直连请求，因为绕过服务带不了 cookie。
+- 每个代理最多每 28–32 秒发一个请求。`--stage concurrent` 一次约 20 分钟。
+- 只有 runner 注册表里没有存活的 runner 时才启动，运行中一旦出现就停止。`SubscriptionMonitor.yml` 和 `BackfillTorrentQuality.yml` 不会注册，需要自己确认它们没在运行。
+- 会话丢失（通过持有登录的代理确认一次）、出现封禁页、3 个代理被拦截，或登录状态版本变化时，也会停止。
+- 在 GitHub Actions 中触发 `ProxyLoginProbe.yml`，把 `mode` 设为 `session-sequential` 或 `session-concurrent`。
+
+| 参数 | 说明 | 默认值 |
+|---|---|---|
+| `--stage` | `sequential`：每个代理一个请求。`concurrent`：依次用 2 个、5 个、全部代理同时请求，最后一步每个代理 25 个详情页 | 必填 |
+
+---
+
 ## Subscription Monitor CLI
 
 **模块：** `apps.cli.ops.subscription_monitor`
@@ -1119,6 +1217,15 @@ CI 入口是 `CFBypassProbe.yml`，参见
 python3 -m apps.cli.ops.config_generator --github-actions
 ```
 
+| 参数 | 说明 |
+|---|---|
+| `--output`、`-o` | 输出路径（默认 `config.py`） |
+| `--github-actions` | GitHub Actions 模式（`GIT_PASSWORD` 为空） |
+| `--dry-run` | 只打印配置，不写入文件 |
+| `--quiet`、`-q` | 不打印打码后的配置 |
+| `--proxy-pool required\|optional` | 未设置 `PROXY_POOL_JSON` 时，从 [coordinator 名册](../self-hoster/proxy-coordinator.md#22-代理名册adr-065)读取代理池。失败时，`required` 停止，`optional` 在没有代理的情况下继续 |
+| `--emit-masks` | 只为现有 `--output` 文件中的代理注册 GitHub 日志打码，不写入任何文件 |
+
 ### 行为
 
 - 读取所有 `VAR_*` 环境变量（如 `VAR_QB_URL`、`VAR_QB_USERNAME`）
@@ -1154,6 +1261,7 @@ python3 -m apps.cli.ops.config_generator --github-actions
 | `--max-movies-phase2` | 整数 | 限制 Phase 2 电影数量（测试用） | `None` | `--max-movies-phase2 5` |
 | `--no-rclone-filter` | 标志 | 禁用 rclone 库存过滤（不跳过已在 rclone 库存中的条目） | `False` | `--no-rclone-filter` |
 | `--href-file` | 路径 | 回填：处理文件中列出的详情页而不是索引页（按每日模式规则；不能与 `--url` 同用） | `None` | `--href-file hrefs.tsv` |
+| `--replace-dead-torrents` | 标志 | 额外抓取最多 20 部 PikPak 无法连接其种子的影片，并[换用其他种子](history-system.md#死种替换)（定时每日运行使用）。不能与 `--phase 2` 同用 | `False` | `--replace-dead-torrents` |
 | `--disable-all-filters` | 标志 | 禁用所有过滤器（历史记录、rclone 库存、发布日期）— 处理索引中的每一个条目 | `False` | `--disable-all-filters` |
 | `--enable-dedup` | 标志 | 启用 rclone 去重检测（与 rclone 库存对比） | `False` | `--enable-dedup` |
 | `--enable-redownload` | 标志 | 当同类别种子显著更大时启用重新下载 | `ENABLE_REDOWNLOAD` 配置值 | `--enable-redownload` |

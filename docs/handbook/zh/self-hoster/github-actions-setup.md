@@ -44,7 +44,7 @@ GitHub Actions 部署提供：
 | `SMTP_PASSWORD` | SMTP 应用专用密码 | |
 | `EMAIL_FROM` | 发件人邮箱地址 | `you@gmail.com` |
 | `EMAIL_TO` | 收件人邮箱地址 | `you@gmail.com` |
-| `PROXY_POOL_JSON` | Proxy 对象的 JSON 数组 | `[{"name":"Proxy-1","http":"http://1.2.3.4:7890","https":"http://1.2.3.4:7890"}]` |
+| `PROXY_POOL_JSON` | Proxy 对象的 JSON 数组。不设置时使用 [coordinator 的代理名册](proxy-coordinator.md#22-代理名册adr-065) | `[{"name":"Proxy-1","http":"http://1.2.3.4:7890","https":"http://1.2.3.4:7890"}]` |
 | `JAVDB_USERNAME` | JavDB 登录邮箱/用户名 | |
 | `JAVDB_PASSWORD` | JavDB 登录密码 | |
 | `JAVDB_SESSION_COOKIE` | JavDB `_jdb_session` cookie 值（由登录自动刷新） | |
@@ -52,6 +52,8 @@ GitHub Actions 部署提供：
 | `GPT_API_KEY` | GPT 验证码识别器的 API 密钥 | `sk-...` |
 | `PIKPAK_EMAIL` | PikPak 账户邮箱 | |
 | `PIKPAK_PASSWORD` | PikPak 账户密码 | |
+| `AMULE_API_URL` | amuleapi 地址，供 `AmuleLink.yml` 和 `LTX_ED2K_ENABLED` 使用（可选） | `https://amule.example.com` |
+| `AMULE_API_PASSWORD` | amuleapi 管理员密码，供 `AmuleLink.yml` 和 `LTX_ED2K_ENABLED` 使用（可选） | |
 
 ### 可选 Secrets（Cloudflare D1 存储后端）
 
@@ -149,7 +151,7 @@ GitHub Actions 部署提供：
 | `BASE_URL` | `https://javdb.com` | JavDB 基础 URL |
 | `IGNORE_RELEASE_DATE_FILTER` | `False` | 跳过发布日期过滤 |
 | `INCLUDE_DOWNLOADED_IN_REPORT` | `False` | 在报告中包含已下载的影片 |
-| `MOVIE_SLEEP` | （自适应） | 覆盖爬虫休眠范围（例如 `"2,5"`） |
+| `MOVIE_SLEEP` | `8.4,34.4` | 覆盖爬虫休眠范围（秒）。更低的范围可能导致代理被封禁；见[休眠调优](configuration.md#休眠调优) |
 
 ### qBittorrent Variables
 
@@ -179,6 +181,7 @@ GitHub Actions 部署提供：
 | `CF_BYPASS_VIA_PROXY` | `False` | 经由各自的 proxy 隧道转发到 `127.0.0.1:{port}` 来访问绕过服务 |
 | `CF_BYPASS_PORT_MAP_JSON` | `{}` | 按 proxy 覆盖端口的 JSON，例如 `{"10.0.0.5": 9001}`。目前没有任何工作流设置它 |
 | `LOGIN_PROXY_NAME` | （空） | 设置：只允许该代理登录（硬绑定）。留空：自动选择（[ADR-063](../../../design/ADR-063-Auto-Login-Proxy-Selection/ADR-063-auto-login-proxy-selection.zh.md)） |
+| `SHARE_LOGIN_SESSION` | `True` | 所有并行详情页 worker 都发送登录会话的 cookie。`False`：只有持有登录的 worker 发送。见 [JavDB 登录](javdb-login.md#在多个代理间共享会话) |
 
 ### Proxy Coordinator Variables
 
@@ -204,6 +207,7 @@ GitHub Actions 部署提供：
 | `PIKPAK_LOG_FILE` | `logs/pikpak_bridge.log` | PikPak 桥接日志路径 |
 | `PIKPAK_REQUEST_DELAY` | `2` | PikPak API 调用间隔（秒） |
 | `PIKPAK_ROOT_FOLDER` | `/Javdb_AutoSpider` | PikPak 离线下载根文件夹 |
+| `LTX_ED2K_ENABLED` | `false` | 设为 `true` 后，`DailyIngestion.yml` 会把只有 ed2k 链接的 LTX 资源排队并提交到 aMule，由 PikPak 兜底 |
 
 ### Rclone Variables
 
@@ -298,7 +302,12 @@ GitHub 对**每个并发组只保留一个排队中的运行**；新排队的运
 - **phase**：`all`、`1`（仅字幕）或 `2`（仅非字幕）
 - **history_filter**：处理前检查历史记录
 - **date_filter**：按发布日期过滤
-- **qb_category**：自定义 qBittorrent 分类（空 = 默认 "Ad Hoc"；`顶级` 使用每日 qB 凭据）
+- **qb_category**：自定义 qBittorrent 分类（空 = 默认 "Ad Hoc"；对实例选择的影响见 **qb_target**）
+- **qb_target**：由哪个 qBittorrent 实例下载，与分类互相独立：
+  - `auto`（默认）：分类为 `顶级` 时使用主实例（`QB_URL`）；其他分类使用 `QB_URL_ADHOC`，未设置时使用主实例
+  - `primary`：始终使用 `QB_URL`；`QB_URL`、`QB_USERNAME` 或 `QB_PASSWORD` 未设置时，运行会在 setup 阶段失败
+  - `adhoc`：始终使用 `QB_URL_ADHOC`；未设置该 secret 时，运行会在 setup 阶段失败
+  - 上传完成后，文件过滤会在该实例上按分类处理，不限于本次运行的种子。对 **qb_category** 和 `顶级` 分类：跳过最近两天内添加的种子中的小文件（运行器能访问时，还会删除已下载的部分）；移除所有已完成的种子（不限添加时间），但保留文件
 
 ### SubscriptionMonitor 工作流
 
@@ -358,11 +367,13 @@ openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
 | `SubscriptionMonitor.yml` | 每日定时 / 手动触发 | 通过 AdHoc 路径抓取已关注演员、上传到 qBittorrent 并写入 New Works feed |
 | `WeeklyDedup.yml` | 每周定时 | Rclone 去重 |
 | `RollbackD1.yml` | 手动触发 | 手动会话回滚 |
+| `RestoreRunReports.yml` | 手动触发 | 从失败 run 的加密附件中恢复报告并提交（Commit Results 只在成功时运行）。只接受与触发分支相同分支上的 DailyIngestion/AdHocIngestion run，且该分支上仍有排队或运行中的 ingestion run 时会拒绝执行；自该 run 所用提交之后分支上已改动过的文件会被跳过，D1 恢复队列和漂移日志不会被恢复。输入：`run_id` |
 | `StaleSessionCleanup.yml` | 每日定时 | 自动清理超过 48 小时的卡住会话 |
 | `CFBypassProbe.yml` | 手动触发 / 指定分支 push | 对代理池的 CloudFlare 绕过层做只读诊断扫描。输入：`proxies`、`limit`、`target`、`verbose`、`bench`、`ports`、`runner` |
-| `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过。输入：`only`、`delay`、`runner` |
+| `ProxyLoginProbe.yml` | 手动触发 | 对每个代理跑 JavDB 登录（最多 3 次尝试），报告哪些能通过；也可以在不登录的情况下测试共享当前会话。输入：`mode`、`only`、`delay`、`runner` |
+| `AmuleLink.yml` | 手动触发 | 查看 aMule 的下载，或提交一条 ed2k 链接并记录到 D1。输入：`action`（`status` / `submit`）、`video_code`、`link`、`save` |
 | `Migration.yml` | 手动触发 | 数据库迁移运行器 |
-| `BackfillTorrentQuality.yml` | 手动触发 | BFR-052 一次性工具：分批重新抓取详情页，补全 TorrentHistory 的 `ResolutionType` / `FileCount`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。输入：`after_id`、`limit`、`max_batches`、`since`、`no_proxy` |
+| `BackfillTorrentQuality.yml` | 手动触发 | BFR-052 一次性工具：分批重新抓取详情页，补全 TorrentHistory 的 `ResolutionType` / `FileCount`。除非 `dry_run=false` 且 `confirm_production=I-UNDERSTAND`，否则只做 dry run。输入：`after_id`、`requests_so_far`、`limit`、`max_batches`、`since`、`no_proxy` |
 | `TestIngestion.yml` | Push / PR / 手动触发 | 烟雾测试完整摄取路径；清理阶段执行回滚 |
 | `build-rust-extension.yml` | 推送/PR 时 | 为 CI 构建 Rust wheel |
 | `unit-tests.yml` | 推送/PR 时 | 基于影响的测试选择 |
@@ -457,22 +468,23 @@ run 无法回答的问题 —— 因为绕过层上的失败只在 `DEBUG` 级�
 
 ### ProxyLoginProbe 工作流
 
-`ProxyLoginProbe.yml` 运行 `apps.cli.ops.login_probe`：通过 `PROXY_POOL` 里的每个代理跑真实的 JavDB 登录（最多 3 次尝试）。
+`ProxyLoginProbe.yml` 默认的 `login` 模式运行 `apps.cli.ops.login_probe`：通过 `PROXY_POOL` 里的每个代理跑真实的 JavDB 登录（最多 3 次尝试）。`session-*` 模式从不登录，见下面的 `mode`。`login` 模式下：
 
 - 每个代理会报告：登录是否通过，登录页的状态码和 `server` / `cf-mitigated` 响应头，以及登录的错误信息。
 - 登录 POST 失败时会带上它自己的 `cf-mitigated` 值：`none` 表示这个 403 来自 JavDB 源站，而不是 Cloudflare 拦截。
 - 只读：cookie 直接丢弃，不写配置、D1，也不改登录状态 DO。结果写在 job summary 里。
-- 每次触发都会用 JavDB 账号对每个被测代理最多登录 3 次，所以可以用 `only` 一次只测几个。
+- 每次以 `login` 模式触发都会用 JavDB 账号对每个被测代理最多登录 3 次，所以可以用 `only` 一次只测几个。
 
 手动触发的输入：
 
 | 输入 | 默认值 | 用途 |
 |---|---|---|
-| `only` | `''` | 逗号分隔的代理名。留空表示 `PROXY_POOL` 中的全部代理。 |
-| `delay` | `20` | 代理之间间隔的秒数。 |
+| `mode` | `login` | `login` 对每个代理登录。`session-sequential` / `session-concurrent` 从不登录：用协调器当前的 cookie 运行 [`session_share_probe`](../developer/cli-reference.md#会话共享探测-cli)。 |
+| `only` | `''` | `login` 模式：逗号分隔的代理名。留空表示 `PROXY_POOL` 中的全部代理。 |
+| `delay` | `20` | `login` 模式：代理之间间隔的秒数。 |
 | `runner` | `ubuntu-latest` | Runner 类型：`ubuntu-latest` 或 `self-hosted`。与 `DailyIngestion` 用同一档。 |
 
-它需要与每日登录相同的 secrets 和变量：`PROXY_POOL_JSON`、`JAVDB_USERNAME`、`JAVDB_PASSWORD` 以及 `CF_BYPASS_*` 变量。见 [CLI 参考](../developer/cli-reference.md#代理登录探测-cli)。
+它需要与每日登录相同的 secrets 和变量：代理池（`PROXY_POOL_JSON` 或 coordinator 名册）、`JAVDB_USERNAME`、`JAVDB_PASSWORD` 以及 `CF_BYPASS_*` 变量。`session-*` 模式拿不到 JavDB 账号密码，但始终需要 `PROXY_COORDINATOR_URL` 和 `PROXY_COORDINATOR_TOKEN`。见 [CLI 参考](../developer/cli-reference.md#代理登录探测-cli)。
 
 ### 媒体服务器 secret {#media-servers-secret}
 

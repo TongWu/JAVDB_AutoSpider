@@ -21,8 +21,14 @@ Usage:
 
 import os
 import re
+import ast
 import json
+import time
 import argparse
+import http.client
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Callable, List, Tuple, Dict, Optional
 
 
@@ -350,6 +356,7 @@ def get_config_map(github_actions_mode: bool = False) -> List[Tuple[str, str, Ca
             'PROXY CONFIGURATION',
         ),
         ('LOGIN_PROXY_NAME', 'LOGIN_PROXY_NAME', get_env, '', 'PROXY CONFIGURATION'),
+        ('SHARE_LOGIN_SESSION', 'SHARE_LOGIN_SESSION', get_env_bool, True, 'JAVDB LOGIN CONFIGURATION'),
         # Login retry / verification
         ('LOGIN_ATTEMPTS_PER_PROXY_LIMIT', 'LOGIN_ATTEMPTS_PER_PROXY_LIMIT', get_env_int, 6, 'JAVDB LOGIN CONFIGURATION'),
         ('LOGIN_MAX_FAILURES_BEFORE_PROXY_SWITCH', 'LOGIN_MAX_FAILURES_BEFORE_PROXY_SWITCH', get_env_int, 3, 'JAVDB LOGIN CONFIGURATION'),
@@ -430,6 +437,10 @@ def get_config_map(github_actions_mode: bool = False) -> List[Tuple[str, str, Ca
         ('PIKPAK_LOG_FILE', 'PIKPAK_LOG_FILE', get_env, 'logs/pikpak_bridge.log', 'PIKPAK CONFIGURATION'),
         ('PIKPAK_REQUEST_DELAY', 'PIKPAK_REQUEST_DELAY', get_env_int, 2, 'PIKPAK CONFIGURATION'),
         ('PIKPAK_ROOT_FOLDER', 'PIKPAK_ROOT_FOLDER', get_env, '/Javdb_AutoSpider', 'PIKPAK CONFIGURATION'),
+        ('LTX_ED2K_ENABLED', 'LTX_ED2K_ENABLED', get_env_bool, False, 'PIKPAK CONFIGURATION'),
+        # aMule Configuration
+        ('AMULE_API_URL', 'AMULE_API_URL', get_env, '', 'AMULE CONFIGURATION'),
+        ('AMULE_API_PASSWORD', 'AMULE_API_PASSWORD', get_env, '', 'AMULE CONFIGURATION'),
         # qBittorrent File Filter Configuration
         ('QB_FILE_FILTER_MIN_SIZE_MB', 'QB_FILE_FILTER_MIN_SIZE_MB', get_env_int, 100, 'QBITTORRENT FILE FILTER CONFIGURATION'),
         ('QB_FILE_FILTER_LOG_FILE', 'QB_FILE_FILTER_LOG_FILE', get_env, 'logs/qb_file_filter.log', 'QBITTORRENT FILE FILTER CONFIGURATION'),
@@ -510,14 +521,197 @@ def get_config_map(github_actions_mode: bool = False) -> List[Tuple[str, str, Ca
 
 
 # =============================================================================
+# Proxy Pool (ADR-065)
+# =============================================================================
+
+class ProxyPoolError(RuntimeError):
+    """The proxy pool could not be loaded. The message never contains a URL."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would send the Authorization header to the redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_proxy_pool(url: str, token: str) -> List[Dict[str, str]]:
+    """Fetch the proxy roster from the Proxy Coordinator.
+
+    Args:
+        url: Coordinator base URL
+        token: Coordinator token
+
+    Returns:
+        ``{name, http, https}`` entries in roster order
+
+    Raises:
+        ProxyPoolError: If the roster is unreachable, invalid or empty
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        # The token and the proxy passwords must not cross a network in clear text.
+        if parts.scheme != 'https' and not (
+            parts.scheme == 'http' and parts.hostname in ('localhost', '127.0.0.1', '::1')
+        ):
+            raise ProxyPoolError('PROXY_COORDINATOR_URL must start with https://')
+        request = urllib.request.Request(
+            url.rstrip('/') + '/proxy_pool',
+            headers={
+                'Authorization': f'Bearer {token}',
+                # Cloudflare blocks the default Python-urllib agent.
+                'User-Agent': 'javdb-do-client/1.0',
+            },
+        )
+    except ValueError:
+        raise ProxyPoolError('PROXY_COORDINATOR_URL is not a valid URL') from None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    for attempt in range(3):
+        if attempt:
+            time.sleep(attempt)
+        try:
+            with opener.open(request, timeout=10) as response:
+                body = response.read()
+            break
+        except urllib.error.HTTPError as e:
+            reason = f'the coordinator answered HTTP {e.code}'
+            if e.code != 429 and e.code < 500:
+                raise ProxyPoolError(reason) from None
+        except (OSError, http.client.HTTPException) as e:
+            reason = f'the coordinator is unreachable ({type(e).__name__})'
+        except ValueError:
+            # The exception text of http.client quotes the token.
+            raise ProxyPoolError(
+                'PROXY_COORDINATOR_URL or PROXY_COORDINATOR_TOKEN has an invalid format'
+            ) from None
+    else:
+        raise ProxyPoolError(f'{reason} after 3 attempts')
+
+    try:
+        pool = [
+            {'name': p['name'], 'http': p['http'], 'https': p.get('https') or p['http']}
+            for p in json.loads(body)['proxies']
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pool = None
+    if pool is None or not all(isinstance(v, str) and v for p in pool for v in p.values()):
+        raise ProxyPoolError('the coordinator sent an invalid roster')
+    if not pool:
+        raise ProxyPoolError(
+            'the coordinator roster is empty. Add proxies to it, or set '
+            'PROXY_POOL_JSON to [] to run without proxies'
+        )
+    return pool
+
+
+def _load_proxy_pool() -> list:
+    raw = get_env('PROXY_POOL_JSON').strip()
+    if raw:
+        try:
+            pool = json.loads(raw)
+        except ValueError:
+            pool = None
+        if not isinstance(pool, list):
+            raise ProxyPoolError('PROXY_POOL_JSON is not a valid JSON list')
+        print(f'Proxy pool: {len(pool)} proxies from PROXY_POOL_JSON')
+        return pool
+
+    url = get_env('PROXY_COORDINATOR_URL').strip()
+    if not url:
+        print('::warning::No proxy pool: neither PROXY_POOL_JSON nor PROXY_COORDINATOR_URL is set')
+        return []
+    token = get_env('PROXY_COORDINATOR_TOKEN').strip()
+    if not token:
+        raise ProxyPoolError('PROXY_COORDINATOR_TOKEN is not set')
+    pool = fetch_proxy_pool(url, token)
+    print(f'Proxy pool: {len(pool)} proxies from the coordinator roster')
+    return pool
+
+
+def resolve_proxy_pool(mode: str) -> list:
+    """Return the proxy pool: PROXY_POOL_JSON if set, else the coordinator roster.
+
+    Args:
+        mode: 'required' raises ProxyPoolError on failure; 'optional' warns and
+            returns an empty pool, for cleanup jobs that must still run. A run
+            with its proxy switches off is always treated as 'optional'
+    """
+    try:
+        return _load_proxy_pool()
+    except ProxyPoolError as e:
+        # An empty PROXY_MODULES_JSON is not enough: --use-proxy overrides it.
+        proxy_off = (get_env_bool_optional('PROXY_SPIDER_ENABLED') is False
+                     and not resolve_proxy_modules())
+        if mode == 'required' and not proxy_off:
+            print(f'::error::Cannot load the proxy pool: {e}')
+            raise
+        print(f'::warning::Continuing without proxies: {e}')
+        return []
+
+
+def emit_proxy_masks(pool: list) -> None:
+    """Hide proxy URLs, hosts and passwords in the log of the current GitHub job.
+
+    Values from a repository secret are hidden by GitHub; values from the
+    roster are not, and masks do not carry over to other jobs.
+
+    GitHub drops a job output that contains a masked value. A password or a
+    host name without a dot could match a branch name, a timestamp or "true",
+    so they are only hidden as part of a URL.
+    """
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        return
+    values: Dict[str, None] = {}  # ordered set
+    for proxy in pool:
+        for scheme in ('http', 'https'):
+            url = proxy.get(scheme) if isinstance(proxy, dict) else None
+            if not isinstance(url, str) or not url:
+                continue
+            values[url] = None
+            try:
+                parts = urllib.parse.urlsplit(url if '://' in url else f'//{url}')
+            except ValueError:
+                continue
+            # ``hostname`` is lower-cased, but masks are case-sensitive.
+            host = parts.netloc.rpartition('@')[2].partition(':')[0]
+            if host.startswith('['):
+                host = ''
+            for value in (host, parts.hostname):
+                if value and ('.' in value or ':' in value):
+                    values[value] = None
+            for value in (parts.password, urllib.parse.unquote(parts.password or '')):
+                if value:
+                    values[f':{value}@'] = None
+    for value in values:
+        # GitHub masks every line of a value on its own, and a line can match an output.
+        if '\n' in value or '\r' in value:
+            continue
+        escaped = value.replace('%', '%25')
+        print(f'::add-mask::{escaped}')
+
+
+def read_proxy_pool(config_path: str) -> list:
+    """Return PROXY_POOL from a generated config.py without running the file."""
+    with open(config_path, encoding='utf-8') as f:
+        tree = ast.parse(f.read())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == 'PROXY_POOL':
+            return ast.literal_eval(node.value)
+    return []
+
+
+# =============================================================================
 # Config Generation
 # =============================================================================
 
-def generate_config_content(github_actions_mode: bool = False) -> str:
+def generate_config_content(github_actions_mode: bool = False,
+                            proxy_pool: Optional[list] = None) -> str:
     """Generate config.py content from environment variables.
     
     Args:
         github_actions_mode: If True, use GitHub Actions specific values
+        proxy_pool: If given, use it as PROXY_POOL instead of PROXY_POOL_JSON
     
     Returns:
         Config file content as string
@@ -536,6 +730,8 @@ def generate_config_content(github_actions_mode: bool = False) -> str:
             value = type_func(None, default) if callable(type_func) else default
         if config_name == 'CF_BYPASS_PORT_MAP' and not isinstance(value, dict):
             value = {}
+        if config_name == 'PROXY_POOL' and proxy_pool is not None:
+            value = proxy_pool
         sections[section].append((config_name, value))
     
     # Build config file content
@@ -604,7 +800,8 @@ def mask_sensitive_values(content: str) -> str:
 
 
 def write_config(output_path: str = 'config.py', github_actions_mode: bool = False, 
-                 dry_run: bool = False, show_masked: bool = True) -> bool:
+                 dry_run: bool = False, show_masked: bool = True,
+                 proxy_pool_mode: Optional[str] = None) -> bool:
     """Write config.py file.
     
     Args:
@@ -612,12 +809,16 @@ def write_config(output_path: str = 'config.py', github_actions_mode: bool = Fal
         github_actions_mode: If True, use GitHub Actions specific values
         dry_run: If True, only print config without writing
         show_masked: If True, print masked config content
+        proxy_pool_mode: See resolve_proxy_pool; None reads PROXY_POOL_JSON only
     
     Returns:
         True if successful, False otherwise
     """
     try:
-        config_content = generate_config_content(github_actions_mode)
+        proxy_pool = resolve_proxy_pool(proxy_pool_mode) if proxy_pool_mode else None
+        if proxy_pool:
+            emit_proxy_masks(proxy_pool)
+        config_content = generate_config_content(github_actions_mode, proxy_pool)
         
         if not dry_run:
             with open(output_path, 'w', encoding='utf-8') as f:
@@ -674,6 +875,13 @@ Examples:
                         help='Print config without writing to file')
     parser.add_argument('--quiet', '-q', action='store_true',
                         help='Do not print masked config content')
+    parser.add_argument('--proxy-pool', choices=['required', 'optional'],
+                        help='When PROXY_POOL_JSON is not set, load the proxy pool from the '
+                             'Proxy Coordinator. On failure, "required" stops and "optional" '
+                             'continues without proxies')
+    parser.add_argument('--emit-masks', action='store_true',
+                        help='Only hide the proxies of the existing --output file in the '
+                             'GitHub Actions log; writes nothing')
     
     return parser.parse_args()
 
@@ -681,12 +889,17 @@ Examples:
 def main():
     """Main entry point."""
     args = parse_arguments()
-    
+
+    if args.emit_masks:
+        emit_proxy_masks(read_proxy_pool(args.output))
+        return 0
+
     success = write_config(
         output_path=args.output,
         github_actions_mode=args.github_actions,
         dry_run=args.dry_run,
-        show_masked=not args.quiet
+        show_masked=not args.quiet,
+        proxy_pool_mode=args.proxy_pool,
     )
     
     return 0 if success else 1

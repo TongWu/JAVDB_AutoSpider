@@ -174,7 +174,7 @@ Cloudflare Worker 后端固定报告 false。
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `PROXY_POOL` | `list[dict]` | *（见下方）* | Proxy 字典列表。每个条目包含 `name`（可选标签）、`http` 和 `https` 键。`single` 模式下仅使用第一个条目。`pool` 模式下所有条目参与自动故障转移。支持的协议：`http://`、`https://`、`socks5://`（需要 `pip install requests[socks]`）。认证 proxy 使用 `http://user:pass@host:port` 格式 —— 密码中的特殊字符需要 URL 编码（例如 `@` 编码为 `%40`）。 |
+| `PROXY_POOL` | `list[dict]` | *（见下方）* | Proxy 字典列表。每个条目包含 `name`（可选；未设置时，spider 使用 `proxy-` 加主机和端口的哈希值）、`http` 和 `https` 键。`single` 模式下仅使用第一个条目。`pool` 模式下所有条目参与自动故障转移。支持的协议：`http://`、`https://`、`socks5://`（需要 `pip install requests[socks]`）。认证 proxy 使用 `http://user:pass@host:port` 格式 —— 密码中的特殊字符需要 URL 编码（例如 `@` 编码为 `%40`）。 |
 | `PROXY_POOL_MAX_FAILURES` | `int` | `3` | 当前会话中 proxy 被封禁前的最大连续失败次数。封禁记录仅存于内存中（会话范围），每次新运行时重置。仅在 `PROXY_MODE = 'pool'` 时生效。 |
 
 **默认 `PROXY_POOL` 结构：**
@@ -306,6 +306,7 @@ PROXY_POOL = [
 | `JAVDB_USERNAME` | `str` | `''` | JavDB 邮箱或用户名。 |
 | `JAVDB_PASSWORD` | `str` | `''` | JavDB 密码。 |
 | `JAVDB_SESSION_COOKIE` | `str` | `''` | JavDB `_jdb_session` cookie 值。可从浏览器开发者工具（*Application > Cookies*）手动设置，或由登录脚本自动更新。 |
+| `SHARE_LOGIN_SESSION` | `bool` | `True` | 所有并行详情页 worker 在直连详情页时都发送登录会话的 cookie。`False`：只有持有登录的 worker 发送。在 GitHub Actions 上设置同名的仓库变量即可。见 [JavDB 登录](javdb-login.md#在多个代理间共享会话)。 |
 
 ### 基于 GPT 的验证码识别
 
@@ -331,7 +332,34 @@ PROXY_POOL = [
 
 ### 休眠调优
 
-请求之间的休眠间隔由自适应 `MovieSleepManager` 自动调优。通常无需手动配置。在 CI 或测试中，可通过环境变量 `VAR_MOVIE_SLEEP` 覆盖（例如 `"0,0"`）。所有冷却时间（CloudFlare、回退、登录重试）均由休眠管理器自适应派生。
+无论任务大小，所有任务都用同一个节奏：每个代理在抓取一页之前随机等待 8.4 到 34.4 秒，平均约 21 秒一页（[ADR-067](../../../design/ADR-067-Crawl-Pacing/ADR-067-crawl-pacing.zh.md)）。通常无需配置。
+
+- JavDB 返回 Cloudflare 质询或 HTTP 403、429、503 时，只有对应的代理会变慢，最多 2 倍，持续 5 分钟。没有任何机制会让抓取变快。
+- `VAR_MOVIE_SLEEP="min,max"`（GitHub Actions 变量为 `MOVIE_SLEEP`）可覆盖这个范围。更低的范围比任何测试过的速度都快，可能导致代理被封禁数天。
+- 另有硬上限：每个代理 30 秒 3 次、5 分钟 22 次、30 分钟 110 次请求。Proxy Coordinator 会跨 runner 执行该上限；没有协调器时，每个 runner 各自执行。
+- 所有冷却时间（CloudFlare、回退、登录重试）都由这个范围推算。
+
+### 批量任务
+
+种子质量回填和影片元数据回填抓取的页数远多于每日任务，并且与它共用代理。使用代理时，它们会在运行过程中检查以下规则：
+
+| 条件 | 处理 |
+|---|---|
+| 新加坡时间 19:40 至 22:30（每日抓取和订阅监控） | 停止 |
+| 任务开始以来，某个代理的请求达到 2,400 次 | 停止 |
+| 任务导致某个代理被封禁 | 停止 |
+| 10 分钟内 JavDB 对两个代理作出限制 | 暂停 30 分钟；第二次发生、同时涉及大部分代理，或暂停会在 19:40 之后才结束时，停止 |
+
+停止不是错误：任务会记录原因，以退出码 0 结束，之后可再次运行以继续。如果是因封禁而停止，请先查明原因。
+
+无论因何停止，新的运行都会从零开始计数。如果距离上次运行不足 24 小时（例如在 22:30 之后继续）：
+
+- **种子质量回填：** 把计数传下去，在 `BackfillTorrentQuality.yml` 中填写 `requests_so_far`，或在命令行使用 `--requests-so-far`。上一次运行会打印这个值。如果已达到请求上限，请等待 24 小时。
+- **影片元数据回填：** 它无法接续计数，因此请等待 24 小时。
+
+`BackfillTorrentQuality.yml` 的每一批都是独立进程。请求数会在批次之间传递，但 JavDB 的限制信号只在单个批次内统计。
+
+种子质量回填每抓取一批（50 部影片）才检查一次规则。只有一个代理时，这样一批约需 18 分钟；如果任务可能运行到 19:40，请调小 `--batch-size`。
 
 ---
 
@@ -383,7 +411,7 @@ ADR-026 新增了一个只读运维诊断助手，用于失败的 ingestion run 
 |---|---|---|---|
 | `IGNORE_RELEASE_DATE_FILTER` | `bool` | `False` | 为 `True` 时，解析所有带字幕标签的条目，不受发布日期限制。为 `False` 时，仅解析同时具有字幕标签和今天/昨天发布标签的条目。也可通过 CLI 标志 `--ignore-release-date` 设置。 |
 | `INCLUDE_DOWNLOADED_IN_REPORT` | `bool` | `False` | 为 `True` 时，即使影片的所有种子分类已下载（标记为 `[DOWNLOADED PREVIOUSLY]`），仍将其包含在报告中。为 `False` 时，跳过已全部下载的影片。 |
-| `ENABLE_REDOWNLOAD` | `bool` | `False` | 启用洗版模式。启用后，爬虫会检查同分类种子是否显著大于之前下载的版本，并触发重新下载。 |
+| `ENABLE_REDOWNLOAD` | `bool` | `False` | 启用洗版模式。启用后，爬虫会检查同分类种子是否显著大于之前下载的版本，并触发重新下载。普通破解种子遇到 LTX 版本时也会升级，不比较体积。 |
 | `REDOWNLOAD_SIZE_THRESHOLD` | `float` | `0.30` | 洗版的大小增长阈值。`0.30` 表示新种子必须至少比现有种子大 30% 才能触发洗版。仅在 `ENABLE_REDOWNLOAD = True` 时生效。 |
 
 ---
@@ -423,9 +451,10 @@ ADR-026 新增了一个只读运维诊断助手，用于失败的 ingestion run 
 PikPak 云下载桥接的配置。桥接从 qBittorrent 读取磁力链接并将其作为离线下载提交到 PikPak。
 
 只有在 PikPak 报告离线任务完成后，才会从 qBittorrent 删除该种子（及其文件）。每个被接受的任务都会先在
-`PikpakHistory` 中记录为 `submitted`（含任务 id），然后才会在 qBittorrent 中暂停或删除任何内容。任务完成前种子保持暂停；之后每次桥接运行都会重新检查——完成 → 从 qBittorrent 删除并标记
-`success`，失败 → 恢复种子并标记 `failed`。提交后 7 天仍未完成的任务按失败处理（恢复种子），且该种子不会再次提交到 PikPak，而是留在 qBittorrent 中。例外：若超期是在 PikPak 任务列表无法读取时记录的，或记录的任务 phase 为空，下次运行仍会再提交（并暂停）一次。重新添加同一种子不会改变这一点。要重试，请为该 hash 追加一条更新的 `PikpakHistory` 行（例如 `TransferStatus` 为 `failed`、`ErrorMessage` 为 `manual retry`）；若改为删除超期行，较早的 `submitted` 行会重新生效，只会再次超期。
-任何提交失败也会恢复种子，因此不会有种子在没有待处理 PikPak 任务的情况下一直暂停。
+`PikpakHistory` 中记录为 `submitted`（含任务 id），然后才会在 qBittorrent 中暂停或删除任何内容。任务完成前种子保持暂停。桥接会在最后一次提交 30 秒后检查一次新任务，其余的由之后每次运行重新检查——完成 → 从 qBittorrent 删除并标记
+`success`，失败 → 恢复种子并标记 `failed`。提交后 7 天仍未完成的任务按失败处理（恢复种子），且该种子不会再次提交到 PikPak，而是留在 qBittorrent 中。例外：若超期是在 PikPak 任务列表无法读取时记录的，或记录的任务 phase 为空，下次运行仍会再提交（并暂停）一次。PikPak 任务以 `File deleted` 失败（文件在 PikPak 里被删除）的种子同样不会再次提交，而是留在 qBittorrent 中。重新添加同一种子不会改变这一点。要重试，请为该 hash 追加一条更新的 `PikpakHistory` 行（例如 `TransferStatus` 为 `failed`、`ErrorMessage` 为 `manual retry`）；若改为删除该 `failed` 行，较早的 `submitted` 行会重新生效，只会以同样的方式再次失败。
+以 `Task connection timeout` 失败的种子也不会再次提交，而是由另一个种子[替换](../developer/history-system.md#死种替换)（仅数据库模式）。任何提交失败也会恢复种子，因此不会有种子在没有待处理 PikPak 任务的情况下一直暂停。
+如果某个 `submitted` 任务在所有 qBittorrent 实例上都已没有副本，且 PikPak 报告该任务已完成，会直接标记为 `success`；PikPak 未确认完成的保持 `submitted`。此处只更新数据库，不更新 CSV 历史。
 
 qBittorrent 副本删除后，该种子的 `AcquisitionOutcome` 行变为 `offloaded`（不是 `completed`）。
 只存在于 PikPak 的副本不会放行待执行的 dedup 清理：只有替代副本出现在 rclone 库存中（并在远端确认）后，
@@ -443,6 +472,23 @@ qBittorrent 副本删除后，该种子的 `AcquisitionOutcome` 行变为 `offlo
 | `PIKPAK_LOG_FILE` | `str` | `'logs/pikpak_bridge.log'` | PikPak 桥接操作的日志文件路径。 |
 | `PIKPAK_REQUEST_DELAY` | `int` | `2` | PikPak 离线下载请求之间的延迟（秒），以避免触发频率限制。 |
 | `PIKPAK_ROOT_FOLDER` | `str` | `'/Javdb_AutoSpider'` | PikPak 离线下载的根文件夹。种子存储在 `{PIKPAK_ROOT_FOLDER}/{qB category}` 下，例如 qBittorrent 分类为 "Ad Hoc" 的种子存放在 `/Javdb_AutoSpider/Ad Hoc`。缺失的文件夹会自动创建。可在运行时通过 `--root-folder` 或 GitHub Variable `PIKPAK_ROOT_FOLDER` 覆盖。 |
+| `LTX_ED2K_ENABLED` | `bool` | `False` | 把 JavDB 上只有 `ed2k://` 链接的 LTX 资源排入队列，供 [`apps.cli.pikpak.ltx_ed2k`](../developer/cli-reference.md#ltx-ed2k-链接) 提交。只对登录 JavDB 状态下抓取的详情页有效。 |
+
+### aMule
+
+通过 amuleapi（aMule 3.1 起自带的 REST 服务）把 `ed2k://` 链接交给 aMule。
+由 [`apps.cli.amule.*`](../developer/cli-reference.md#amule) 使用；[LTX ed2k 链接](../developer/cli-reference.md#ltx-ed2k-链接) 也会先交给它，再考虑 PikPak。
+
+| 变量 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `AMULE_API_URL` | `str` | `''` | amuleapi 的地址，例如 `https://amule.example.com`。末尾的 `/api/v1` 可写可不写。必须是 `https://`，只有 localhost 可用 `http://`。 |
+| `AMULE_API_PASSWORD` | `str` | `''` | amuleapi 的**管理员**密码，不是外部连接（EC）密码。 |
+
+- 请使用 aMule 3.2.0 或更高版本：它修复了远程控制端口的安全问题。
+- amuleapi 没有 TLS。请让它只监听 localhost，并在前面放 HTTPS 反向代理或隧道。
+- 不要把外部连接端口（4712）或 amuleweb（4711）暴露到公网。
+- 如果想把这些下载放进单独的目录，请在 aMule 中新建名称完全为 `JavDB LTX` 的分类并设置目录，新链接会放入该分类。没有该分类时，进入默认分类。
+- 提交记录写入 `PikpakHistory`，状态为 `amule_submitted`、`amule_success` 或 `amule_failed`，因此 PikPak 队列页面也会列出它们。
 
 ---
 
@@ -473,7 +519,7 @@ Google Drive 库存扫描和重复文件清理的设置。
 
 | 变量 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `QB_FILE_FILTER_MIN_SIZE_MB` | `int` | `100` | 最小文件大小（MB）。小于此阈值的文件将被设为"不下载"优先级。 |
+| `QB_FILE_FILTER_MIN_SIZE_MB` | `int` | `100` | 最小文件大小（MB）。小于此阈值的文件将被设为"不下载"优先级，外置字幕文件除外。 |
 | `QB_FILE_FILTER_LOG_FILE` | `str` | `'logs/qb_file_filter.log'` | 文件过滤器脚本的日志文件路径。 |
 
 ### 种子质量证据 (ADR-024)
@@ -637,7 +683,7 @@ override store > default`）或 API 配置响应的脱敏策略。
 | `LOG_LEVEL` | `str` | `'INFO'` | 当设为环境变量时，覆盖 `config.py` 中的 `LOG_LEVEL`。 |
 | `LOG_STYLE` | `str` | `'compact'` | 日志输出格式。`'compact'` —— 简洁单行。`'plain'` —— 标准格式。`'verbose'` —— 完整四字段格式。 |
 | `LOG_GITHUB_GROUPS` | `str` | `'auto'` | GitHub Actions 日志分组。`'on'` —— 始终输出 `::group::` 标记。`'off'` —— 从不。`'auto'` —— 自动检测 CI 环境。 |
-| `VAR_MOVIE_SLEEP` | `str` | *（无）* | 覆盖自适应休眠范围，格式为 `"min,max"`（秒），例如 CI 中使用 `"0,0"`。 |
+| `VAR_MOVIE_SLEEP` | `str` | *（无）* | 覆盖休眠范围，格式为 `"min,max"`（秒）。见[休眠调优](#休眠调优)。 |
 
 ### 16.3 Docker 专用 `.env`（`docker/.env.example`）
 

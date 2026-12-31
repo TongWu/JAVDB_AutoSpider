@@ -687,6 +687,39 @@ class TestExtractDedupStatistics:
         assert len(stats['deleted_items']) == 1
         assert 'IPZZ-414' in stats['deleted_items'][0]
 
+    def test_extract_dedup_statistics_lists_items_detected_before_executor(self, temp_dir, monkeypatch):
+        """The spider detects records before the executor starts, some of them nights earlier."""
+        import javdb.infra.config as config_helper
+
+        monkeypatch.setattr(config_helper, 'use_sqlite', lambda: False)
+
+        log_path = os.path.join(temp_dir, 'rclone_dedup.log')
+        with open(log_path, 'w', encoding='utf-8') as f:
+            f.write(
+                "2026-12-30 20:50:00,000 - Rclone - INFO - RCLONE DEDUP EXECUTOR\n"
+                "2026-12-30 20:55:00,000 - Rclone - INFO - DEDUP EXECUTOR COMPLETE\n"
+                "2026-12-30 20:55:00,000 - Rclone - INFO - Pending rows: 3, unique paths: 2\n"
+                "2026-12-30 20:55:00,000 - Rclone - INFO - Purged: 2, failed: 0, skipped (empty path or held): 1\n"
+            )
+        monkeypatch.setattr(email_notification, 'DEDUP_LOG_FILE', log_path)
+
+        csv_path = os.path.join(temp_dir, 'dedup_history.csv')
+        with open(csv_path, 'w', encoding='utf-8') as f:
+            f.write(
+                'video_code,existing_sensor,existing_subtitle,deletion_reason,'
+                'detect_datetime,is_deleted,delete_datetime\n'
+                'TONIGHT-1,有码,无字,Subtitle upgrade,2026-12-30 20:10:00,True,2026-12-30 20:51:00\n'
+                'HELD-2,有码,无字,Re-download upgrade (x),2026-12-28 20:10:00,True,2026-12-30 20:52:00\n'
+                'PENDING-3,有码,无字,Re-download upgrade (x),2026-11-22 20:06:59,False,\n'
+                'OLD-4,有码,无字,Re-download upgrade (x),2026-12-28 20:10:00,True,2026-12-28 20:51:00\n'
+            )
+
+        stats = extract_dedup_statistics(csv_path)
+
+        assert [i.split(' [有码')[0].split()[-1] for i in stats['deleted_items']] == ['TONIGHT-1', 'HELD-2']
+        assert (stats['detected'], stats['deleted'], stats['failed']) == (3, 2, 0)
+        assert (stats['redownload_detected'], stats['redownload_deleted']) == (2, 1)
+
     def test_extract_dedup_statistics_tracks_redownload_upgrades(self, temp_dir, monkeypatch):
         import javdb.infra.config as config_helper
 

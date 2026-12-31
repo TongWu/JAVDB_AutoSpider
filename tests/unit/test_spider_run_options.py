@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from javdb.spider.app.options import SpiderRunOptions, spider_options_from_args
 
 
@@ -183,3 +185,16 @@ def test_spider_options_from_args_preserves_enable_redownload_true():
     options = spider_options_from_args(args)
 
     assert options.enable_redownload is True
+
+
+def test_replace_dead_torrents_flag_reaches_the_options(monkeypatch):
+    from javdb.spider.app.cli import parse_arguments
+
+    monkeypatch.setattr("sys.argv", ["spider"])
+    assert spider_options_from_args(parse_arguments()).replace_dead_torrents is False
+    monkeypatch.setattr("sys.argv", ["spider", "--replace-dead-torrents"])
+    assert spider_options_from_args(parse_arguments()).replace_dead_torrents is True
+    # The replacements are fetched in phase 1.
+    monkeypatch.setattr("sys.argv", ["spider", "--replace-dead-torrents", "--phase", "2"])
+    with pytest.raises(SystemExit):
+        parse_arguments()

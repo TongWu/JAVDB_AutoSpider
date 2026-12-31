@@ -15,6 +15,8 @@ from javdb.spider.fetch.fetch_engine import (
     EngineTask,
     ParallelFetchBackend,
 )
+from javdb.spider.runtime.config import SHARE_LOGIN_SESSION
+
 logger = get_logger(__name__)
 
 
@@ -70,6 +72,7 @@ def build_parallel_detail_backend(
     return ParallelFetchBackend.simple(
         parse_fn=_spider_parse_fn,
         use_cookie=use_cookie,
+        share_login_session=SHARE_LOGIN_SESSION,
         runtime_state=FetchRuntimeState(
             use_proxy=use_proxy,
             use_cf_bypass=use_cf_bypass,

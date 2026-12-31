@@ -2,6 +2,7 @@
 
 **状态**: 已完成 2026-05-16 —— runner `/register` payload 已上传 `proxy_pool`；worker 侧 RunnerRegistry DO 已上线 `proxies_seen` 表 + 处理器（`/do/proxies_seen`、`/proxies_seen`）。
 **日期**: 2026-05-16
+**部分被取代**：[ADR-065](../ADR-065-Coordinator-Proxy-Roster/ADR-065-coordinator-proxy-roster.zh.md) —— Worker 现在会在单独的名册中加密保存代理 URL。Runner 仍然只上报名称。
 **决策者**: Proxy Coordinator Dashboard 改造
 **关联实现计划 (Related Implementation Plans)**: [IMP-ADR004-01](IMP-ADR004-01-dashboard-phase1-proxy-pool-upload.md)（Phase 1 —— runner 端上传，2026-05-16 完成）、[IMP-ADR003-01](../ADR-003-Metrics-Pipeline/IMP-ADR003-01-dashboard-phase2-worker-backend.md)（worker 后端持久化——schema 已上线）
 

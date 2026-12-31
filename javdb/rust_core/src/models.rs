@@ -286,6 +286,9 @@ pub struct MovieDetail {
     pub no_actor_listing: bool,
     #[pyo3(get, set)]
     pub magnets: Vec<MagnetInfo>,
+    #[serde(default)]
+    #[pyo3(get, set)]
+    pub ed2k_links: Vec<MagnetInfo>,
     #[pyo3(get, set)]
     pub review_count: i32,
     #[pyo3(get, set)]
@@ -317,6 +320,7 @@ impl Default for MovieDetail {
             actors: Vec::new(),
             no_actor_listing: false,
             magnets: Vec::new(),
+            ed2k_links: Vec::new(),
             review_count: 0,
             want_count: 0,
             watched_count: 0,
@@ -405,6 +409,13 @@ impl MovieDetail {
             .map(|m| m.to_dict(py))
             .collect::<Result<_, _>>()?;
         dict.set_item("magnets", magnet_dicts)?;
+
+        let ed2k_dicts: Vec<_> = self
+            .ed2k_links
+            .iter()
+            .map(|m| m.to_dict(py))
+            .collect::<Result<_, _>>()?;
+        dict.set_item("ed2k_links", ed2k_dicts)?;
 
         dict.set_item("review_count", self.review_count)?;
         dict.set_item("want_count", self.want_count)?;

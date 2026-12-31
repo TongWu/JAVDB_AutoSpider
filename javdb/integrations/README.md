@@ -12,6 +12,7 @@ External-service integrations split by tool: qBittorrent (downloader), PikPak (c
 
 - `qb/` — qBittorrent Web API client, uploader, file filter, and connection config.
 - `pikpak/` — PikPak cloud transfer bridge for old torrents.
+- `amule/` — aMule REST client; sends ed2k links and reads their state (ADR-064).
 - `rclone/` — Rclone remote scan, dedup, and execution helpers.
 - `notify/` — Pipeline email notification builder + sender.
 

@@ -301,6 +301,15 @@ class TestGetConfigMap:
         assert entry[4] == 'PROXY CONFIGURATION'
         assert entry[1] == 'LOGIN_PROXY_NAME'
 
+    def test_share_login_session_defaults_on_and_can_be_switched_off(self, monkeypatch):
+        entry = next(item for item in get_config_map() if item[0] == 'SHARE_LOGIN_SESSION')
+        _, env_name, reader, default, _ = entry
+        monkeypatch.delenv('VAR_SHARE_LOGIN_SESSION', raising=False)
+        monkeypatch.delenv('SHARE_LOGIN_SESSION', raising=False)
+        assert reader(env_name, default) is True
+        monkeypatch.setenv('VAR_SHARE_LOGIN_SESSION', 'False')
+        assert reader(env_name, default) is False
+
     def test_contains_movie_claim_enabled(self):
         """Should expose MOVIE_CLAIM_ENABLED for generated config.py."""
         config_map = get_config_map()

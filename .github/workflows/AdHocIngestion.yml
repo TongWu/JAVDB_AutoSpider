@@ -86,6 +86,15 @@ on:
         required: false
         default: ''
         type: string
+      qb_target:
+        description: 'qBittorrent instance: auto (顶级 → primary, otherwise adhoc if configured), primary, or adhoc'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - 'auto'
+          - 'primary'
+          - 'adhoc'
       enable_rclone_filter:
         description: 'Enable rclone inventory filter (skip entries already in rclone inventory with 中字)'
         required: false
@@ -216,18 +225,38 @@ jobs:
           echo "Current branch: $CURRENT_BRANCH"
           echo "branch=$CURRENT_BRANCH" >> $GITHUB_OUTPUT
 
+      # The credential expressions below fall back to the other instance when a
+      # secret is empty; an explicit choice must fail instead of misrouting.
+      - name: Validate qBittorrent target
+        env:
+          QB_TARGET: ${{ inputs.qb_target }}
+          HAS_PRIMARY: ${{ secrets.QB_URL != '' && secrets.QB_USERNAME != '' && secrets.QB_PASSWORD != '' }}
+          HAS_ADHOC: ${{ secrets.QB_URL_ADHOC != '' }}
+        run: |
+          if [ "$QB_TARGET" = "primary" ] && [ "$HAS_PRIMARY" != "true" ]; then
+            echo "::error::qb_target=primary requires the QB_URL, QB_USERNAME and QB_PASSWORD secrets."
+            exit 1
+          fi
+          if [ "$QB_TARGET" = "adhoc" ] && [ "$HAS_ADHOC" != "true" ]; then
+            echo "::error::qb_target=adhoc requires the QB_URL_ADHOC secret."
+            exit 1
+          fi
+
       # No setup-python-env here on purpose — see DailyIngestion.yml for the
       # rationale. config_generator is stdlib-only, so the system python3 is
       # enough; the venv + requirements + Rust wheel cost 93s on the fleet for
       # a step that runs in 0s and primed no cache for run-pipeline (different
       # machine, arch-scoped cache keys).
       - name: Generate config.py from GitHub Variables and Secrets
+        # Also keeps the proxy masks of a paused run from hiding the `paused` output.
+        if: steps.pause_gate.outputs.paused != 'true'
         env:
           # ============ SECRETS (sensitive: passwords, tokens, IPs) ============
-          # Use Daily/default qB credentials for the "顶级" category; otherwise
-          # prefer dedicated adhoc qB credentials when set.
-          VAR_QB_URL: ${{ inputs.qb_category == '顶级' && secrets.QB_URL || secrets.QB_URL_ADHOC || secrets.QB_URL }}
-          VAR_QB_PASSWORD: ${{ inputs.qb_category == '顶级' && secrets.QB_PASSWORD || secrets.QB_PASSWORD_ADHOC || secrets.QB_PASSWORD }}
+          # qb_target picks the qB instance. 'auto' uses Daily/default qB
+          # credentials for the "顶级" category; otherwise prefers dedicated
+          # adhoc qB credentials when set.
+          VAR_QB_URL: ${{ (inputs.qb_target == 'primary' || (inputs.qb_target != 'adhoc' && inputs.qb_category == '顶级')) && secrets.QB_URL || secrets.QB_URL_ADHOC || secrets.QB_URL }}
+          VAR_QB_PASSWORD: ${{ (inputs.qb_target == 'primary' || (inputs.qb_target != 'adhoc' && inputs.qb_category == '顶级')) && secrets.QB_PASSWORD || secrets.QB_PASSWORD_ADHOC || secrets.QB_PASSWORD }}
           VAR_SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           VAR_PROXY_POOL_JSON: ${{ secrets.PROXY_POOL_JSON }}
           VAR_JAVDB_PASSWORD: ${{ secrets.JAVDB_PASSWORD }}
@@ -236,7 +265,7 @@ jobs:
           # ============ VARIABLES (non-sensitive) ============
           VAR_GIT_REPO_URL: ${{ vars.GIT_REPO_URL }}
           VAR_GIT_BRANCH: ${{ vars.GIT_BRANCH }}
-          VAR_QB_USERNAME: ${{ inputs.qb_category == '顶级' && secrets.QB_USERNAME || secrets.QB_USERNAME_ADHOC || secrets.QB_USERNAME }}
+          VAR_QB_USERNAME: ${{ (inputs.qb_target == 'primary' || (inputs.qb_target != 'adhoc' && inputs.qb_category == '顶级')) && secrets.QB_USERNAME || secrets.QB_USERNAME_ADHOC || secrets.QB_USERNAME }}
           VAR_TORRENT_CATEGORY: ${{ vars.TORRENT_CATEGORY }}
           VAR_TORRENT_CATEGORY_ADHOC: ${{ vars.TORRENT_CATEGORY_ADHOC }}
           VAR_TORRENT_SAVE_PATH: ${{ vars.TORRENT_SAVE_PATH }}
@@ -261,6 +290,7 @@ jobs:
           VAR_PROXY_QBITTORRENT_ENABLED: ${{ (inputs.proxy_qbittorrent || inputs.proxy_uploader) && 'true' || 'false' }}
           VAR_PROXY_PIKPAK_ENABLED: ${{ inputs.proxy_pikpak && 'true' || 'false' }}
           VAR_LOGIN_PROXY_NAME: ${{ vars.LOGIN_PROXY_NAME || '' }}
+          VAR_SHARE_LOGIN_SESSION: ${{ vars.SHARE_LOGIN_SESSION || 'True' }}
           VAR_CF_BYPASS_SERVICE_PORT: ${{ vars.CF_BYPASS_SERVICE_PORT || '8000' }}
           VAR_CF_BYPASS_ENABLED: ${{ vars.CF_BYPASS_ENABLED || 'True' }}
           # BFR-024: every proxy's bypass service binds to loopback only
@@ -316,13 +346,14 @@ jobs:
           # drift detection and cohort summaries see this run.  Default
           # 'false' preserves single-runner behaviour.
           VAR_RUNNER_REGISTRY_ENABLED: ${{ vars.RUNNER_REGISTRY_ENABLED || 'false' }}
-        run: python3 -m apps.cli.ops.config_generator --github-actions
+        run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool required
 
       # (No "pull latest changes" step: this job's workspace is discarded when
       # it ends — only config.py.enc leaves, and it is already rendered above.
       # run-pipeline does its own pull.)
 
       - name: Encrypt config for artifact
+        if: steps.pause_gate.outputs.paused != 'true'
         env:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
@@ -342,6 +373,7 @@ jobs:
           echo "✓ Config encrypted successfully"
 
       - name: Upload encrypted config artifact
+        if: steps.pause_gate.outputs.paused != 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: config-encrypted
@@ -916,6 +948,14 @@ jobs:
           if [ -n "$DEDUP_CSV_PATH" ] && [ -f "$DEDUP_CSV_PATH" ]; then
             FILES_TO_ARCHIVE="$FILES_TO_ARCHIVE $DEDUP_CSV_PATH"
             echo "Including: $DEDUP_CSV_PATH"
+          fi
+          # Ship the dedup history only when this run's executor rewrote it:
+          # email and commit-results start from a fresh checkout, and an
+          # unchanged copy could overwrite a newer one on the branch.
+          DEDUP_HISTORY="$REPORTS_DIR/dedup_history.csv"
+          if [ -f "$DEDUP_HISTORY" ] && [ -n "$(git status --porcelain --ignored -- "$DEDUP_HISTORY")" ]; then
+            FILES_TO_ARCHIVE="$FILES_TO_ARCHIVE $DEDUP_HISTORY"
+            echo "Including: $DEDUP_HISTORY"
           fi
           
           if [ -n "$FILES_TO_ARCHIVE" ]; then

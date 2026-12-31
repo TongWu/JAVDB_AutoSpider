@@ -1,5 +1,13 @@
+use once_cell::sync::Lazy;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use regex::Regex;
+
+static LTX_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)(?:^|[^a-z])ltx(?:[^a-z]|$)").unwrap());
+/// The leading digit (end of the video code) keeps titles like "Faith.Restored" out.
+static RESTORED_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)[0-9](?:[._-]restored|-uncensored)|\[无码破解\]").unwrap());
 
 #[derive(Clone)]
 pub struct MagnetInput {
@@ -33,7 +41,9 @@ fn parse_size(size_str: &str) -> f64 {
         return 0.0;
     }
     let upper = size_str.to_uppercase();
-    if let Some(rest) = upper.strip_suffix("GB") {
+    if let Some(rest) = upper.strip_suffix("TB") {
+        rest.trim().parse::<f64>().unwrap_or(0.0) * 1024.0 * 1024.0 * 1024.0 * 1024.0
+    } else if let Some(rest) = upper.strip_suffix("GB") {
         rest.trim().parse::<f64>().unwrap_or(0.0) * 1024.0 * 1024.0 * 1024.0
     } else if let Some(rest) = upper.strip_suffix("MB") {
         rest.trim().parse::<f64>().unwrap_or(0.0) * 1024.0 * 1024.0
@@ -45,10 +55,10 @@ fn parse_size(size_str: &str) -> f64 {
 }
 
 /// Mirrors Python `infer_resolution`: tags and file name are read independently
-/// and the higher value wins, so a generic 高清 tag cannot mask "4K" in the name.
+/// and the higher value wins, so a generic 高清 / HD tag cannot mask "4K" in the name.
 fn infer_resolution(name: &str, tags: &[String]) -> u32 {
     let tag_text = tags.join(" ");
-    let from_tags = [("8K", 7680), ("4K", 3840), ("2K", 2560), ("高清", 1080)]
+    let from_tags = [("8K", 7680), ("4K", 3840), ("2K", 2560), ("高清", 1080), ("HD", 1080)]
         .iter()
         .find(|(needle, _)| tag_text.contains(needle))
         .map_or(0, |(_, res)| *res);
@@ -60,12 +70,15 @@ fn infer_resolution(name: &str, tags: &[String]) -> u32 {
     from_tags.max(from_name)
 }
 
-/// Best-quality-first (sorted descending): resolution, then size, then the
-/// newest upload date as the final tie-break. Mirrors Python `_sort_key`.
-fn sort_key(m: &MagnetInput) -> (u32, i64, String) {
+/// Best-quality-first (sorted descending): LTX first, then resolution, then
+/// size, then the newest upload date as the final tie-break. An LTX row without
+/// a size gets no preference. Mirrors Python `_sort_key`.
+fn sort_key(m: &MagnetInput) -> (bool, u32, i64, String) {
+    let size = parse_size(&m.size) as i64;
     (
+        size > 0 && LTX_RE.is_match(&m.name),
         infer_resolution(&m.name, &m.tags),
-        parse_size(&m.size) as i64,
+        size,
         m.timestamp.clone(),
     )
 }
@@ -79,20 +92,27 @@ fn has_subtitle_tag(tags: &[String]) -> bool {
         .any(|t| t.contains("字幕") || t.contains("Subtitle"))
 }
 
-fn is_hacked_subtitle(name: &str) -> bool {
+/// LTX (AI-regenerated) / restored / [无码破解] names: hacked, but without a -U/-UC marker.
+fn is_restored_name(name: &str) -> bool {
+    LTX_RE.is_match(name) || RESTORED_RE.is_match(name)
+}
+
+fn is_hacked_subtitle(m: &MagnetInput) -> bool {
+    let name = &m.name;
     name.contains("-UC")
         || name.contains("-CU")
         || name.contains("-C.无码破解")
         || name.contains("-U-C")
         || name.contains("-C-U")
+        // No -UC style marker to read, so the subtitle tag decides.
+        || (is_restored_name(name) && has_subtitle_tag(&m.tags))
 }
 
-fn is_hacked_no_subtitle(name: &str) -> bool {
-    name.contains("-U") || name.contains(".无码破解")
-}
-
-fn is_hacked(name: &str) -> bool {
-    is_hacked_subtitle(name) || is_hacked_no_subtitle(name)
+fn is_hacked(m: &MagnetInput) -> bool {
+    is_hacked_subtitle(m)
+        || m.name.contains("-U")
+        || m.name.contains(".无码破解")
+        || is_restored_name(&m.name)
 }
 
 fn best_from(magnets: &mut Vec<MagnetInput>) -> Option<MagnetInput> {
@@ -113,16 +133,16 @@ fn pick_magnets(magnets: &[MagnetInput]) -> [Option<MagnetInput>; 4] {
     // e.g. "ABC-123-UC.torrent" with a 字幕 tag lands in both buckets.
     let mut subtitle: Vec<MagnetInput> = magnets
         .iter()
-        .filter(|m| has_subtitle_tag(&m.tags) && !is_hacked(&m.name))
+        .filter(|m| has_subtitle_tag(&m.tags) && !is_hacked(m))
         .cloned()
         .collect();
 
     let mut hacked_sub: Vec<MagnetInput> = Vec::new();
     let mut hacked_nosub: Vec<MagnetInput> = Vec::new();
     for m in magnets {
-        if is_hacked_subtitle(&m.name) {
+        if is_hacked_subtitle(m) {
             hacked_sub.push(m.clone());
-        } else if is_hacked_no_subtitle(&m.name) {
+        } else if is_hacked(m) {
             hacked_nosub.push(m.clone());
         }
     }
@@ -137,7 +157,7 @@ fn pick_magnets(magnets: &[MagnetInput]) -> [Option<MagnetInput>; 4] {
     // no_subtitle (resolution in sort_key ranks 4K first)
     let mut no_sub: Vec<MagnetInput> = magnets
         .iter()
-        .filter(|m| !has_subtitle_tag(&m.tags) && !is_hacked(&m.name))
+        .filter(|m| !has_subtitle_tag(&m.tags) && !is_hacked(m))
         .cloned()
         .collect();
 

@@ -45,12 +45,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Union
-from urllib.parse import urlparse
 
 from javdb.infra.logging import get_logger
 from javdb.proxy.coordinator.login_state_client import LoginStateUnavailable
 from javdb.proxy.policy import (
-    normalize_proxy_id as _normalize_proxy_id,
+    stable_proxy_id as _stable_proxy_id,
 )
 from javdb.proxy.ban_manager import get_ban_manager
 from javdb.proxy.pool import create_proxy_pool_from_config
@@ -66,10 +65,8 @@ from javdb.spider.runtime.sleep import (
     ensure_sleep_runtime,
     MovieSleepManager,
     movie_sleep_mgr as _global_sleep_mgr,
-    PenaltyTracker,
     TripleWindowThrottle,
-    penalty_tracker as _shared_penalty_tracker,
-    _interpolate_multiplier,
+    proxy_record,
 )
 from javdb.spider.runtime.config import (
     BASE_URL,
@@ -116,10 +113,20 @@ _STARTUP_JITTER_BASE = (0.5, 2.0)
 _STARTUP_JITTER_PER_WORKER = (1.5, 3.0)
 _REQUEUE_BACKOFF_FACTOR = 0.3
 _REQUEUE_BACKOFF_CAP = 2.0
+_PACE_LOG_SEC = 600.0
+_PACE_LOG_MIN_PAGES = 10  # fewer pages say nothing about the pace
 
 # Emitted when :meth:`ParallelFetchBackend.results` drains tasks left in queue
 # after every worker thread has stopped (e.g. per-worker task cap).
 PER_WORKER_TASK_CAP_ERROR = "per_worker_task_cap"
+
+# The site answered 404. The wording maps to ``not_found`` in the detail
+# runner's failure report.
+PAGE_MISSING_ERROR = "page not found (404)"
+
+
+def _page_missing(handler: Any) -> bool:
+    return getattr(handler, 'last_page_missing', False) is True
 
 
 def _deduct_proxy_login_budget_for_runtime(
@@ -173,15 +180,6 @@ def _sleep_defaults(runtime=None):
     sleep_ctx = _sleep_runtime(runtime)
     mgr = sleep_ctx.movie_sleep_mgr if sleep_ctx is not None else _global_sleep_mgr
     return mgr.base_min, mgr.base_max
-
-
-def _shared_penalty_for_runtime(runtime=None):
-    sleep_ctx = _sleep_runtime(runtime)
-    return (
-        sleep_ctx.penalty_tracker
-        if sleep_ctx is not None
-        else _shared_penalty_tracker
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +442,7 @@ class WorkerContext:
                     raise LoginRequired()
                 self._last_used_cf = True
                 return html
-            if self.is_expired:
+            if self.is_expired or _page_missing(worker._handler):
                 return None
             # Direct still runs as the fallback, and doubles as the probe
             # that clears site_challenge_active once the wall comes down.
@@ -464,6 +462,9 @@ class WorkerContext:
             worker._mark_site_recovered()
             self._last_used_cf = False
             return html
+
+        if _page_missing(worker._handler):
+            return None
 
         # Skip expensive CF bypass when queue pressure is low, UNLESS
         # this task has already exhausted most proxies via direct path
@@ -506,46 +507,6 @@ class WorkerContext:
 
 
 # ---------------------------------------------------------------------------
-# Coordinator addressing
-# ---------------------------------------------------------------------------
-
-
-def _stable_proxy_id(proxy_config: dict, worker_id: int) -> str:
-    """Derive a stable identifier for the cross-instance proxy coordinator.
-
-    Different GH Actions runners (and successive runs on the same runner)
-    must hash to the same Durable Object for a given physical proxy,
-    otherwise the per-proxy mutex silently splits and we lose the global
-    rate-limit guarantee. Resolution order:
-
-    1. ``proxy_config['name']`` — explicitly configured identity wins.
-    2. ``proxy-<sha1(host:port)[:16]>`` via the coordinator client's shared
-       normalisation rule.
-    3. ``Proxy-{worker_id}`` — last-resort label. Unstable across runs
-       because ``worker_id`` is just an enumeration index, but at least
-       keeps the spider running when neither name nor URL is configured.
-
-    The ordinal label remains in :attr:`_EngineWorker.proxy_name` for
-    human-readable logs / ban manager / thread name; coordination uses
-    only the value returned here.
-    """
-    name = proxy_config.get('name')
-    if isinstance(name, str) and name.strip():
-        return name.strip()[:256]
-    url = proxy_config.get('https') or proxy_config.get('http')
-    if isinstance(url, str) and url.strip():
-        parsed = urlparse(url.strip())
-        try:
-            port = parsed.port
-        except ValueError:
-            port = None
-        if parsed.hostname and port is not None:
-            fallback_seed = f"{parsed.hostname.lower()}:{port}"
-            return _normalize_proxy_id(None, fallback_seed=fallback_seed)
-    return f"Proxy-{worker_id}"
-
-
-# ---------------------------------------------------------------------------
 # _EngineWorker — internal worker thread (not part of public API)
 # ---------------------------------------------------------------------------
 
@@ -576,7 +537,6 @@ class _EngineWorker(threading.Thread):
         coordinator: LoginCoordinator,
         sleep_min: float,
         sleep_max: float,
-        penalty_tracker: PenaltyTracker,
         banned_proxies: set,
         capped_proxies: set,
         drain_lock: threading.Lock,
@@ -588,7 +548,9 @@ class _EngineWorker(threading.Thread):
         in_flight_lock: Optional[threading.Lock] = None,
         completed_entries: Optional[set] = None,
         completed_lock: Optional[threading.Lock] = None,
+        missing_entries: Optional[set] = None,
         runtime=None,
+        share_login_session: bool = False,
     ):
         super().__init__(
             daemon=True,
@@ -597,7 +559,10 @@ class _EngineWorker(threading.Thread):
         self.worker_id = worker_id
         self._per_worker_task_limit = max(0, int(per_worker_task_limit))
         self._per_worker_completed = 0
-        self._consecutive_none_count = 0
+        # ``entry_index`` of every task this proxy returned None for since its
+        # last success. An entry counts toward the soft-ban only once another
+        # proxy has fetched it; see _none_count_against_proxy (BFR-055).
+        self._none_entries: set = set()
         self._none_ban_threshold = 2
         # Tasks this worker has led with the bypass tier because a site-wide
         # challenge is live. Drives the periodic direct probe below.
@@ -611,11 +576,13 @@ class _EngineWorker(threading.Thread):
         # _stable_proxy_id() so DO routing stays consistent across runs.
         self.proxy_name: str = proxy_config.get('name', f'Proxy-{worker_id}')
         self._coordinator_proxy_id: str = _stable_proxy_id(proxy_config, worker_id)
+        self._record = proxy_record(self._coordinator_proxy_id)
         self.task_queue = task_queue
         self.result_queue = result_queue
         self.login_queue = login_queue
         self.total_workers = total_workers
         self.use_cookie = use_cookie
+        self._share_login_session = share_login_session
         self._process_fn = process_fn
         self.all_workers = all_workers
         self._coordinator = coordinator
@@ -631,6 +598,8 @@ class _EngineWorker(threading.Thread):
         self._in_flight_lock = in_flight_lock or threading.Lock()
         self._completed_entries: set = completed_entries if completed_entries is not None else set()
         self._completed_lock = completed_lock or threading.Lock()
+        # Completed entries that ended in a 404: no proxy fetched them.
+        self._missing_entries: set = missing_entries if missing_entries is not None else set()
 
         self._cf_bypass_since: Optional[float] = None
         self._first_request = True
@@ -639,8 +608,8 @@ class _EngineWorker(threading.Thread):
             + worker_id * random.uniform(*_STARTUP_JITTER_PER_WORKER)
         )
 
-        # One PenaltyTracker per engine (passed in): CF/failure events from any
-        # worker must raise the penalty factor for all workers' adaptive sleep.
+        # One PenaltyTracker per proxy: push-back against one egress
+        # IP slows that proxy only, and a client-side fault cannot slow them all.
         # Per-worker TripleWindowThrottle stays isolated (independent proxy IPs).
         # When a cross-instance proxy coordinator is configured, each worker
         # passes its STABLE coordinator id (configured name / hashed URL) as
@@ -649,7 +618,7 @@ class _EngineWorker(threading.Thread):
         # order. Coordinator absence (None) preserves the local-only path.
         self._sleep_mgr = MovieSleepManager(
             sleep_min, sleep_max,
-            penalty_tracker=penalty_tracker,
+            penalty_tracker=self._record.penalty,
             throttle=TripleWindowThrottle(),
             proxy_label=self.proxy_name,
             coordinator=(
@@ -746,11 +715,12 @@ class _EngineWorker(threading.Thread):
                 proxy_mode='single',
                 between_attempt_sleep=self._sleep_mgr.sleep,
             ),
-            penalty_tracker=penalty_tracker,
+            penalty_tracker=self._record.penalty,
             on_cf_event=_cf_event_cb,
             on_request_complete=_request_complete_cb,
             on_site_challenge=_site_challenge_cb,
         )
+        self._handler.first_attempt_failures = self._record.first_attempt_failures
 
     # -- task deadline -------------------------------------------------------
 
@@ -773,9 +743,16 @@ class _EngineWorker(threading.Thread):
     # -- fetch helpers -------------------------------------------------------
 
     def _fetch_html(self, url: str, use_cf: bool) -> Optional[str]:
+        # The bypass service cannot carry a cookie, so only direct requests share it.
+        shared_cookie = None if use_cf else self._shared_session_cookie(url)
         return self._handler.get_page(
             url,
-            use_cookie=self.use_cookie or self._holds_login_session(),
+            use_cookie=(
+                self.use_cookie
+                or self._holds_login_session()
+                or bool(shared_cookie)
+            ),
+            session_cookie=shared_cookie,
             use_proxy=True,
             module_name='spider',
             max_retries=1,
@@ -786,6 +763,24 @@ class _EngineWorker(threading.Thread):
         # The logged-in worker must send its cookie explicitly: one adopted from
         # the DO never passed through this worker's cookie jar (BFR-053).
         return self._coordinator.logged_in_worker_id == self.worker_id
+
+    def _shared_session_cookie(self, url: str) -> Optional[str]:
+        """The logged-in worker's current cookie, or None when there is none to share.
+
+        Read per request, so a re-login reaches every worker. Never stored on this
+        worker: the coordinator writes its handler config when it becomes the owner.
+        """
+        owner_id = self._coordinator.logged_in_worker_id
+        if not self._share_login_session or owner_id == self.worker_id:
+            return None
+        # Detail links come from page HTML and may name another host.
+        if not url.startswith(BASE_URL.rstrip('/') + '/'):
+            return None
+        owner = next((w for w in self.all_workers if w.worker_id == owner_id), None)
+        cookie = owner._handler.config.javdb_session_cookie if owner else None
+        if not cookie or cookie in self._coordinator.unshared_cookies:
+            return None
+        return cookie
 
     def _should_shortcircuit_cf(self) -> bool:
         if self._runtime is not None:
@@ -914,6 +909,36 @@ class _EngineWorker(threading.Thread):
                 return True
         return False
 
+    def _hold_while_paused(self) -> bool:
+        """Wait out ``pause_all`` or ``engine.pause``.  Returns ``True`` if interrupted."""
+        announced = False
+        while (remaining := self._sleep_mgr.pause_remaining()) > 0:
+            if not announced:
+                logger.warning("[%s] Paused for up to %.0fs", self.proxy_name, remaining)
+                announced = True
+            # Short steps, so that `resume` takes effect at once.
+            if self._interruptible_sleep(min(remaining, 5.0)):
+                return True
+        return False
+
+    def _log_pace(self, *, final: bool = False) -> None:
+        """Report the real pace every ``_PACE_LOG_SEC`` of work and at the end."""
+        rec = self._record
+        if rec.pace_pages < _PACE_LOG_MIN_PAGES or (rec.pace_sec < _PACE_LOG_SEC and not final):
+            return
+        logger.info(
+            "[%s] Pace: %d pages, %.1fs per page, penalty %.2f, %.0fs added by "
+            "the coordinator, first attempts failed: %s",
+            self.proxy_name, rec.pace_pages, rec.pace_sec / rec.pace_pages,
+            rec.penalty.get_penalty_factor(), rec.lease_extra_sec,
+            ", ".join(f"{k} x{n}" for k, n in rec.first_attempt_failures.most_common())
+            or "none",
+        )
+        rec.first_attempt_failures.clear()
+        rec.lease_extra_sec = 0.0
+        rec.pace_sec = 0.0
+        rec.pace_pages = 0
+
     # -- task routing --------------------------------------------------------
 
     def _try_speculative_task(self) -> Optional[EngineTask]:
@@ -955,7 +980,7 @@ class _EngineWorker(threading.Thread):
         with self._completed_lock:
             return entry_index in self._completed_entries
 
-    def _mark_entry_completed(self, entry_index: str) -> bool:
+    def _mark_entry_completed(self, entry_index: str, *, missing: bool = False) -> bool:
         """Atomically mark an entry as completed.
 
         Returns ``True`` if this call was the one that set it (i.e. first
@@ -967,7 +992,42 @@ class _EngineWorker(threading.Thread):
             if entry_index in self._completed_entries:
                 return False
             self._completed_entries.add(entry_index)
+            if missing:
+                self._missing_entries.add(entry_index)
             return True
+
+    def _none_count_against_proxy(self) -> int:
+        """Consecutive Nones on URLs that another proxy went on to fetch.
+
+        A None alone cannot tell a bad proxy from a bad URL. A URL that fails
+        everywhere says nothing about this proxy, so it never counts. Nor does
+        one that another proxy got a 404 for.
+        """
+        with self._completed_lock:
+            return len(
+                (self._none_entries & self._completed_entries) - self._missing_entries
+            )
+
+    def _soft_ban_if_due(self) -> Optional[str]:
+        """Register the soft-ban once the threshold is met; return its reason."""
+        none_count = self._none_count_against_proxy()
+        if none_count < self._none_ban_threshold:
+            return None
+        ban_reason = f"{none_count} consecutive None returns"
+        # This is a local soft-ban signal, not a CF wall / JavDB ban-page
+        # signal, so it intentionally flows through the Worker's generic
+        # fallback TTL.
+        get_ban_manager().add_ban(
+            self.proxy_name,
+            self.proxy_config.get("http") or self.proxy_config.get("https"),
+            ban_reason,
+        )
+        logger.warning(
+            "%s Soft-banned after %d consecutive None returns on "
+            "URLs other proxies fetched",
+            self.proxy_name, none_count,
+        )
+        return ban_reason
 
     def _register_in_flight(self, task: EngineTask) -> None:
         if task._speculative or not task.entry_index:
@@ -1106,7 +1166,10 @@ class _EngineWorker(threading.Thread):
     def run(self) -> None:  # noqa: C901 – complexity from speculative paths
         while True:
             task = self._get_next_task()
+            picked_up = time.monotonic()
             if task is None:
+                # The proof may have arrived with the last result.
+                self._soft_ban_if_due()
                 break
 
             if self._stop_event.is_set():
@@ -1114,8 +1177,15 @@ class _EngineWorker(threading.Thread):
                     self.task_queue.put(task)
                 continue
 
-            # Speculative tasks whose entry was already completed are stale.
-            if task._speculative and self._is_entry_completed(task.entry_index):
+            ban_reason = self._soft_ban_if_due()
+            if ban_reason:
+                self._handle_proxy_banned(
+                    task, _requeue=not task._speculative, reason=ban_reason,
+                )
+                break
+
+            # A task whose entry was already completed is stale.
+            if self._is_entry_completed(task.entry_index):
                 continue
 
             if self.proxy_name in task.failed_proxies:
@@ -1136,49 +1206,52 @@ class _EngineWorker(threading.Thread):
                     continue
                 continue
 
-            if self._first_request:
-                logger.debug(
-                    "[%s] Startup jitter: %.1fs",
-                    self.proxy_name, self._startup_jitter,
-                )
-                if self._interruptible_sleep(self._startup_jitter):
-                    if not task._speculative:
-                        self.task_queue.put(task)
-                    continue
-                self._first_request = False
-            else:
-                # Consult the cross-instance proxy coordinator (when
-                # configured) before sleeping.  ``plan_sleep`` returns the
-                # total wait we should observe and a flag indicating
-                # whether the cross-instance throttle was already enforced
-                # — in that case we skip the local TripleWindowThrottle to
-                # avoid double-counting waits.  Fall-open path (no
-                # coordinator, or coordinator unreachable) preserves the
-                # original local sleep + throttle behaviour.
-                sleep_time, used_coordinator = self._sleep_mgr.plan_sleep()
-                if self._interruptible_sleep(sleep_time):
-                    if not task._speculative:
-                        self.task_queue.put(task)
-                    continue
-                if not used_coordinator and self._sleep_mgr._throttle:
-                    self._sleep_mgr._throttle.wait_if_needed()
-
-            if self._stop_event.is_set():
+            self._log_pace()
+            if self._hold_while_paused():
                 if not task._speculative:
                     self.task_queue.put(task)
                 continue
 
-            # Check again before the expensive process_fn call.
-            if task._speculative and self._is_entry_completed(task.entry_index):
+            # Consult the cross-instance proxy coordinator (when configured)
+            # before sleeping.  ``plan_sleep`` returns the total wait we should
+            # observe and a flag indicating whether the cross-instance throttle
+            # was already enforced — in that case we skip the local
+            # TripleWindowThrottle to avoid double-counting waits.  Fall-open
+            # path (no coordinator, or coordinator unreachable) preserves the
+            # original local sleep + throttle behaviour.  The first request
+            # asks too, or a job of many small engines slips past the ceiling.
+            sleep_time, used_coordinator = self._sleep_mgr.plan_sleep(
+                self._startup_jitter if self._first_request else None
+            )
+            if self._interruptible_sleep(sleep_time):
+                if not task._speculative:
+                    self.task_queue.put(task)
+                continue
+            self._first_request = False
+            if not used_coordinator and self._sleep_mgr._throttle:
+                self._sleep_mgr._throttle.wait_if_needed()
+
+            # A pause that started during the wait outlasts the slot waited for:
+            # start over, so that the request gets a new one afterwards.
+            if self._stop_event.is_set() or self._sleep_mgr.pause_remaining() > 0:
+                if not task._speculative:
+                    requeue_front(self.task_queue, task)
                 continue
 
+            # Check again before the expensive process_fn call.
+            if self._is_entry_completed(task.entry_index):
+                continue
+
+            self._record.pace_pages += 1
             self._stamp_deadline(task)
             self._register_in_flight(task)
             ctx = WorkerContext(self, task)
+            self._handler.last_page_missing = False
             try:
                 data = self._process_fn(ctx, task)
                 if data is not None:
-                    self._consecutive_none_count = 0
+                    self._none_entries.clear()
+                    self._handler.reset_cf_bypass_state()
                     # Any success means the pool is still getting through, so
                     # the site-wide-challenge give-up streak starts over.
                     self._reset_site_challenge_requeues()
@@ -1211,6 +1284,15 @@ class _EngineWorker(threading.Thread):
                             self._capped_proxies.add(self.proxy_name)
                         break
                 else:
+                    # JavDB answered 404: final, and no fault of the proxy.
+                    if _page_missing(self._handler):
+                        if self._mark_entry_completed(task.entry_index, missing=True):
+                            self.result_queue.put(EngineResult(
+                                task=task, success=False,
+                                error=PAGE_MISSING_ERROR,
+                                worker_name=self.proxy_name,
+                            ))
+                        continue
                     if task._speculative:
                         # Propagate the failure to the original in-flight task
                         # so _try_speculative_task skips this proxy next time.
@@ -1259,40 +1341,17 @@ class _EngineWorker(threading.Thread):
                         )
                         requeue_front(self.task_queue, task)
                         continue
-                    self._consecutive_none_count += 1
+                    self._none_entries.add(task.entry_index)
                     logger.info(
                         "%s Process returned None, re-queued "
                         "(%d/%d proxies, consecutive_none=%d)",
                         _task_worker_ctx(task.entry_index, self.proxy_name),
                         len(task.failed_proxies), self._active_workers,
-                        self._consecutive_none_count,
+                        len(self._none_entries),
                     )
-                    if self._consecutive_none_count >= self._none_ban_threshold:
-                        ban_reason = (
-                            f"{self._consecutive_none_count} consecutive "
-                            "None returns"
-                        )
-                        # This is a local soft-ban signal, not a CF wall /
-                        # JavDB ban-page signal, so it intentionally flows
-                        # through the Worker's generic fallback TTL.
-                        get_ban_manager().add_ban(
-                            self.proxy_name,
-                            self.proxy_config.get("http")
-                            or self.proxy_config.get("https"),
-                            ban_reason,
-                        )
-                        logger.warning(
-                            "%s Soft-banned after %d consecutive None returns",
-                            self.proxy_name, self._consecutive_none_count,
-                        )
-                        self._handle_proxy_banned(
-                            task,
-                            reason=ban_reason,
-                        )
-                        break
                     requeue_front(self.task_queue, task)
             except LoginRequired:
-                if not task._speculative:
+                if not task._speculative and not self._is_entry_completed(task.entry_index):
                     self._handle_login_required(task)
             except ProxyBannedError:
                 if task._speculative:
@@ -1336,7 +1395,9 @@ class _EngineWorker(threading.Thread):
                     len(task.failed_proxies), self._active_workers,
                 )
             finally:
+                self._record.pace_sec += time.monotonic() - picked_up
                 self._unregister_in_flight(task)
+        self._log_pace(final=True)
 
     def _handle_proxy_banned(
         self,
@@ -1347,14 +1408,14 @@ class _EngineWorker(threading.Thread):
     ) -> None:
         """Handle proxy ban: stop this worker and re-route tasks.
 
-        When active workers remain, dynamically re-calculate and apply
-        volume multipliers for all surviving workers so that the
-        increased per-worker load triggers appropriately higher sleep.
+        The surviving workers keep their pace: a longer queue is no reason to
+        slow a proxy down (ADR-067 D1).
 
         When ``_requeue`` is ``False`` (speculative task), the ban is
-        recorded and volume rebalanced but the task is not re-queued or
-        emitted as a failure result.
+        recorded but the task is not re-queued or emitted as a failure result.
+        The same goes for a task whose entry already has its result.
         """
+        _requeue = _requeue and not self._is_entry_completed(task.entry_index)
         task.failed_proxies.add(self.proxy_name)
 
         # Reclaim this proxy's unused login attempts from the global budget
@@ -1374,53 +1435,6 @@ class _EngineWorker(threading.Thread):
             )
 
             if active > 0:
-                # Queue depth + in-flight tasks in worker threads (approximate).
-                remaining_est = self.task_queue.qsize() + active
-                volume_total = remaining_est
-                if self._per_worker_task_limit > 0:
-                    cap = self._per_worker_task_limit * active
-                    volume_total = min(remaining_est, cap)
-                for w in self.all_workers:
-                    if w.proxy_name not in self._banned_proxies:
-                        w._sleep_mgr.apply_volume_multiplier(
-                            volume_total, num_workers=active, quiet=True,
-                        )
-                per_worker = max(1, -(-volume_total // max(1, active)))
-                min_m, max_m = _interpolate_multiplier(per_worker)
-                if min_m > 1.0 or max_m > 1.0:
-                    sample_w = next(
-                        (w for w in self.all_workers
-                         if w.proxy_name not in self._banned_proxies), None,
-                    )
-                    cap_note = ""
-                    if (
-                        self._per_worker_task_limit > 0
-                        and volume_total < remaining_est
-                    ):
-                        cap_note = (
-                            f" [sleep volume capped: queue_est={remaining_est}, "
-                            f"per_worker_task_limit={self._per_worker_task_limit}]"
-                        )
-                    if sample_w is not None:
-                        sm = sample_w._sleep_mgr
-                        logger.info(
-                            "Volume-based sleep adjustment (ban rebalance): "
-                            "total=%d, workers=%d, per_worker=%d → "
-                            "volume_factor %.2fx/%.2fx, "
-                            "sleep range ~[%.2f, %.2f] (base ~[%.2f, %.2f])%s",
-                            volume_total, active, per_worker, min_m, max_m,
-                            sm.sleep_min, sm.sleep_max,
-                            sm.base_min, sm.base_max,
-                            cap_note,
-                        )
-                    else:
-                        logger.info(
-                            "Volume-based sleep adjustment (ban rebalance): "
-                            "total=%d, workers=%d, per_worker=%d → "
-                            "volume_factor %.2fx/%.2fx%s",
-                            volume_total, active, per_worker, min_m, max_m,
-                            cap_note,
-                        )
                 if _requeue:
                     requeue_front(self.task_queue, task)
             else:
@@ -1446,6 +1460,8 @@ class _EngineWorker(threading.Thread):
                     item = q.get_nowait()
                     if item is None:
                         break
+                    if self._is_entry_completed(item.entry_index):
+                        continue
                     self.result_queue.put(EngineResult(
                         task=item, success=False,
                         error='all_proxies_banned',
@@ -1479,6 +1495,7 @@ class ParallelFetchBackend(FetchBackend):
         process_fn: ProcessFn,
         *,
         use_cookie: bool = False,
+        share_login_session: bool = False,
         stop_event: Optional[threading.Event] = None,
         sleep_min: Optional[float] = None,
         sleep_max: Optional[float] = None,
@@ -1490,6 +1507,7 @@ class ParallelFetchBackend(FetchBackend):
     ):
         self._process_fn = process_fn
         self._use_cookie = use_cookie
+        self._share_login_session = share_login_session
         self._per_worker_task_limit = max(0, int(per_worker_task_limit))
         self._task_timeout = max(0.0, float(task_timeout))
         self._runtime = runtime or state.get_active_runtime()
@@ -1532,6 +1550,7 @@ class ParallelFetchBackend(FetchBackend):
         self._in_flight_lock = threading.Lock()
         self._completed_entries: set = set()
         self._completed_lock = threading.Lock()
+        self._missing_entries: set = set()
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -1615,7 +1634,6 @@ class ParallelFetchBackend(FetchBackend):
         drain_lock = threading.Lock()
         drain_done: List[bool] = [False]
 
-        shared_penalty_tracker = _shared_penalty_for_runtime(self._runtime)
         for idx, proxy_cfg in enumerate(active_configs):
             w = _EngineWorker(
                 worker_id=idx,
@@ -1630,7 +1648,6 @@ class ParallelFetchBackend(FetchBackend):
                 coordinator=self._coordinator,
                 sleep_min=self._sleep_min,
                 sleep_max=self._sleep_max,
-                penalty_tracker=shared_penalty_tracker,
                 banned_proxies=banned_proxies,
                 capped_proxies=capped_proxies,
                 drain_lock=drain_lock,
@@ -1642,12 +1659,13 @@ class ParallelFetchBackend(FetchBackend):
                 in_flight_lock=self._in_flight_lock,
                 completed_entries=self._completed_entries,
                 completed_lock=self._completed_lock,
+                missing_entries=self._missing_entries,
                 runtime=self._runtime,
+                share_login_session=self._share_login_session,
             )
             self._workers.append(w)
 
         self._inherit_login_state()
-        self._inherit_global_volume(len(active_configs))
 
         if pre_banned_count:
             logger.info(
@@ -1772,42 +1790,6 @@ class ParallelFetchBackend(FetchBackend):
             login_proxy_name,
         )
 
-    def _inherit_global_volume(self, num_workers: int) -> None:
-        """Propagate the global sleep manager's volume state to all workers.
-
-        Workers start from the raw base range; this reapplies volume scaling
-        using the same total the global singleton last saw and the engine's
-        worker count, so per-worker multipliers match the real parallelism
-        (copying ``_last_per_worker_n`` from a different worker count would
-        under-throttle).
-        """
-        sleep_ctx = _sleep_runtime(self._runtime)
-        gm = sleep_ctx.movie_sleep_mgr if sleep_ctx is not None else _global_sleep_mgr
-        with gm._lock:
-            vol_min = gm._volume_min_mult
-            vol_max = gm._volume_max_mult
-            last_total = gm._last_volume_total
-        if vol_min <= 1.0 and vol_max <= 1.0:
-            return
-        if last_total <= 0:
-            return
-        nw = max(1, num_workers)
-        for w in self._workers:
-            w._sleep_mgr.apply_volume_multiplier(
-                last_total, num_workers=nw, quiet=True,
-            )
-        eff_min, eff_max = vol_min, vol_max
-        if self._workers:
-            w0 = self._workers[0]
-            with w0._sleep_mgr._lock:
-                eff_min = w0._sleep_mgr._volume_min_mult
-                eff_max = w0._sleep_mgr._volume_max_mult
-        logger.info(
-            "Inherited global volume to %d workers (total=%d): "
-            "volume_factor %.2fx/%.2fx",
-            len(self._workers), last_total, eff_min, eff_max,
-        )
-
     # -- task submission -----------------------------------------------------
 
     @property
@@ -1921,7 +1903,7 @@ class ParallelFetchBackend(FetchBackend):
                     item = q.get_nowait()
                 except queue_module.Empty:
                     break
-                if item is None:
+                if item is None or item.entry_index in self._completed_entries:
                     continue
                 self._result_queue.put(
                     EngineResult(
@@ -1964,6 +1946,12 @@ class ParallelFetchBackend(FetchBackend):
 
     # -- shutdown ------------------------------------------------------------
 
+    def pause(self, seconds: float) -> None:
+        """Hold every worker before its next request for *seconds*."""
+        until_ms = int((time.time() + seconds) * 1000)
+        for w in self._workers:
+            w._sleep_mgr.set_pause_until_ms(until_ms)
+
     def shutdown(self, *, timeout: float = 10) -> List[EngineTask]:
         """Stop all workers and return tasks that were not completed.
 
@@ -1982,7 +1970,7 @@ class ParallelFetchBackend(FetchBackend):
             while True:
                 try:
                     item = q.get_nowait()
-                    if item is not None:
+                    if item is not None and item.entry_index not in self._completed_entries:
                         orphaned.append(item)
                 except queue_module.Empty:
                     break
@@ -2093,7 +2081,9 @@ class ParallelFetchBackend(FetchBackend):
             # Bypass-first: sticky window, or a live site-wide challenge
             if worker._should_prefer_bypass():
                 html = ctx.fetch_html(task.url, use_cf=True)
-                if html:
+                # Same rule as WorkerContext.fetch: a bypass login wall says nothing
+                # about the logged-in worker's session, so retry direct (BFR-053).
+                if html and not (is_login_page(html) and worker._holds_login_session()):
                     if is_login_page(html):
                         raise LoginRequired()
                     data = parse_fn(html, task)
@@ -2104,7 +2094,7 @@ class ParallelFetchBackend(FetchBackend):
                         "%s parse failed: CF Bypass (marked)",
                         _task_worker_ctx(task.entry_index, ctx.proxy_name),
                     )
-                if ctx.is_expired:
+                if ctx.is_expired or _page_missing(worker._handler):
                     return None
                 # Direct still runs as the fallback, and doubles as the probe
                 # that clears site_challenge_active once the wall comes down.
@@ -2137,6 +2127,9 @@ class ParallelFetchBackend(FetchBackend):
                     "%s parse failed: Direct",
                     _task_worker_ctx(task.entry_index, ctx.proxy_name),
                 )
+
+            if _page_missing(worker._handler):
+                return None
 
             # When most workers are idle and few tasks remain, skip the
             # expensive CF bypass cascade and re-queue immediately so
@@ -2177,6 +2170,8 @@ class ParallelFetchBackend(FetchBackend):
             html = ctx.fetch_html(task.url, use_cf=True)
             if html:
                 if is_login_page(html):
+                    if worker._holds_login_session():
+                        return None  # bypass carries no cookie; not a stale session
                     raise LoginRequired()
                 data = parse_fn(html, task)
                 if data is not None:
@@ -2246,6 +2241,9 @@ class FetchEngine:
 
     def results(self) -> Iterator[EngineResult]:
         return self._backend.results()
+
+    def pause(self, seconds: float) -> None:
+        self._backend.pause(seconds)
 
     def shutdown(self, *, timeout: float = 10) -> List[EngineTask]:
         return self._backend.shutdown(timeout=timeout)

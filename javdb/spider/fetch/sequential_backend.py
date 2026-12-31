@@ -36,7 +36,8 @@ class SequentialFetchBackend(FetchBackend):
         self._task_queue: queue_module.Queue[EngineTask] = queue_module.Queue()
         self._started = False
         self._done = False
-        self._pending_movie_sleep = False
+        # The first page waits too: a bulk job opens a new backend for each batch.
+        self._pending_movie_sleep = True
         self._runtime_state = FetchRuntimeState(
             use_proxy=use_proxy,
             use_cf_bypass=use_cf_bypass,

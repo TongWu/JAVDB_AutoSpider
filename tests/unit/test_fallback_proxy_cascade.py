@@ -15,9 +15,11 @@ fetch attempt through the validator/parser seam rather than HTML content.
 from contextlib import ExitStack
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 import javdb.spider.fetch.fallback as fallback_mod
 import javdb.spider.runtime.state as state_mod
-from javdb.infra.request import ProxyBannedError
+from javdb.infra.request import ProxyBannedError, RequestConfig, RequestHandler
 
 _STUB = "<html>stub</html>"
 _INDEX_FAIL = (None, False, False)            # (html, has_movie_list, is_valid_empty)
@@ -142,3 +144,153 @@ def test_detail_phase2_proxy_banned_does_not_save_ban_html():
     )
     assert result[5] is False           # parse_success (best-effort empty)
     assert not save.called              # detail never persists ban HTML
+
+
+# ── URL failures are not proxy failures (BFR-055) ───────────────────────────
+
+class _Handler:
+    """Answers per proxy; ``None`` for a failed fetch, 404 for a missing page."""
+
+    def __init__(self, pool, answer):
+        self.pool, self.answer = pool, answer
+        self.last_page_missing = False
+        self.asked = []
+
+    def get_page(self, url, use_cf_bypass=False, **_kw):
+        name = self.pool.get_current_proxy_name()
+        self.asked.append((name, use_cf_bypass))
+        got = self.answer(name)
+        self.last_page_missing = got == 404
+        return None if got == 404 else got
+
+
+def _run_with_real_pool(kind, answer, *, adhoc=False, use_proxy=True, size=3,
+                        make_handler=_Handler, stub_login_page=True):
+    from javdb.rust_core import RustProxyPool
+    from javdb.spider.runtime.context import SpiderRuntime
+
+    pool = RustProxyPool(max_failures_before_cooldown=3)
+    for i in range(1, size + 1):
+        pool.add_proxy(http_url=f"http://seq{i}:1", name=f"seq-{i}")
+    runtime = SpiderRuntime()
+    runtime.services.proxy_pool = pool
+    runtime.services.request_handler = handler = make_handler(pool, answer)
+    login = MagicMock(return_value=(True, "cookie", "seq-1"))
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(fallback_mod, "PROXY_MODE", "pool"))
+        stack.enter_context(patch.object(fallback_mod, "_effective_cf_bypass", return_value=False))
+        stack.enter_context(patch.object(fallback_mod, "_sleep_between_fetches"))
+        if stub_login_page:
+            stack.enter_context(patch.object(fallback_mod, "is_login_page", return_value=False))
+        stack.enter_context(patch.object(fallback_mod, "can_attempt_login", return_value=adhoc))
+        stack.enter_context(patch.object(fallback_mod, "_login_refresh_for_spider", login))
+        stack.enter_context(patch.object(fallback_mod, "validate_index_html", return_value=_INDEX_OK))
+        stack.enter_context(patch.object(fallback_mod, "_parse_detail_to_tuple", return_value=_DETAIL_OK))
+        common = dict(session=MagicMock(), use_cookie=False, use_proxy=use_proxy,
+                      use_cf_bypass=False, is_adhoc_mode=adhoc, runtime=runtime)
+        if kind == "index":
+            result = fallback_mod.fetch_index_page_with_fallback(
+                "https://javdb.com/x", page_num=1, **common)
+            ok = result[1]
+        else:
+            result = fallback_mod.fetch_detail_page_with_fallback(
+                "https://javdb.com/v/x", entry_index="1/1", **common)
+            ok = result[5]
+    return ok, result, pool, handler, login
+
+
+def _assert_uncharged(pool):
+    assert [p.failures for p in pool.proxies] == [0, 0, 0]
+    assert all(p.is_available for p in pool.proxies)
+    assert not any(pool.ban_manager.is_proxy_banned(p.name) for p in pool.proxies)
+
+
+@pytest.mark.parametrize("adhoc", [False, True])
+@pytest.mark.parametrize("kind", ["index", "detail"])
+def test_unreadable_page_sweeps_the_pool_without_charging_it(kind, adhoc):
+    ok, result, pool, handler, _ = _run_with_real_pool(kind, lambda _name: None, adhoc=adhoc)
+    assert not ok
+    assert {name for name, _cf in handler.asked} == {"seq-1", "seq-2", "seq-3"}
+    _assert_uncharged(pool)
+    if kind == "index":
+        assert result[2] is False       # proxy_was_banned: nobody was
+
+
+def _real_handler(pool, _answer):
+    """The real proxy selection of RequestHandler.get_page, without the network."""
+    handler = RequestHandler(proxy_pool=pool, config=RequestConfig(
+        use_curl_cffi=False, proxy_mode="pool", proxy_modules=["spider"]))
+    handler.asked = []
+
+    def record(cf):
+        def fetch(**kw):
+            handler.asked.append((kw["proxies"]["http"], cf))
+        return fetch
+
+    handler._get_page_direct = record(False)
+    handler._get_page_with_cf_bypass = record(True)
+    return handler
+
+
+@pytest.mark.parametrize("size", [2, 3, 4, 6])
+@pytest.mark.parametrize("kind", ["index", "detail"])
+def test_sweep_asks_every_proxy_directly_and_through_its_bypass(kind, size):
+    """get_page picks a proxy itself; the sweep must not skip any because of it."""
+    ok, _result, pool, handler, _ = _run_with_real_pool(
+        kind, None, size=size, make_handler=_real_handler)
+    assert not ok
+    sweep = handler.asked[2:]           # after the two initial attempts
+    assert sorted(sweep) == sorted(
+        (f"http://seq{i}:1", cf) for i in range(1, size + 1) for cf in (False, True))
+    assert all(a[0] == b[0] for a, b in zip(sweep[::2], sweep[1::2]))
+    assert [p.failures for p in pool.proxies] == [0] * size
+
+
+@pytest.mark.parametrize("kind", ["index", "detail"])
+def test_working_proxy_stays_current_after_the_sweep(kind):
+    ok, _result, pool, _handler, _ = _run_with_real_pool(
+        kind, lambda name: _STUB if name == "seq-3" else None)
+    assert ok
+    assert pool.get_current_proxy_name() == "seq-3"
+    _assert_uncharged(pool)
+
+
+@pytest.mark.parametrize("use_proxy", [True, False])
+@pytest.mark.parametrize("kind", ["index", "detail"])
+def test_missing_page_ends_the_fallback_at_once(kind, use_proxy):
+    ok, _result, pool, handler, login = _run_with_real_pool(
+        kind, lambda _name: 404, adhoc=True, use_proxy=use_proxy)
+    assert not ok
+    assert handler.asked == [("seq-1", False)]
+    login.assert_not_called()
+    _assert_uncharged(pool)
+
+
+@pytest.mark.parametrize("kind", ["index", "detail"])
+def test_missing_page_found_after_the_login_refresh_ends_it(kind):
+    answers = iter([None, None, 404])
+    ok, _result, pool, handler, login = _run_with_real_pool(
+        kind, lambda _name: next(answers), adhoc=True)
+    assert not ok
+    login.assert_called_once()
+    assert handler.asked == [("seq-1", False), ("seq-1", True), ("seq-1", False)]
+    _assert_uncharged(pool)
+
+
+@pytest.mark.parametrize("kind", ["index", "detail"])
+def test_missing_page_behind_a_login_wall_is_not_a_login_failure(kind):
+    answers = iter(["login", 404])
+    with patch.object(fallback_mod, "is_login_page", lambda html: html == "login"):
+        ok, _result, _pool, handler, login = _run_with_real_pool(
+            kind, lambda _name: next(answers), adhoc=True, stub_login_page=False)
+    assert not ok
+    login.assert_called_once()
+    assert len(handler.asked) == 2
+
+
+@pytest.mark.parametrize("kind", ["index", "detail"])
+def test_missing_page_found_during_the_sweep_ends_it(kind):
+    ok, _result, _pool, handler, _ = _run_with_real_pool(
+        kind, lambda name: None if name == "seq-1" else 404)
+    assert not ok
+    assert handler.asked == [("seq-1", False), ("seq-1", True), ("seq-2", False)]

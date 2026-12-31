@@ -206,13 +206,15 @@ fn extract_text_from_panel(panel_blocks: &[ElementRef], labels: &[&str]) -> Stri
         .map_or(String::new(), |v| get_text_content(&v).trim().to_string())
 }
 
-fn parse_magnets(document: &Html) -> (Vec<MagnetInfo>, bool) {
+/// Returns ``(magnets, ed2k_links, parse_success)``.
+fn parse_magnets(document: &Html) -> (Vec<MagnetInfo>, Vec<MagnetInfo>, bool) {
     let magnets_content = match document.select(&SEL_MAGNETS_CONTENT).next() {
         Some(mc) => mc,
-        None => return (Vec::new(), false),
+        None => return (Vec::new(), Vec::new(), false),
     };
 
     let mut magnets = Vec::new();
+    let mut ed2k_links = Vec::new();
 
     // Find all magnet items by class pattern
     for item in magnets_content
@@ -237,8 +239,9 @@ fn parse_magnets(document: &Html) -> (Vec<MagnetInfo>, bool) {
         };
 
         let magnet_href = magnet_a.value().attr("href").unwrap_or("").to_string();
-        if !magnet_href.starts_with("magnet:") {
-            // The list also carries ed2k:// rows (2026-11); qBittorrent can't add them.
+        let is_ed2k = magnet_href.starts_with("ed2k://");
+        if !is_ed2k && !magnet_href.starts_with("magnet:") {
+            // Anonymous visitors get "/login" in place of an ed2k link.
             continue;
         }
         let name = magnet_a
@@ -292,7 +295,9 @@ fn parse_magnets(document: &Html) -> (Vec<MagnetInfo>, bool) {
             }
         }
 
-        magnets.push(MagnetInfo {
+        // qBittorrent can't add ed2k:// rows (2026-11), so they never join the magnets.
+        let target = if is_ed2k { &mut ed2k_links } else { &mut magnets };
+        target.push(MagnetInfo {
             href: magnet_href,
             name,
             tags,
@@ -302,7 +307,7 @@ fn parse_magnets(document: &Html) -> (Vec<MagnetInfo>, bool) {
         });
     }
 
-    (magnets, true)
+    (magnets, ed2k_links, true)
 }
 
 pub fn parse_detail_page(html_content: &str) -> MovieDetail {
@@ -430,8 +435,9 @@ pub fn parse_detail_page(html_content: &str) -> MovieDetail {
     }
 
     // Magnets
-    let (magnets, parse_success) = parse_magnets(&document);
+    let (magnets, ed2k_links, parse_success) = parse_magnets(&document);
     detail.magnets = magnets;
+    detail.ed2k_links = ed2k_links;
     detail.parse_success = parse_success;
 
     let title_preview: String = detail.title.chars().take(40).collect();

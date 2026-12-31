@@ -240,3 +240,28 @@ def test_build_rust_extension_jobs_pin_runner_arch():
     }
     assert runners.get("build-x64") == EXPECTED_WHEEL_RUNNERS["build-x64"], runners
     assert runners.get("build-arm") == EXPECTED_WHEEL_RUNNERS["build-arm"], runners
+
+
+def test_rust_toolchain_installs_use_a_per_runner_rustup_home():
+    """Runners sharing one $HOME corrupt a shared ~/.rustup when they upgrade together."""
+    installs = []
+    github_dir = REPO_ROOT / ".github"
+    for path in sorted([*github_dir.rglob("*.yml"), *github_dir.rglob("*.yaml")]):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        jobs = [*doc.get("jobs", {}).values(), doc.get("runs", {})]
+        for steps in (job.get("steps") or [] for job in jobs):
+            for index, step in enumerate(steps):
+                if not step.get("uses", "").startswith("dtolnay/rust-toolchain@"):
+                    continue
+                installs.append(path.name)
+                isolate = steps[index - 1] if index else {}
+                assert (
+                    'RUSTUP_HOME=${RUNNER_TOOL_CACHE}/rustup" >> "$GITHUB_ENV"'
+                    in isolate.get("run", "")
+                ), f"{path}: isolate RUSTUP_HOME right before the toolchain install"
+                # Hosted runners keep their preinstalled toolchain; otherwise
+                # the two steps must run under the same condition.
+                conditions = [step["if"]] if "if" in step else []
+                conditions.append("runner.environment == 'self-hosted'")
+                assert isolate.get("if") == " && ".join(conditions), path
+    assert sorted(installs) == ["action.yml", "unit-tests.yml"]

@@ -187,6 +187,7 @@ magnets_list = detail.get_magnets_as_legacy()     # List[dict] format
 | `lead_actor` | `Optional[dict]` | Lead actor `{name, href, gender}` in `to_dict()` output |
 | `supporting_actors` | `List[dict]` | Remaining actors in `to_dict()` output |
 | `magnets` | `List[MagnetInfo]` | List of magnet links |
+| `ed2k_links` | `List[MagnetInfo]` | `ed2k://` rows of the same list; empty when the page was fetched without a login |
 | `review_count` | `int` | Number of short reviews |
 | `want_count` | `int` | Number of "want to watch" |
 | `watched_count` | `int` | Number of "watched" |

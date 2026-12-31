@@ -21,6 +21,7 @@ from javdb.pipeline.policies import (
     alignment_best_parsed_category_for_family,
     alignment_parsed_category_rank,
     check_redownload_upgrade,
+    is_ltx_magnet,
     should_process_movie,
 )
 from javdb.spider.services.dedup_query import (
@@ -104,6 +105,14 @@ def build_spider_ingestion_plan(
             'hacked_no_subtitle': bool(parsed_movie.magnet_links.get('hacked_no_subtitle')),
             'no_subtitle': bool(parsed_movie.magnet_links.get('no_subtitle')),
         }
+        # LTX never queues a GDrive folder for deletion: its footage is
+        # AI-generated, so replacing the previous copy stays a manual decision.
+        # magnet_links also holds sizes and integer file counts, so read only the categories.
+        ltx_categories = {
+            cat for cat in torrent_types if is_ltx_magnet(parsed_movie.magnet_links.get(cat, ''))
+        }
+        for cat in ltx_categories:
+            torrent_types[cat] = False
         dedup_records = check_dedup_upgrade(
             parsed_movie.video_code.upper(),
             torrent_types,
@@ -113,7 +122,7 @@ def build_spider_ingestion_plan(
             dedup_records.extend(
                 check_redownload_dedup_upgrade(
                     parsed_movie.video_code.upper(),
-                    redownload_categories,
+                    [c for c in redownload_categories if c not in ltx_categories],
                     magnet_payload,
                     rclone_entries,
                 )
@@ -191,6 +200,8 @@ def build_alignment_upgrade_plan(
             continue
 
         chosen_categories.append(parsed_category)
+        if is_ltx_magnet(magnet_links[parsed_category]):
+            continue  # same rule as the spider: LTX never replaces a GDrive folder
         purge_plan_rows.extend(
             build_alignment_purge_plan_rows(
                 video_code,

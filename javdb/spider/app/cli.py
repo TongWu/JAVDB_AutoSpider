@@ -75,7 +75,13 @@ def parse_arguments():
     parser.add_argument('--redownload-threshold', type=float, default=None,
                         help='Size increase threshold for re-download (default: 0.30 = 30%%)')
 
+    parser.add_argument('--replace-dead-torrents', action='store_true',
+                        help='Also fetch up to 20 movies whose torrent PikPak could not reach '
+                             'and pick another torrent for them (scheduled daily runs)')
+
     args = parser.parse_args()
     if args.href_file and args.url:
         parser.error('--href-file cannot be combined with --url')
+    if args.replace_dead_torrents and args.phase == '2':
+        parser.error('--replace-dead-torrents needs phase 1')
     return args

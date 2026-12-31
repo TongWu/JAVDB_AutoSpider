@@ -1263,6 +1263,121 @@ class TestCfBypassBanThreshold:
         mock_pool.ban_proxy.assert_called()
 
     @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_small_page_from_a_working_bypass_is_not_a_bypass_failure(self, mock_bypass):
+        """BFR-055: the tier answered, so the small page is about the URL."""
+        mock_bypass.return_value = ('<html>' + 'x' * 1987, True, False)
+        handler, mock_pool = self._make_handler(ban_threshold=4)
+        handler._on_cf_event = MagicMock()
+
+        for _ in range(5):
+            assert handler.get_page(
+                'http://test.com', use_proxy=False,
+                use_cf_bypass=True, module_name='test', max_retries=1,
+            ) is None
+
+        assert handler.cf_bypass_failure_count == 0
+        handler._on_cf_event.assert_not_called()
+        mock_pool.ban_proxy.assert_not_called()
+
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_cloudflare_block_page_still_counts_against_the_proxy(self, mock_bypass):
+        """Error 1020 is about this egress IP, even when the bypass relays it."""
+        mock_bypass.return_value = (
+            '<html><head><title>Attention Required! | Cloudflare</title></head>'
+            '<body>Sorry, you have been blocked</body></html>', True, False)
+        handler, mock_pool = self._make_handler(ban_threshold=4)
+        handler._on_cf_event = MagicMock()
+
+        def fetch():
+            return handler.get_page(
+                'http://test.com', use_proxy=False,
+                use_cf_bypass=True, module_name='test', max_retries=1,
+            )
+
+        assert fetch() is None
+        assert handler.cf_bypass_failure_count == 2
+        handler._on_cf_event.assert_called_once()
+        with pytest.raises(ProxyBannedError):
+            fetch()
+
+    @pytest.mark.parametrize('body', [
+        'Access Denied.', '<div class="empty-message">x</div>',
+    ])
+    @patch.object(RequestHandler, '_do_request')
+    def test_http_error_with_a_body_is_not_a_bypass_answer(self, mock_request, body):
+        """The proxy's own 403 page (squid access denied) is a proxy fault."""
+        mock_request.return_value = (
+            f'<html><body>{body}</body></html>',
+            requests.HTTPError('403 Client Error: Forbidden'))
+        handler, _ = self._make_handler(ban_threshold=4)
+        handler._on_cf_event = MagicMock()
+
+        assert handler.get_page(
+            'http://test.com', use_proxy=False,
+            use_cf_bypass=True, module_name='test', max_retries=1,
+        ) is None
+
+        assert handler.cf_bypass_failure_count == 2
+        handler._on_cf_event.assert_called_once()
+
+    @patch.object(RequestHandler, '_do_request')
+    def test_http_error_on_the_over18_refetch_is_not_a_success(self, mock_request):
+        modal = ('<html><div class="modal is-active over18-modal">'
+                 '<a href="/over18?respond=1">x</a></div></html>')
+        mock_request.side_effect = [
+            (modal, None),
+            ('<html>ok</html>', None),
+            ('<html><div class="empty-message">x</div></html>',
+             requests.HTTPError('403 Client Error: Forbidden')),
+        ]
+        handler, _ = self._make_handler()
+
+        _, success, _ = handler._fetch_with_cf_bypass(
+            'http://test.com', None, 'test', force_local=True)
+
+        assert mock_request.call_count == 3
+        assert success is False
+
+    @patch.object(RequestHandler, '_do_request')
+    def test_missing_page_on_the_over18_refetch_is_final(self, mock_request):
+        modal = ('<html><div class="modal is-active over18-modal">'
+                 '<a href="/over18?respond=1">x</a></div></html>')
+        mock_request.side_effect = [
+            (modal, None),
+            ('<html>ok</html>', None),
+            ('<html><head><title>頁面未找到 (404) - JavDB</title></head></html>', None),
+        ]
+        handler, _ = self._make_handler()
+
+        assert handler.get_page(
+            'http://test.com', use_proxy=False, use_cf_bypass=True, max_retries=1,
+        ) is None
+
+        assert handler.last_page_missing is True
+        assert mock_request.call_count == 3
+
+    @patch.object(RequestHandler, '_fetch_direct')
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
+    def test_direct_block_page_after_a_small_bypass_page_counts(self, mock_bypass, mock_direct):
+        mock_bypass.return_value = ('<html>' + 'x' * 1987, True, False)
+        # A 403 body comes back with success=False.
+        mock_direct.return_value = (
+            '<html><body>Sorry, you have been blocked</body></html>', False, False)
+        handler, mock_pool = self._make_handler(ban_threshold=4)
+        handler.config.proxy_mode = 'single'
+        handler._on_cf_event = MagicMock()
+        mock_pool.get_current_proxy.return_value = {'http': 'http://10.0.0.1:1'}
+
+        assert handler.get_page(
+            'http://test.com', use_proxy=True,
+            use_cf_bypass=True, module_name='test', max_retries=2,
+        ) is None
+
+        mock_direct.assert_called_once()
+        assert handler.cf_bypass_failure_count == 1
+        handler._on_cf_event.assert_called_once()
+
+    @patch.object(RequestHandler, '_fetch_with_cf_bypass')
     def test_success_resets_counter(self, mock_bypass):
         """A successful CF bypass should reset cf_bypass_failure_count to 0."""
         mock_bypass.return_value = ('<html>' + 'x' * 15000 + '</html>', True, False)
@@ -1702,3 +1817,184 @@ class TestLoginWallIsAnAnswer:
         assert result == (self.WALL if expected_wall else None)
         assert mock_bypass.call_count == 2
         mock_direct.assert_not_called()
+
+
+class TestImpersonationSupport:
+    """ADR-067 D7: an old curl_cffi must stop the run, not slow it down silently."""
+
+    def test_unsupported_target_refuses_to_start(self):
+        with patch('javdb.infra.request.CURL_CFFI_AVAILABLE', True), \
+                patch('javdb.infra.request.curl_requests'), \
+                patch('javdb.infra.request.Curl') as curl:
+            curl.return_value.impersonate.return_value = 43
+            with pytest.raises(RuntimeError, match=r"chrome146.*requirements\.txt"):
+                RequestHandler(config=RequestConfig(use_curl_cffi=True))
+
+            curl.return_value.impersonate.return_value = 0
+            assert RequestHandler(config=RequestConfig(use_curl_cffi=True)).use_curl_cffi
+
+    @pytest.mark.parametrize('alias', ['chrome', 'safari_ios', 'firefox'])
+    def test_an_alias_is_left_to_the_client_to_resolve(self, alias):
+        with patch('javdb.infra.request.CURL_CFFI_AVAILABLE', True), \
+                patch('javdb.infra.request.curl_requests'), \
+                patch('javdb.infra.request.Curl') as curl:
+            curl.return_value.impersonate.return_value = 43  # what Curl says to any alias
+            config = RequestConfig(use_curl_cffi=True, curl_cffi_impersonate=alias)
+            assert RequestHandler(config=config).use_curl_cffi
+
+    def test_missing_curl_cffi_still_falls_back_to_requests(self):
+        with patch('javdb.infra.request.CURL_CFFI_AVAILABLE', False):
+            assert not RequestHandler(config=RequestConfig(use_curl_cffi=True)).use_curl_cffi
+
+
+class TestOnlySiteAnswersCount:
+    """ADR-067 D3/D4: what may slow a proxy down, and what may not."""
+
+    def _handler(self, status, text='<html>no</html>', *, curl=False):
+        from javdb.spider.runtime.sleep import PenaltyTracker
+
+        response = MagicMock(status_code=status, text=text, headers={})
+        error = requests.HTTPError(f'{status}', response=response)
+        response.raise_for_status.side_effect = error if status >= 400 else None
+        handler = RequestHandler(
+            config=RequestConfig(use_curl_cffi=False), penalty_tracker=PenaltyTracker(),
+            on_cf_event=MagicMock(), on_request_complete=MagicMock(),
+        )
+        handler._pause_between_attempts = MagicMock()
+        handler.session = MagicMock()
+        handler.session.get.return_value = response
+        if curl:
+            handler.use_curl_cffi = True
+            handler.curl_cffi_session = MagicMock()
+            handler.curl_cffi_session.get.return_value = response
+        return handler
+
+    @pytest.mark.parametrize('curl', [True, False])
+    @pytest.mark.parametrize('status', [403, 429, 503])
+    def test_pushback_slows_locally_and_warns(self, status, curl, caplog):
+        handler = self._handler(status, curl=curl)
+        with caplog.at_level('WARNING'):
+            handler._fetch_direct('https://javdb.com/v/a', None, 't', proxy_name='P1')
+
+        assert handler.penalty_tracker.recent_event_count() >= 1
+        assert f'HTTP {status} from the site' in caplog.text
+        # A ``cf`` report would count toward the Worker's auto-ban.
+        handler._on_cf_event.assert_not_called()
+        assert handler.first_attempt_failures == {status: 1}
+
+    @pytest.mark.parametrize('curl', [True, False])
+    def test_missing_page_is_nobodys_fault(self, curl):
+        handler = self._handler(404, curl=curl)
+        assert handler.get_page('https://javdb.com/v/gone', module_name='spider') is None
+
+        assert handler.last_page_missing is True
+        assert handler.penalty_tracker.recent_event_count() == 0
+        handler._on_request_complete.assert_not_called()
+        # Neither a second client nor a retry asks for the page again.
+        assert handler.session.get.call_count == (0 if curl else 1)
+
+    @pytest.mark.parametrize('curl', [True, False])
+    def test_404_from_another_site_keeps_its_retries(self, curl):
+        """The indexers share this handler; only JavDB's 404 is final."""
+        handler = self._handler(404, curl=curl)
+        found = MagicMock(status_code=200, text='<html>found</html>', headers={})
+        gone = handler.session.get.return_value
+        handler.session.get.side_effect = [gone, found]
+        assert handler.get_page(
+            'https://indexer.example/?q=ABC-123', max_retries=2, validate_html=False,
+        ) == '<html>found</html>'
+        assert handler.last_page_missing is False
+
+    def test_missing_page_flag_covers_one_call(self):
+        handler = self._handler(404)
+        handler.get_page('https://javdb.com/v/gone')
+        handler.session.get.return_value = MagicMock(
+            status_code=200, text='x' * 20000, headers={})
+        assert handler.get_page('https://javdb.com/v/here')
+        assert handler.last_page_missing is False
+
+    @pytest.mark.parametrize('status,body,missing', [
+        # JavDB's error page, which the bypass service renders with HTTP 200.
+        (200, '<html><head><title>頁面未找到 (404) - JavDB</title></head>', True),
+        # Another service on the bypass port says nothing about JavDB's page.
+        (404, 'not found', False),
+    ])
+    def test_missing_page_through_the_bypass(self, status, body, missing):
+        handler = self._handler(status, body)
+        handler.config.cf_bypass_enabled = True
+        handler.config.fallback_cooldown = 0
+        assert handler.get_page(
+            'https://javdb.com/video_codes/gone', max_retries=1, use_cf_bypass=True) is None
+        assert handler.last_page_missing is missing
+        assert handler.session.get.call_count == (1 if missing else 2)
+
+    def test_other_sites_pages_through_the_bypass_are_not_judged(self):
+        body = '<html><head><title>頁面未找到 (404) - JavDB</title></head>' + 'x' * 10000
+        handler = self._handler(200, body)
+        handler.config.cf_bypass_enabled = True
+        assert handler.get_page('https://indexer.example/', max_retries=1,
+                                use_cf_bypass=True, validate_html=False) == body
+        assert handler.last_page_missing is False
+
+    def test_challenge_is_left_to_the_caller(self):
+        handler = self._handler(403, '<title>Just a moment...</title>challenge-platform')
+        with patch('javdb.infra.request._is_cf_challenge_page', return_value=True):
+            handler._fetch_direct('https://javdb.com/', None, 't', proxy_name='P1')
+        assert handler.penalty_tracker.recent_event_count() == 0
+
+    @pytest.mark.parametrize('curl', [True, False])
+    @pytest.mark.parametrize('status', [403, 503])
+    def test_challenge_counts_once_per_page_whatever_its_status(self, status, curl):
+        handler = self._handler(status, 'challenge', curl=curl)
+        handler._on_site_challenge = MagicMock()
+        with patch('javdb.infra.request._is_cf_challenge_page', side_effect=lambda h: h == 'challenge'):
+            html, success, is_challenge = handler._fetch_direct(
+                'https://javdb.com/v/a', None, 't', proxy_name='P1')
+            assert (html, success, is_challenge) == ('challenge', False, True)
+            assert handler.penalty_tracker.recent_event_count() == 0  # the caller's job
+            handler._get_page_direct('https://javdb.com/v/a', None, False, 'spider', 1,
+                                     None, False, 'P1')
+        assert handler.penalty_tracker.recent_event_count() == 1
+        handler._on_site_challenge.assert_called_once_with('P1')
+
+    @pytest.mark.parametrize('curl', [True, False])
+    @pytest.mark.parametrize('status,waits', [(403, []), (503, [60.0])])
+    def test_challenge_still_honours_retry_after(self, status, waits, curl):
+        handler = self._handler(status, 'challenge', curl=curl)
+        client = handler.curl_cffi_session if curl else handler.session
+        client.get.return_value.headers = {'Retry-After': '90'}
+        with patch('javdb.infra.request._is_cf_challenge_page', return_value=True), \
+                patch('javdb.infra.request.time.sleep') as slept:
+            assert handler._fetch_direct(
+                'https://javdb.com/v/a', None, 't', proxy_name='P1') == ('challenge', False, True)
+        assert [c.args[0] for c in slept.call_args_list] == waits
+        handler._on_request_complete.assert_not_called()
+
+    def test_403_keeps_the_wording_the_email_report_looks_for(self):
+        _, error = self._handler(403)._do_request('https://javdb.com/', {}, None, 5, 't')
+        assert '403 Client Error: Forbidden' in str(error)
+
+    @pytest.mark.parametrize('next_proxy,waits', [('P1', 1), ('P2', 0)])
+    def test_a_retry_on_the_same_proxy_waits_its_turn(self, next_proxy, waits):
+        # A pool of one "switches" to itself.  The wait also counts the request.
+        handler = self._handler(500)
+        handler.proxy_pool = MagicMock()
+        handler.proxy_pool.mark_failure_and_switch.return_value = True
+        handler.proxy_pool.get_current_proxy_name.return_value = next_proxy
+        handler._get_page_direct('https://javdb.com/v/gone', None, False, 'spider', 2,
+                                 {}, True, 'P1')
+        assert handler.session.get.call_count == 2
+        assert handler._pause_between_attempts.call_count == waits
+
+    def test_client_side_error_does_not_slow_down(self):
+        handler = self._handler(200)
+        handler.session.get.side_effect = requests.ConnectionError('boom')
+        handler._fetch_direct('https://javdb.com/v/a', None, 't', proxy_name='P1')
+
+        assert handler.penalty_tracker.recent_event_count() == 0
+        assert handler.first_attempt_failures == {'ConnectionError': 1}
+
+    def test_bypass_service_503_does_not_slow_down(self):
+        handler = self._handler(503)
+        handler._do_request('http://127.0.0.1:8000/html?url=x', {}, None, 5, 'bypass')
+        assert handler.penalty_tracker.recent_event_count() == 0

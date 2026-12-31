@@ -19,6 +19,8 @@ from javdb.ops.reconcile.models import (
     utc_now_iso,
 )
 from javdb.ops.reconcile.persistence import open_outcome_repo
+from javdb.pipeline.policies import is_ltx_magnet
+from javdb.spider.contracts import LTX_CATEGORY_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -74,12 +76,15 @@ def record_queued(torrent: dict, session_id: str | None, *, repo=None) -> bool:
         logger.debug("record_queued: unparseable magnet, skipping")
         return True
 
+    category = torrent.get("type") or None
+    if category and is_ltx_magnet(torrent["magnet"]):
+        category += LTX_CATEGORY_SUFFIX
     now = utc_now_iso()
     record = AcquisitionOutcomeRecord(
         qb_hash=qb_hash,
         href=torrent.get("href") or "",
         video_code=torrent.get("video_code") or None,
-        category=torrent.get("type") or None,
+        category=category,
         state="queued",
         queued_at=now,
         last_seen_at=now,
@@ -132,6 +137,9 @@ def apply_cleanup_completed(stats: dict, *, repo=None) -> ReconcileResult:
                     last_seen_at=now,
                     state_changed_at=now,
                     keep_states=("offloaded",),
+                    # Re-queued after the qB scan: a newer download of this
+                    # hash is running, the removed entry says nothing about it.
+                    queued_by=stats.get("observed_at"),
                 ):
                     continue
                 result.marked_completed += 1

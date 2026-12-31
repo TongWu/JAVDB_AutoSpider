@@ -98,14 +98,21 @@ CF_BYPASS_PORT_MAP = cfg('CF_BYPASS_PORT_MAP', {})
 CF_BYPASS_VIA_PROXY = cfg('CF_BYPASS_VIA_PROXY', False)
 
 # Proxy pool
-from javdb.proxy.policy import normalize_proxy_mode
+from javdb.proxy.policy import normalize_proxy_mode, stable_proxy_id
 PROXY_MODE = normalize_proxy_mode(cfg('PROXY_MODE', 'pool'))
-PROXY_POOL = cfg('PROXY_POOL', [])
+PROXY_POOL = [
+    {**p, 'name': stable_proxy_id(p, i)} if isinstance(p, dict) else p
+    for i, p in enumerate(cfg('PROXY_POOL', None) or [], start=1)
+]
 PROXY_POOL_MAX_FAILURES = cfg('PROXY_POOL_MAX_FAILURES', 3)
 _raw_login_proxy_name = cfg('LOGIN_PROXY_NAME', None)
 LOGIN_PROXY_NAME = (
     _raw_login_proxy_name.strip() if isinstance(_raw_login_proxy_name, str) and _raw_login_proxy_name.strip() else None
 )
+
+# Every parallel detail worker sends the login session's cookie, not only the
+# worker that owns the login.
+SHARE_LOGIN_SESSION = cfg('SHARE_LOGIN_SESSION', True)
 
 # Login retry policy
 LOGIN_ATTEMPTS_PER_PROXY_LIMIT = cfg('LOGIN_ATTEMPTS_PER_PROXY_LIMIT', 6)

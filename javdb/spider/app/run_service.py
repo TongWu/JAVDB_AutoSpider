@@ -39,6 +39,11 @@ from javdb.spider.runtime.config import (
     ENABLE_REDOWNLOAD, REDOWNLOAD_SIZE_THRESHOLD,
 )
 from javdb.spider.runtime.context import SpiderRuntime
+from javdb.spider.services.dead_torrents import (
+    MAX_MOVIES_PER_RUN,
+    load_dead_torrents,
+    release_dead_torrents,
+)
 from javdb.spider.services.dedup_store import load_rclone_inventory
 from javdb.spider.app.cli import parse_arguments, OUTPUT_CSV
 from javdb.spider.app.options import SpiderRunOptions, spider_options_from_args
@@ -89,15 +94,27 @@ def _detail_health_failure(
 
 
 
-def _index_failure_reason(idx_result: dict, *, parse_all: bool) -> str | None:
-    """Why a daily index scan must fail the run before any detail fetch (BFR-052).
+def _index_failure_reason(
+    idx_result: dict, *, parse_all: bool, adhoc: bool = False,
+) -> str | None:
+    """Why an index scan must fail the run before any detail fetch (BFR-052).
 
     Checked in this order so the reason names the root cause. Keys missing
     from *idx_result* mean "not measured" (empty range, page 1 not in the
-    scan) and skip their check. Daily runs only: the caller skips ad-hoc and
-    href-file runs, whose range can legitimately run past the last page.
+    scan) and skip their check. *adhoc* covers ad-hoc and href-file runs, whose
+    range can legitimately run past the last page: they fail only when no page
+    at all could be read, which no longer shows up as a proxy ban (BFR-055).
+    A valid empty page counts as read.
     """
     stop_reason = idx_result.get('page_scan_stop_reason')
+    if adhoc:
+        if (
+            idx_result.get('unread_pages')
+            and not idx_result.get('last_valid_page')
+            and stop_reason != STOP_END_OF_CONTENT
+        ):
+            return 'index_pages_unread'
+        return None
     # --all ends on an empty or unreadable page by design, but an unread page
     # followed by a readable one is a gap in the sweep, not its end.
     if parse_all:
@@ -118,7 +135,7 @@ def _index_failure_reason(idx_result: dict, *, parse_all: bool) -> str | None:
     if fresh == 0:
         return 'index_page1_not_fresh'
     # A fresh badge means the card just gained a magnet, so it should carry
-    # 含磁鏈/DL or 含中字磁鏈/CnSub DL; a renamed subtitle label leaves those
+    # 含磁鏈/DL, 含中字磁鏈/CnSub DL or 含LTX磁鏈/LTX DL; a renamed subtitle label leaves those
     # cards with no known label. Evidence (2026-11-22): no observed fresh card
     # lacks one (fixture tests/fixtures/parser/index_edge_cases.html; ADR-057
     # probe, 40/40 fresh, Today/DL). The 30 scheduled DailyIngestion logs of
@@ -530,6 +547,12 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
     else:
         logger.info("No rclone inventory data available - rclone skip/dedup disabled")
 
+    # The phase 1 history holds the same records, so both views are released.
+    dead_torrents = load_dead_torrents()
+    dead_entries = release_dead_torrents(
+        parsed_movies_history_phase2, dead_torrents, rclone_inventory,
+    )
+
     if rclone_filter:
         logger.info("RCLONE FILTER: Enabled - will skip entries already in rclone inventory with 中字")
     else:
@@ -625,11 +648,21 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
     # BFR-052: a broken daily index fails here, before the report session and
     # any detail fetch exist, so nothing is staged and a rerun starts clean.
     # Ad-hoc listings (actors, makers, series) rarely carry fresh badges, so
-    # neither the failure checks nor the stale-page-1 warning apply to them.
-    if custom_url is None and not options.href_file:
-        _report_index_guard(
-            idx_result, _index_failure_reason(idx_result, parse_all=parse_all),
-        )
+    # only the nothing-could-be-read check applies to them.
+    adhoc = custom_url is not None or bool(options.href_file)
+    index_failure = _index_failure_reason(idx_result, parse_all=parse_all, adhoc=adhoc)
+    if index_failure or not adhoc:
+        _report_index_guard(idx_result, index_failure)
+
+    if options.replace_dead_torrents:
+        listed = {e['href'] for e in all_index_results_phase1 + all_index_results_phase2}
+        dead_entries = [e for e in dead_entries if e['href'] not in listed][:MAX_MOVIES_PER_RUN]
+        if dead_entries:
+            logger.info(
+                f"Fetching {len(dead_entries)} movies again to replace dead torrents: "
+                f"{', '.join(e['video_code'] for e in dead_entries)}"
+            )
+            all_index_results_phase1 = all_index_results_phase1 + dead_entries
 
     # Create a report session in DB-backed storage (when enabled)
     _session_id = None
@@ -877,6 +910,7 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
             cancel_event=options.cancel_event,
             content_filter_rules=content_filter_rules,
             session_id=result_context.session_id,
+            dead_torrents=dead_torrents,
         )
         use_proxy = p1_result['use_proxy']
         use_cf_bypass = p1_result['use_cf_bypass']
@@ -954,6 +988,7 @@ def _run_spider_main_body(options: SpiderRunOptions) -> SpiderRunResult:
             cancel_event=options.cancel_event,
             content_filter_rules=content_filter_rules,
             session_id=result_context.session_id,
+            dead_torrents=dead_torrents,
         )
         use_proxy = p2_result['use_proxy']
         use_cf_bypass = p2_result['use_cf_bypass']

@@ -132,39 +132,242 @@ class TestEngineSimpleMode:
         assert results[0].data == {'title': 'A'}
         assert results[0].task.meta == {'code': 'A'}
 
-    def test_consecutive_none_returns_soft_ban_worker(self):
+    def _run_pool(self, process_fn, urls, *, proxies, handler_cls=_make_handler_stub):
+        """Run *urls* through an engine; return ``({url: result}, ban_mgr)``."""
         from javdb.spider.fetch.fetch_engine import FetchEngine
 
         ban_mgr = _make_ban_manager_stub()
-
-        with patch('javdb.spider.fetch.fetch_engine.RequestHandler', side_effect=_make_handler_stub), \
+        pool = [{'name': n, 'http': f'http://{n}:1', 'https': f'http://{n}:1'} for n in proxies]
+        with patch('javdb.spider.fetch.fetch_engine.RequestHandler', side_effect=handler_cls), \
                 patch('javdb.spider.fetch.fetch_engine.create_proxy_pool_from_config', return_value=MagicMock()), \
                 patch('javdb.spider.fetch.fetch_engine.get_ban_manager', return_value=ban_mgr), \
-                patch('javdb.spider.fetch.fetch_engine.PROXY_POOL', [
-                    {'name': 'proxy-a', 'http': 'http://a:1', 'https': 'http://a:1'},
-                ]), \
+                patch('javdb.spider.fetch.fetch_engine.PROXY_POOL', pool), \
+                patch('javdb.spider.fetch.fetch_engine.TripleWindowThrottle', return_value=MagicMock(**{'wait_if_needed.return_value': 0.0})), \
                 patch('javdb.spider.fetch.fetch_engine.LOGIN_PROXY_NAME', None):
             engine = FetchEngine(
-                process_fn=lambda _ctx, _task: None,
-                use_cookie=False,
-                sleep_min=0.01,
-                sleep_max=0.02,
+                process_fn=process_fn, use_cookie=False, sleep_min=0.01, sleep_max=0.02,
             )
             engine.start()
-            _patch_workers(engine, lambda url, _cf: '<html></html>')
-
-            engine.submit('https://javdb.com/v/none-1', entry_index='none-1')
-            engine.submit('https://javdb.com/v/none-2', entry_index='none-2')
+            for w in engine._workers:
+                w._startup_jitter = 0.01
+            for url in urls:
+                engine.submit(url, entry_index=url)
             engine.mark_done()
-            results = list(engine.results())
-            engine.shutdown()
+            received = list(engine.results())
+            orphaned = engine.shutdown()
+            # One result per task: nothing extra, nothing handed back as undone.
+            results = {r.task.url: r for r in received}
+            assert sorted(r.task.url for r in received) == sorted(urls)
+            assert ([r.error for r in engine.drain_remaining()], orphaned) == ([], [])
+        return results, ban_mgr
 
-        ban_mgr.add_ban.assert_called_once_with(
-            'proxy-a',
-            'http://a:1',
-            '2 consecutive None returns',
+    def test_proxy_failing_urls_others_fetch_is_soft_banned(self):
+        """BFR-005: a proxy that is really bad must still be banned."""
+        def process(ctx, task):
+            if ctx.proxy_name == 'dead':
+                return None
+            time.sleep(0.05)
+            return {'ok': True}
+
+        urls = [f'https://javdb.com/v/{i}' for i in range(6)]
+        results, ban_mgr = self._run_pool(process, urls, proxies=['dead', 'good'])
+
+        ban_mgr.add_ban.assert_called_once()
+        name, url, reason = ban_mgr.add_ban.call_args.args
+        assert (name, url) == ('dead', 'http://dead:1')
+        assert reason.endswith('consecutive None returns')
+        assert all(r.success for r in results.values())
+
+    def test_soft_ban_due_with_the_last_result_is_still_registered(self):
+        """The proof can arrive with the last fetch, leaving no task to check on."""
+        last = 'https://javdb.com/v/last'
+
+        def process(ctx, task):
+            if ctx.proxy_name == 'dead':
+                return None
+            # 'dead' already failed one URL that was fetched elsewhere, and
+            # this result, the last one, is the second.
+            dead = next(w for w in ctx._worker.all_workers if w.proxy_name == 'dead')
+            dead._none_entries.update({'earlier', last})
+            dead._mark_entry_completed('earlier')
+            return {'ok': True}
+
+        results, ban_mgr = self._run_pool(process, [last], proxies=['dead', 'good'])
+
+        assert results[last].success
+        ban_mgr.add_ban.assert_called_once()
+        assert ban_mgr.add_ban.call_args.args[0] == 'dead'
+
+    def test_urls_failing_on_every_proxy_ban_nobody(self):
+        """BFR-055: a None shared by the whole pool is the URL's fault."""
+        bad = [f'https://javdb.com/video_codes/bad{i}' for i in range(3)]
+        good = [f'https://javdb.com/actors/good{i}' for i in range(3)]
+
+        results, ban_mgr = self._run_pool(
+            lambda _ctx, task: None if task.url in bad else {'ok': True},
+            bad + good, proxies=['p1', 'p2', 'p3'],
         )
-        assert any(result.error == 'all_proxies_banned' for result in results)
+
+        ban_mgr.add_ban.assert_not_called()
+        assert all(results[u].success for u in good)
+        assert {results[u].error for u in bad} == {'all_proxies_failed'}
+
+    def test_missing_pages_through_the_real_handler_ban_nobody(self):
+        """BFR-055 end to end: the page behind both false-ban paths.
+
+        javdb answers 404 (direct yields nothing) and the bypass service
+        renders the small error page. Neither the soft-ban nor the handler's
+        "CF bypass failed N times" ban may fire, and no ``cf`` event may reach
+        the coordinator, whose Durable Object bans on those by itself.
+        """
+        from javdb.infra.request import RequestHandler
+
+        bad = [f'https://javdb.com/video_codes/bad{i}' for i in range(3)]
+        good = [f'https://javdb.com/actors/good{i}' for i in range(3)]
+        cf_events, pool_bans, bypassed = [], [], []
+
+        def handler_cls(*args, **kwargs):
+            kwargs['on_cf_event'] = cf_events.append
+            handler = RequestHandler(*args, **kwargs)
+            handler.proxy_pool.ban_proxy = lambda *a: pool_bans.append(a)
+            handler._get_proxies_config = lambda *_a: ({'https': 'http://p:1'}, True)
+            handler._fetch_direct = lambda url, *_a, **_k: (
+                (None, False, False) if url in bad else ('<html>' + 'x' * 20000, True, False)
+            )
+            handler.config.between_attempt_sleep = None
+            handler.config.fallback_cooldown = 0
+
+            def bypass(url, *_a, **_k):
+                bypassed.append(url)
+                return '<html>' + 'x' * 1987, True, False
+
+            handler._fetch_with_cf_bypass = bypass
+            return handler
+
+        def process(ctx, task):
+            html = ctx.fetch_html(task.url) or ctx.fetch_html(task.url, use_cf=True)
+            return {'ok': True} if html else None
+
+        results, ban_mgr = self._run_pool(
+            process, bad + good, proxies=['p1', 'p2'], handler_cls=handler_cls,
+        )
+
+        ban_mgr.add_ban.assert_not_called()
+        assert (pool_bans, cf_events) == ([], [])
+        assert sorted(bypassed) == sorted(bad * 4)  # initial + retry, on both proxies
+        assert all(results[u].success for u in good)
+        assert {results[u].error for u in bad} == {'all_proxies_failed'}
+
+    @pytest.mark.parametrize('entry', ['simple', 'ctx.fetch'])
+    def test_missing_page_is_answered_by_one_proxy(self, entry):
+        """A 404 is final: no bypass, no other proxy, no soft-ban evidence."""
+        from javdb.spider.fetch.fetch_engine import FetchEngine
+
+        bad = [f'https://javdb.com/video_codes/bad{i}' for i in range(4)]
+        good = [f'https://javdb.com/actors/good{i}' for i in range(4)]
+        asked = []
+
+        def handler_cls(*args, **kwargs):
+            handler = _make_handler_stub()
+
+            def get_page(url, **kw):
+                asked.append((url, kw['use_cf_bypass']))
+                handler.last_page_missing = url in bad
+                return None if url in bad else '<html>ok</html>'
+
+            handler.get_page.side_effect = get_page
+            return handler
+
+        if entry == 'simple':
+            process = FetchEngine.simple(lambda html, task: {'ok': True})._backend._process_fn
+        else:
+            def process(ctx, task):
+                return {'ok': True} if ctx.fetch(task.url) else None
+
+        results, ban_mgr = self._run_pool(
+            process, bad + good, proxies=['p1', 'p2', 'p3'], handler_cls=handler_cls,
+        )
+
+        assert sorted(asked) == sorted((u, False) for u in bad + good)
+        assert {results[u].error for u in bad} == {'page not found (404)'}
+        assert all(results[u].success for u in good)
+        ban_mgr.add_ban.assert_not_called()
+
+    def test_404_elsewhere_is_no_evidence_against_a_proxy_that_timed_out(self):
+        """A 404 ends the task, but no proxy fetched the page."""
+        def process(ctx, task):
+            if ctx.proxy_name == 'slow':
+                return None
+            # Whichever thread was faster, 'slow' had already failed this URL.
+            slow = next(w for w in ctx._worker.all_workers if w.proxy_name == 'slow')
+            slow._none_entries.add(task.entry_index)
+            ctx._worker._handler.last_page_missing = True
+            return None
+
+        urls = [f'https://javdb.com/v/{i}' for i in range(6)]
+        results, ban_mgr = self._run_pool(process, urls, proxies=['slow', 'good'])
+
+        assert {r.error for r in results.values()} == {'page not found (404)'}
+        ban_mgr.add_ban.assert_not_called()
+
+    @pytest.mark.parametrize('then', ['none', 'exhausted', 'banned', 'login', 'error'])
+    def test_404_found_by_a_speculative_task_is_final(self, then):
+        from javdb.infra.request import ProxyBannedError, ProxyExhaustedError
+        from javdb.spider.fetch.fetch_engine import LoginRequired
+
+        outcome = {
+            'exhausted': ProxyExhaustedError('p', 'cooldown'),
+            'banned': ProxyBannedError('p', 'banned'),
+            'login': LoginRequired(),
+            'error': RuntimeError('boom'),
+        }.get(then)
+
+        def process(ctx, task):
+            if task._speculative:
+                ctx._worker._handler.last_page_missing = True
+            else:
+                deadline = time.monotonic() + 10
+                while not ctx._worker._is_entry_completed(task.entry_index):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                if outcome is not None:
+                    raise outcome
+            return None
+
+        url = 'https://javdb.com/v/x'
+        with patch('javdb.spider.fetch.fetch_engine.LoginCoordinator.handle_login_required') as login:
+            results, ban_mgr = self._run_pool(process, [url], proxies=['p1', 'p2'])
+
+        assert results[url].error == 'page not found (404)'
+        ban_mgr.add_ban.assert_not_called()
+        login.assert_not_called()
+
+    def test_missing_flag_does_not_leak_into_the_next_task(self):
+        """A task that never fetched must not inherit the last task's 404."""
+        def handler_cls(*args, **kwargs):
+            handler = _make_handler_stub()
+            handler.last_page_missing = True
+            return handler
+
+        results, _ = self._run_pool(
+            lambda ctx, task: None, ['https://javdb.com/a'], proxies=['p1'],
+            handler_cls=handler_cls,
+        )
+        assert results['https://javdb.com/a'].error == 'all_proxies_failed'
+
+    def test_success_resets_the_handlers_bypass_failure_streak(self):
+        """The bypass-failure count spans direct successes unless reset."""
+        handlers = []
+
+        def handler_cls(*args, **kwargs):
+            handlers.append(_make_handler_stub())
+            return handlers[-1]
+
+        self._run_pool(
+            lambda _ctx, _task: {'ok': True}, ['https://javdb.com/v/1'],
+            proxies=['p1'], handler_cls=handler_cls,
+        )
+        handlers[0].reset_cf_bypass_state.assert_called_once_with()
 
     def test_site_wide_cf_challenge_does_not_soft_ban_worker(self):
         """BFR-024: a challenge every proxy sees must not burn the pool.
@@ -1684,11 +1887,13 @@ class TestLoggedInWorkerSendsCookie:
 
         worker = SimpleNamespace(
             use_cookie=False,
+            _share_login_session=False,
             worker_id=3,
             _coordinator=SimpleNamespace(logged_in_worker_id=logged_in_worker_id),
             _handler=MagicMock(),
         )
         worker._holds_login_session = lambda: _EngineWorker._holds_login_session(worker)
+        worker._shared_session_cookie = lambda url: _EngineWorker._shared_session_cookie(worker, url)
         _EngineWorker._fetch_html(worker, "https://javdb.com/v/x", False)
         return worker._handler.get_page.call_args.kwargs["use_cookie"]
 
@@ -1697,6 +1902,144 @@ class TestLoggedInWorkerSendsCookie:
 
     def test_other_workers_keep_use_cookie_false(self):
         assert self._fetch(logged_in_worker_id=1) is False
+
+
+class TestSharedLoginSession:
+    """SHARE_LOGIN_SESSION: every worker's direct requests carry the owner's cookie."""
+
+    URL = 'https://javdb.com/v/x'
+
+    def _workers(self, share=True, owner_cookie="OLD"):
+        from javdb.spider.fetch import fetch_engine as fe
+
+        @_engine_patches
+        def build(*_mocks):
+            backend = fe.ParallelFetchBackend(
+                process_fn=lambda ctx, task: None, share_login_session=share,
+            )
+            with patch.object(fe._EngineWorker, 'start'):
+                backend.start()
+            return backend
+
+        backend = build()
+        owner, other = backend._workers
+        backend._coordinator.logged_in_worker_id = owner.worker_id
+        owner._handler.config.javdb_session_cookie = owner_cookie
+        sent = []
+        for w in (owner, other):
+            w._handler.get_page.side_effect = lambda url, w=w, **kw: sent.append(
+                kw['use_cookie'] and (kw['session_cookie'] or w._handler.config.javdb_session_cookie))
+        return backend._coordinator, owner, other, sent
+
+    def test_other_worker_sends_the_owners_cookie_and_follows_a_new_login(self):
+        _, owner, other, sent = self._workers()
+        other._fetch_html(self.URL, False)
+        owner._handler.config.javdb_session_cookie = "NEW"
+        other._fetch_html(self.URL, False)
+        assert sent == ["OLD", "NEW"]
+
+    def test_borrowed_cookie_never_replaces_the_workers_own(self):
+        coordinator, _, other, sent = self._workers()
+        other.use_cookie = True  # ad hoc run: this worker may also send its own cookie
+        other._handler.config.javdb_session_cookie = "OWN"
+        other._fetch_html(self.URL, False)
+        coordinator.logged_in_worker_id = None
+        other._fetch_html(self.URL, False)
+        coordinator.logged_in_worker_id = other.worker_id
+        other._fetch_html(self.URL, False)
+        assert sent == ["OLD", "OWN", "OWN"]
+
+    @pytest.mark.parametrize('url', [
+        'https://evil.example/v/x',
+        'http://javdb.com/v/x',
+        'https://javdb.com.evil.example/v/x',
+        'https://javdb.com@evil.example/v/x',
+    ])
+    def test_never_shared_with_another_origin(self, url):
+        _, _, other, sent = self._workers()
+        other._fetch_html(url, False)
+        assert sent == [False]
+
+    def test_stale_cookie_is_not_shared_until_replaced(self):
+        coordinator, owner, other, sent = self._workers()
+        task = SimpleNamespace(url=self.URL, entry_index='1/1', meta={}, failed_proxies=set())
+        # A worker may fetch while the remote invalidate call is still running.
+        with patch.object(coordinator, '_invalidate_do_state_if_owned',
+                          side_effect=lambda: other._fetch_html(self.URL, False)), \
+                patch.object(coordinator, '_login_and_verify_with_lease',
+                             return_value=(False, None, True)):  # parked behind a peer's login
+            coordinator.handle_login_required(
+                owner, task, 'ABC-001', queue_module.Queue(), queue_module.Queue())
+        assert coordinator.logged_in_worker_id == owner.worker_id
+        other._fetch_html(self.URL, False)
+        owner._handler.config.javdb_session_cookie = "NEW"
+        other._fetch_html(self.URL, False)
+        assert sent == [False, False, "NEW"]
+
+    @pytest.mark.parametrize('verified', [True, False])
+    def test_new_login_is_shared_only_after_verification(self, verified):
+        from javdb.spider.fetch import login_coordinator as lc
+
+        coordinator, owner, other, sent = self._workers()
+
+        def verify(*_args, **_kwargs):  # another worker fetches while it runs
+            other._fetch_html(self.URL, False)
+            return verified
+
+        with patch.object(coordinator, '_do_login_for_proxy', return_value=(True, 'NEW', None)), \
+                patch.object(coordinator, '_persist_accepted_cookie', side_effect=lambda c: c), \
+                patch.object(lc, 'LOGIN_VERIFICATION_URLS', ['/users']), \
+                patch.object(lc, 'verify_login_via_fixed_pages', side_effect=verify), \
+                patch.object(lc, '_sync_refreshed_cookie_to_explicit_api_store', return_value=True), \
+                patch.object(lc, '_publish_login_state_to_do'), \
+                patch.object(lc, 'PROCESS_LOGIN_LEDGER'):
+            coordinator._login_and_verify(owner)
+        other._fetch_html(self.URL, False)
+        assert sent == [False, "NEW" if verified else False]
+
+    def test_bypass_requests_stay_without_it(self):
+        _, _, other, sent = self._workers()
+        other._fetch_html(self.URL, True)
+        assert sent == [False]
+
+    def test_stops_when_nobody_is_logged_in(self):
+        coordinator, _, other, sent = self._workers()
+        other._fetch_html(self.URL, False)
+        coordinator.logged_in_worker_id = None
+        other._fetch_html(self.URL, False)
+        assert sent == ["OLD", False]
+
+    def test_no_cookie_to_share(self):
+        _, _, other, sent = self._workers(owner_cookie='')
+        other._fetch_html(self.URL, False)
+        assert sent == [False]
+
+    def test_switched_off(self):
+        _, owner, other, sent = self._workers(share=False)
+        other._fetch_html(self.URL, False)
+        owner._fetch_html(self.URL, False)
+        assert sent == [False, "OLD"]
+
+    def test_request_layer_sends_the_per_call_cookie(self):
+        from javdb.infra.request import RequestConfig, RequestHandler
+
+        handler = RequestHandler(config=RequestConfig(javdb_session_cookie='OWN'))
+        handler.use_curl_cffi = False
+        sent = []
+        handler._do_request = lambda url, headers, *a, **kw: (
+            sent.append(headers.get('Cookie')) or ('<html>' + 'x' * 10000, None))
+        for cookie in ('SHARED', None):
+            handler.get_page('https://javdb.com/v/x', use_cookie=True,
+                             max_retries=1, session_cookie=cookie)
+        assert sent == ['_jdb_session=SHARED', '_jdb_session=OWN']
+
+    @pytest.mark.parametrize('enabled', [True, False])
+    def test_detail_backend_follows_the_setting(self, monkeypatch, enabled):
+        from javdb.spider.detail import parallel_mode
+
+        monkeypatch.setattr(parallel_mode, 'SHARE_LOGIN_SESSION', enabled)
+        backend = parallel_mode.build_parallel_detail_backend(use_cookie=False)
+        assert backend._share_login_session is enabled
 
 
 class TestBypassLoginWallForLoggedInWorker:
@@ -1721,6 +2064,39 @@ class TestBypassLoginWallForLoggedInWorker:
         assert ctx.fetch("https://javdb.com/v/x") == self.PAGE_HTML
         assert [c.args[1] for c in worker._fetch_html.call_args_list] == [True, False]
 
+    def _run_simple(self, holds_session, bypass_first, pages):
+        """The same rule on the FetchEngine.simple cascade, which detail pages use."""
+        from javdb.spider.fetch.fetch_engine import EngineTask, FetchEngine
+
+        ctx, worker = self._ctx(holds_session, pages)
+        worker._should_prefer_bypass.return_value = bypass_first
+        worker._queue_pressure = 'normal'
+        engine = FetchEngine.simple(parse_fn=lambda html, task: html)
+        task = EngineTask(url="https://javdb.com/v/x", entry_index="1/1")
+        return engine._process_fn(ctx, task), worker
+
+    def test_simple_cascade_retries_direct_for_the_logged_in_worker(self):
+        result, worker = self._run_simple(True, True, [self.LOGIN_HTML, self.PAGE_HTML])
+        assert result == self.PAGE_HTML
+        assert [c.args[1] for c in worker._fetch_html.call_args_list] == [True, False]
+
+    def test_simple_cascade_bypass_fallback_wall_is_not_a_stale_session(self):
+        result, _ = self._run_simple(True, False, [None, self.LOGIN_HTML])
+        assert result is None
+
+    @pytest.mark.parametrize('bypass_first, pages', [(True, 1), (False, 2)])
+    def test_simple_cascade_still_raises_for_other_workers(self, bypass_first, pages):
+        from javdb.spider.fetch.fetch_engine import LoginRequired
+
+        with pytest.raises(LoginRequired):
+            self._run_simple(False, bypass_first, [None, self.LOGIN_HTML][-pages:])
+
+    def test_simple_cascade_direct_wall_is_a_stale_session(self):
+        from javdb.spider.fetch.fetch_engine import LoginRequired
+
+        with pytest.raises(LoginRequired):
+            self._run_simple(True, False, [self.LOGIN_HTML])
+
     def test_other_workers_still_raise_login_required(self):
         import pytest
         from javdb.spider.fetch.fetch_engine import LoginRequired
@@ -1728,3 +2104,195 @@ class TestBypassLoginWallForLoggedInWorker:
         ctx, _ = self._ctx(False, [self.LOGIN_HTML])
         with pytest.raises(LoginRequired):
             ctx.fetch("https://javdb.com/v/x")
+
+
+class TestPacingPerProxy:
+    """ADR-067 D3, D6, D7."""
+
+    def _worker(self):
+        from javdb.spider.fetch.fetch_engine import FetchEngine
+        from javdb.spider.runtime.context import SpiderRuntime
+        from javdb.spider.runtime.sleep import ensure_sleep_runtime
+
+        runtime = SpiderRuntime()
+        ensure_sleep_runtime(runtime)
+        engine = FetchEngine(
+            process_fn=lambda ctx, task: {"ok": True}, use_cookie=False,
+            sleep_min=0.01, sleep_max=0.02, runtime=runtime,
+        )
+        return runtime, engine
+
+    @_engine_patches
+    def test_a_penalty_stays_with_its_proxy_and_survives_the_engine(self, *_mocks):
+        _, engine = self._worker()
+        engine.start()
+        a, b = engine._workers
+        a._sleep_mgr._penalty_tracker.record_event()
+        assert a._sleep_mgr._penalty_tracker.get_penalty_factor() == 1.30
+        assert b._sleep_mgr._penalty_tracker.get_penalty_factor() == 1.0
+        engine.shutdown()
+
+        _, second = self._worker()
+        second.start()
+        assert second._workers[0]._sleep_mgr._penalty_tracker.get_penalty_factor() == 1.30
+        second.shutdown()
+
+    @_engine_patches
+    def test_pause_holds_a_worker_until_it_is_cleared(self, *_mocks):
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        runtime, engine = self._worker()
+        operator = runtime.sleep.movie_sleep_mgr
+        operator.set_pause_until_ms(int((time.time() + 60) * 1000))
+        engine.start()
+        for w in engine._workers:
+            w._startup_jitter = 0.01
+            w._interruptible_sleep = lambda s: w._stop_event.wait(min(s, 0.02))
+        engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        engine.mark_done()
+        time.sleep(0.3)
+        assert engine._backend._result_queue.empty()
+
+        operator.set_pause_until_ms(0)
+        assert [r.success for r in engine.results()] == [True]
+        engine.shutdown()
+
+    @_engine_patches
+    def test_a_pause_that_starts_during_the_wait_still_holds(self, *_mocks):
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        _, engine = self._worker()
+        engine.start()
+        planned = []
+
+        def plan_sleep(_intended=None):
+            planned.append(time.monotonic())
+            if len(planned) == 1:
+                engine.pause(1.0)  # starts while the worker waits for its slot
+            return 0.05, True
+
+        for w in engine._workers:
+            w._sleep_mgr.plan_sleep = plan_sleep
+        engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        engine.mark_done()
+        assert [r.success for r in engine.results()] == [True]
+        # The first slot passed during the pause: the request needs a new one.
+        assert len(planned) == 2
+        assert planned[1] - planned[0] >= 0.95
+        engine.shutdown()
+
+    @_engine_patches
+    def test_a_proxy_without_a_name_keeps_its_record_when_its_index_moves(self, *_mocks):
+        unnamed = {'http': 'http://127.0.0.1:7002', 'https': 'http://127.0.0.1:7002'}
+        named = {'name': 'A', 'http': 'http://127.0.0.1:7001', 'https': 'http://127.0.0.1:7001'}
+        records = []
+        for pool in ([named, unnamed], [unnamed]):  # A is banned in between
+            with patch('javdb.spider.fetch.fetch_engine.PROXY_POOL', pool):
+                _, engine = self._worker()
+                engine.start()
+                w = engine._workers[-1]
+                assert w._sleep_mgr._record is w._record
+                records.append(w._record)
+                engine.shutdown()
+        assert records[0] is records[1]
+
+    @_engine_patches
+    def test_a_stop_request_ends_the_pause(self, *_mocks):
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        runtime, engine = self._worker()
+        runtime.sleep.movie_sleep_mgr.set_pause_until_ms(int((time.time() + 60) * 1000))
+        engine.start()
+        engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        assert len(engine.shutdown()) == 1
+        assert time.monotonic() - t0 < 5
+        assert not any(w.is_alive() for w in engine._workers)
+
+    @_engine_patches
+    def test_first_request_takes_a_lease_with_its_startup_jitter(self, *_mocks):
+        from javdb.proxy.coordinator.proxy_coordinator_client import LeaseResult
+        from javdb.spider.fetch.fetch_engine import EngineTask
+        from javdb.spider.runtime.sleep import proxy_record
+
+        _, engine = self._worker()
+        engine.start()
+        coordinator = MagicMock()
+        coordinator.lease.return_value = LeaseResult(
+            wait_ms=20, penalty_factor=1.0, server_time_ms=0, reason="ok")
+        for w in engine._workers:
+            w._startup_jitter = 0.01
+            w._sleep_mgr.set_coordinator(coordinator, w.proxy_name)
+        engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        engine.mark_done()
+        assert [r.success for r in engine.results()] == [True]
+        engine.shutdown()
+        (proxy, intended_ms), _ = coordinator.lease.call_args
+        assert coordinator.lease.call_count == 1 and intended_ms == 10
+        assert proxy_record(proxy).requests == 1
+
+    @_engine_patches
+    def test_a_ban_leaves_the_pace_of_the_others_alone(self, *_mocks):
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        _, engine = self._worker()
+        engine.start()
+        a, b = engine._workers
+        before = b._sleep_mgr._effective_range()
+        for i in range(200):
+            a.task_queue.put(EngineTask(url=f'https://javdb.com/v/{i}', entry_index='x'))
+        a._handle_proxy_banned(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+        assert b._sleep_mgr._effective_range() == before
+        engine.shutdown()
+
+    @_engine_patches
+    def test_pause_holds_every_worker(self, *_mocks):
+        _, engine = self._worker()
+        engine.start()
+        engine.pause(1800)
+        assert all(1790 < w._sleep_mgr.pause_remaining() <= 1800 for w in engine._workers)
+        engine.shutdown()
+
+    @_engine_patches
+    def test_pace_leaves_out_idle_time(self, *_mocks):
+        """Waiting for work, in an engine or between two, is not the pace."""
+        from javdb.spider.fetch.fetch_engine import EngineTask
+
+        with patch('javdb.spider.fetch.fetch_engine._PACE_LOG_MIN_PAGES', 1), \
+                patch('javdb.spider.fetch.fetch_engine.logger') as log:
+            for _ in range(2):
+                time.sleep(0.6)  # between two phases
+                _, engine = self._worker()
+                engine.start()
+                for w in engine._workers:
+                    w._startup_jitter = 0.01
+                    w._process_fn = lambda ctx, task: time.sleep(0.05) or {"ok": True}
+                time.sleep(0.6)  # no task yet
+                engine.submit_task(EngineTask(url='https://javdb.com/v/a', entry_index='1/1'))
+                engine.mark_done()
+                assert len(list(engine.results())) == 1
+                engine.shutdown()
+
+        paces = [c.args[3] for c in log.info.call_args_list if "Pace:" in c.args[0]]
+        assert len(paces) == 2
+        assert all(0.05 <= pace < 0.5 for pace in paces)
+
+    @_engine_patches
+    def test_pace_line_reports_and_starts_over(self, *_mocks):
+        _, engine = self._worker()
+        engine.start()
+        engine.shutdown()
+        w = engine._workers[0]
+        w._record.pace_pages = 30
+        w._record.pace_sec = 627.0
+        w._record.first_attempt_failures[429] = 2
+
+        with patch('javdb.spider.fetch.fetch_engine.logger') as log:
+            w._log_pace()
+            w._log_pace()
+
+        log.info.assert_called_once()
+        line = log.info.call_args.args[0] % log.info.call_args.args[1:]
+        assert "30 pages, 20.9s per page, penalty 1.00" in line and "429 x2" in line
+        assert w._record.pace_pages == 0 and not w._record.first_attempt_failures

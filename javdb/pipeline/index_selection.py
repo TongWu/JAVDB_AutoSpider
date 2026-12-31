@@ -13,8 +13,10 @@ IGNORE_RELEASE_DATE_FILTER = cfg('IGNORE_RELEASE_DATE_FILTER', False)
 
 logger = logging.getLogger(__name__)
 
-_SUBTITLE_TAGS = frozenset(['含中字磁鏈', '含中字磁链', 'CnSub DL'])
-_MAGNET_TAGS = frozenset(['含磁鏈', '含磁链', 'DL'])
+# An LTX card shows 含LTX磁鏈 in place of the two older magnet labels, with its
+# Chinese subtitle as a separate 字幕 badge.
+_SUBTITLE_TAGS = frozenset(['含中字磁鏈', '含中字磁链', 'CnSub DL', '字幕', 'SUB'])
+_MAGNET_TAGS = frozenset(['含磁鏈', '含磁链', 'DL', '含LTX磁鏈', '含LTX磁链', 'LTX DL'])
 # JavDB splits the freshness badge in two: ``新種`` (an existing movie gained a
 # magnet) and ``首種`` (the movie had no resource before — its first magnet).
 # The two are mutually exclusive on a card, so both must count as today /

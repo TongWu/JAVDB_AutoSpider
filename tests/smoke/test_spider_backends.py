@@ -55,6 +55,8 @@ def test_sequential_backend_success_updates_runtime_state_and_payload(monkeypatc
         ),
     )
 
+    monkeypatch.setattr(sb.movie_sleep_mgr, 'sleep', lambda: None)
+
     backend = SequentialFetchBackend(
         object(),
         use_proxy=False,
@@ -123,7 +125,7 @@ def test_sequential_backend_failure_triggers_next_movie_sleep(monkeypatch):
 
     second = next(results)
     assert second.success is True
-    assert sleep_calls == ['movie']
+    assert sleep_calls == ['movie', 'movie']  # before the first page too
     second.acknowledge('reported')
 
 
@@ -172,6 +174,7 @@ def test_sequential_backend_skip_and_cf_fallback_keep_original_pacing(monkeypatc
     third = next(results)
     third.acknowledge('no_row')
 
+    # The first page waits its turn like any other;
     # runtime_state_changed now uses movie_sleep_mgr.sleep() (same as inter-movie pacing),
     # then skipped also triggers movie sleep before next task.
-    assert movie_sleep_calls == ['movie', 'movie']
+    assert movie_sleep_calls == ['movie', 'movie', 'movie']

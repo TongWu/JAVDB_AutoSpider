@@ -200,7 +200,7 @@ the Cloudflare Worker backend reports it as false.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PROXY_POOL` | `list[dict]` | *(see below)* | List of proxy dictionaries. Each entry has keys `name` (optional label), `http`, and `https`. In `single` mode only the first entry is used. In `pool` mode all entries participate with automatic failover. Supported schemes: `http://`, `https://`, `socks5://` (requires `pip install requests[socks]`). Authenticated proxies use the format `http://user:pass@host:port` -- URL-encode special characters in the password (e.g. `@` becomes `%40`). |
+| `PROXY_POOL` | `list[dict]` | *(see below)* | List of proxy dictionaries. Each entry has keys `name` (optional; without it the spider uses `proxy-` and a hash of the host and port), `http`, and `https`. In `single` mode only the first entry is used. In `pool` mode all entries participate with automatic failover. Supported schemes: `http://`, `https://`, `socks5://` (requires `pip install requests[socks]`). Authenticated proxies use the format `http://user:pass@host:port` -- URL-encode special characters in the password (e.g. `@` becomes `%40`). |
 | `PROXY_POOL_MAX_FAILURES` | `int` | `3` | Maximum consecutive failures before a proxy is banned for the current session. Ban records are session-scoped (in-memory only) and reset on each new run. Only applies when `PROXY_MODE = 'pool'`. |
 
 **Default `PROXY_POOL` structure:**
@@ -342,6 +342,7 @@ custom-URL scraping (e.g. actor pages, user watchlists).
 | `JAVDB_USERNAME` | `str` | `''` | JavDB email or username. |
 | `JAVDB_PASSWORD` | `str` | `''` | JavDB password. |
 | `JAVDB_SESSION_COOKIE` | `str` | `''` | JavDB `_jdb_session` cookie value. Can be set manually from browser DevTools (*Application > Cookies*) or auto-updated by the login script. |
+| `SHARE_LOGIN_SESSION` | `bool` | `True` | Parallel detail workers all send the login session's cookie on direct detail-page requests. `False`: only the worker that owns the login does. On GitHub Actions, set the repository variable of the same name. See [JavDB Login](javdb-login.md#sharing-the-session-across-proxies). |
 
 ### GPT-Based Captcha Solving
 
@@ -368,11 +369,51 @@ API endpoint is supported (e.g. `api.gpt.ge`, `api.openai.com`).
 
 ### Sleep Tuning
 
-Sleep intervals between requests are auto-tuned by the adaptive
-`MovieSleepManager`. You generally do not need to configure these. For CI or
-testing, override via the environment variable `VAR_MOVIE_SLEEP` (e.g.
-`"0,0"`). All cooldowns (CloudFlare, fallback, login retry) are derived
-adaptively from the sleep manager.
+Every job runs at one pace, whatever its size: each proxy waits a random
+8.4 to 34.4 seconds before a page, which gives about 21 seconds per page
+([ADR-067](../../../design/ADR-067-Crawl-Pacing/ADR-067-crawl-pacing.md)).
+You generally do not need to configure this.
+
+- A Cloudflare challenge or an HTTP 403, 429 or 503 from JavDB slows that one
+  proxy down by up to 2x for 5 minutes. Nothing speeds the crawl up.
+- `VAR_MOVIE_SLEEP="min,max"` (GitHub Actions variable `MOVIE_SLEEP`)
+  overrides the range. A lower range is faster than anything tested and can
+  get proxies banned for days.
+- A hard limit applies on top: 3 requests in 30 seconds, 22 in 5 minutes and
+  110 in 30 minutes per proxy. The Proxy Coordinator enforces it across
+  runners; without one, each runner enforces it alone.
+- All cooldowns (CloudFlare, fallback, login retry) are derived from the range.
+
+### Bulk Jobs
+
+The torrent quality backfill and the movie metadata backfill fetch far more
+pages than a daily run and share its proxies. When they use a proxy, they
+check these rules as they go:
+
+| Condition | Reaction |
+|---|---|
+| 19:40 to 22:30 Singapore time (daily ingestion and subscription monitor) | Stop |
+| 2,400 requests on one proxy since the job started | Stop |
+| The job got a proxy banned | Stop |
+| JavDB pushed back against two proxies within 10 minutes | Pause for 30 minutes; the second time, for most of the pool at once, or when the pause would end after 19:40, stop |
+
+A stop is not an error: the job logs the reason, exits 0 and can be run again
+to continue. After a ban, find the cause first.
+
+A new run counts from zero, whatever the reason for the stop. Within 24 hours
+of the last run, for example when you go on after 22:30:
+
+- **Torrent quality backfill:** pass the count on, with `requests_so_far` in
+  `BackfillTorrentQuality.yml` or `--requests-so-far` on the command line. The
+  last run prints the value. After the request limit, wait 24 hours.
+- **Movie metadata backfill:** it cannot take over a count, so wait 24 hours.
+
+`BackfillTorrentQuality.yml` runs each batch as its own process. It passes the
+request count from batch to batch, but each batch looks for push-back on its own.
+
+The torrent quality backfill checks the rules between batches of 50 movies. On a
+single proxy such a batch takes about 18 minutes, so use a smaller `--batch-size`
+if the job may still be running at 19:40.
 
 ---
 
@@ -429,7 +470,7 @@ Controls which movies are included in reports and whether re-download (re-acquir
 |---|---|---|---|
 | `IGNORE_RELEASE_DATE_FILTER` | `bool` | `False` | When `True`, parse all entries with subtitle tags regardless of release date. When `False`, only parse entries that have both subtitle tags AND today/yesterday release tags. Can also be set via CLI flag `--ignore-release-date`. |
 | `INCLUDE_DOWNLOADED_IN_REPORT` | `bool` | `False` | When `True`, include movies in the report even if all torrent categories are already downloaded (marked with `[DOWNLOADED PREVIOUSLY]`). When `False`, skip fully-downloaded movies. |
-| `ENABLE_REDOWNLOAD` | `bool` | `False` | Enable re-download mode (acquiring a higher-quality release of an already-downloaded movie, `洗版`). When enabled, the spider checks if a same-category torrent is significantly larger than the previously downloaded one and triggers a re-download. |
+| `ENABLE_REDOWNLOAD` | `bool` | `False` | Enable re-download mode (acquiring a higher-quality release of an already-downloaded movie, `洗版`). When enabled, the spider checks if a same-category torrent is significantly larger than the previously downloaded one and triggers a re-download. An ordinary hacked torrent is also upgraded to an LTX one, whatever the sizes. |
 | `REDOWNLOAD_SIZE_THRESHOLD` | `float` | `0.30` | Size increase threshold for re-download. `0.30` means a new torrent must be at least 30% larger than the existing one to trigger a re-download. Only applies when `ENABLE_REDOWNLOAD = True`. |
 
 ---
@@ -472,13 +513,14 @@ links from qBittorrent and submits them as offline downloads to PikPak.
 A qBittorrent torrent (and its files) is deleted only after PikPak reports the
 offline task complete. Every accepted task is first recorded in `PikpakHistory`
 as `submitted` (with the task id), before anything is paused or deleted in
-qBittorrent. Until the task completes the torrent stays paused; each later bridge run re-checks it — complete →
+qBittorrent. Until the task completes the torrent stays paused. The bridge checks new tasks once, 30 seconds after the last submission, and each later run re-checks the rest — complete →
 delete from qBittorrent and mark `success`, failed → resume the torrent and mark
 `failed`. A task still not complete 7 days after submission is treated as failed
 (torrent resumed), and that torrent is not submitted to PikPak again; it stays in
 qBittorrent. The exception is an expiry recorded while the PikPak task list could
-not be read, or with an empty task phase: that torrent is submitted (and paused) once more on the next run. Re-adding the same torrent does not change this. To retry, append a newer `PikpakHistory` row for the hash (for example `TransferStatus` `failed`, `ErrorMessage` `manual retry`); deleting the expiry row instead would revive the older `submitted` row, which only expires again. Any failed submission also resumes the torrent, so nothing is
+not be read, or with an empty task phase: that torrent is submitted (and paused) once more on the next run. A torrent whose PikPak task failed with `File deleted` (the file was removed on PikPak) is not submitted again either; it stays in qBittorrent. Re-adding the same torrent does not change this. To retry, append a newer `PikpakHistory` row for the hash (for example `TransferStatus` `failed`, `ErrorMessage` `manual retry`); deleting that `failed` row instead would revive the older `submitted` row, which only fails the same way again. A torrent that failed with `Task connection timeout` is not submitted again either: another torrent [replaces it](../developer/history-system.md#dead-torrent-replacement) (database mode only). Any failed submission also resumes the torrent, so nothing is
 left paused without a pending PikPak task.
+A `submitted` task with no copy left in any qBittorrent instance is marked `success` once PikPak reports it complete; one that PikPak does not confirm stays `submitted`. This updates the database only, not the CSV history.
 
 Once the qBittorrent copy is deleted, the torrent's `AcquisitionOutcome` row
 becomes `offloaded` (not `completed`). A PikPak-only copy does not release a
@@ -502,6 +544,23 @@ migration validation, not for real purges).
 | `PIKPAK_LOG_FILE` | `str` | `'logs/pikpak_bridge.log'` | Log file path for PikPak bridge operations. |
 | `PIKPAK_REQUEST_DELAY` | `int` | `2` | Delay in seconds between PikPak offline download requests to avoid rate limiting. |
 | `PIKPAK_ROOT_FOLDER` | `str` | `'/Javdb_AutoSpider'` | Root folder on PikPak for offline downloads. Torrents are stored under `{PIKPAK_ROOT_FOLDER}/{qB category}`, e.g. a torrent in qBittorrent category "Ad Hoc" lands in `/Javdb_AutoSpider/Ad Hoc`. Missing folders are auto-created. Override at runtime via `--root-folder` or the GitHub Variable `PIKPAK_ROOT_FOLDER`. |
+| `LTX_ED2K_ENABLED` | `bool` | `False` | Queue LTX releases that JavDB lists only as `ed2k://` links, for [`apps.cli.pikpak.ltx_ed2k`](../developer/cli-reference.md#ltx-ed2k-links). Works only on detail pages fetched while logged in to JavDB. |
+
+### aMule
+
+Sends `ed2k://` links to aMule through amuleapi, the REST daemon of aMule 3.1+.
+Used by [`apps.cli.amule.*`](../developer/cli-reference.md#amule) and, before PikPak, by [LTX ed2k links](../developer/cli-reference.md#ltx-ed2k-links).
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `AMULE_API_URL` | `str` | `''` | Address of amuleapi, e.g. `https://amule.example.com`. A trailing `/api/v1` is optional. Must be `https://`; `http://` is accepted only for localhost. |
+| `AMULE_API_PASSWORD` | `str` | `''` | amuleapi **admin** password. This is not the External Connections password. |
+
+- Use aMule 3.2.0 or later: it fixes security problems in the remote-control port.
+- amuleapi has no TLS. Keep it on localhost and put an HTTPS reverse proxy or tunnel in front.
+- Do not expose the External Connections port (4712) or amuleweb (4711) to the internet.
+- To keep these downloads in their own folder, create a category named exactly `JavDB LTX` in aMule and set its folder. New links go into it. Without it, they go into the default category.
+- Submissions are recorded in `PikpakHistory` as `amule_submitted`, `amule_success` or `amule_failed`, so the PikPak queue page lists them too.
 
 ---
 
@@ -534,7 +593,7 @@ download" priority inside torrents. For newly added torrents, it waits up to
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `QB_FILE_FILTER_MIN_SIZE_MB` | `int` | `100` | Minimum file size in MB. Files smaller than this threshold are set to "do not download" priority. |
+| `QB_FILE_FILTER_MIN_SIZE_MB` | `int` | `100` | Minimum file size in MB. Files smaller than this threshold are set to "do not download" priority, except external subtitle files. |
 | `QB_FILE_FILTER_LOG_FILE` | `str` | `'logs/qb_file_filter.log'` | Log file path for the file filter script. |
 
 ### Torrent Quality Evidence (ADR-024)
@@ -728,7 +787,7 @@ runtime by various modules.
 | `LOG_LEVEL` | `str` | `'INFO'` | Overrides the `LOG_LEVEL` in `config.py` when set as an environment variable. |
 | `LOG_STYLE` | `str` | `'compact'` | Log output format. `'compact'` -- concise single-line. `'plain'` -- standard format. `'verbose'` -- full 4-field format. |
 | `LOG_GITHUB_GROUPS` | `str` | `'auto'` | GitHub Actions log grouping. `'on'` -- always emit `::group::` markers. `'off'` -- never. `'auto'` -- detect CI environment. |
-| `VAR_MOVIE_SLEEP` | `str` | *(none)* | Override adaptive sleep range as `"min,max"` in seconds, e.g. `"0,0"` for CI. |
+| `VAR_MOVIE_SLEEP` | `str` | *(none)* | Override the sleep range as `"min,max"` in seconds. See [Sleep Tuning](#sleep-tuning). |
 
 ### 16.3 Docker-Specific `.env` (`docker/.env.example`)
 

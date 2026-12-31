@@ -751,6 +751,38 @@ def test_daily_reports_artifact_skips_rebuildable_d1_outputs():
     assert 'find "$REPORTS_DIR/Dedup" -name "*.csv" -type f' not in text
 
 
+@pytest.mark.parametrize("exported", [True, False])
+@pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda p: p.name)
+def test_reports_artifact_ships_dedup_history_exported_by_this_run(workflow, exported, tmp_path):
+    """The email job checks out the repo afresh, so tonight's export only reaches it via the artifact."""
+    steps = yaml.safe_load(_workflow_text(workflow))["jobs"]["run-pipeline"]["steps"]
+    script = next(s["run"] for s in steps if s.get("name") == "Encrypt and upload reports artifact")
+    script = script.replace("${{ steps.spider.outputs.csv_filename }}", "")
+
+    history = tmp_path / "reports" / "dedup_history.csv"
+    history.parent.mkdir()
+    history.write_text("last week\n")
+    (history.parent / "rclone_inventory.csv").write_text("inventory\n")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "base"]):
+        subprocess.run([*git, *args], cwd=tmp_path, check=True)
+    if exported:
+        history.write_text("tonight\n")
+
+    env = {**os.environ, "ARTIFACT_KEY": "k", "REPORTS_DIR": "reports", "STORAGE_BACKEND": "d1", "DEDUP_CSV_PATH": ""}
+    subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=env, check=True)
+    names = subprocess.run(
+        ["bash", "-c", "openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 "
+         "-in encrypted_artifacts/reports.tar.gz.enc -pass pass:k | tar -tzf -"],
+        cwd=tmp_path, check=True, capture_output=True, text=True,
+    ).stdout.split()
+
+    assert "reports/rclone_inventory.csv" in names
+    # An unchanged checkout copy must stay out: commit-results would lay it
+    # over a newer export that another workflow pushed meanwhile.
+    assert ("reports/dedup_history.csv" in names) is exported
+
+
 @pytest.mark.parametrize("workflow", D1_STAGING_WORKFLOWS, ids=lambda p: p.name)
 def test_d1_state_files_are_staged_for_private_workflows(workflow):
     text = _workflow_text(workflow)

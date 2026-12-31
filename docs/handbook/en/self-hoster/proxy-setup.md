@@ -18,6 +18,9 @@ PROXY_POOL = [
 PROXY_POOL_MAX_FAILURES = 3  # Max failures before banning proxy for this session
 ```
 
+On GitHub Actions the pool comes from the `PROXY_POOL_JSON` secret or from the
+[coordinator's proxy roster](proxy-coordinator.md#22-proxy-roster-adr-065).
+
 ### Pool Features
 
 - **Automatic Switching** — When one proxy fails, automatically switches to another

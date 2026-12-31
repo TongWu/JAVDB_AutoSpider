@@ -17,6 +17,7 @@ import pytest
 import javdb.integrations.pikpak.bridge.service as svc
 
 HASH = "a" * 40
+_REAL_LOAD_EXPIRED = svc.load_expired_pikpak_hashes  # the ``bridge`` fixture stubs it
 TORRENT = {
     "hash": HASH,
     "name": "Stalled torrent",
@@ -94,6 +95,7 @@ def bridge(monkeypatch):
     monkeypatch.setattr(svc, "QBittorrentClient", FakeQB)
     monkeypatch.setattr(svc, "QB_URL_ADHOC", "")
     monkeypatch.setattr(svc, "PIKPAK_REQUEST_DELAY", 0)
+    monkeypatch.setattr(svc, "PIKPAK_FINISH_WAIT", 0, raising=False)
     monkeypatch.setattr(svc, "initialize_proxy_helper", lambda *a, **k: None)
     monkeypatch.setattr(svc, "should_proxy_module", lambda *a, **k: False)
     monkeypatch.setattr(svc, "qb_base_url_candidates", lambda *a, **k: ["http://qb"])
@@ -169,6 +171,38 @@ def test_instantly_complete_task_deletes_with_files(bridge, batch_mode, monkeypa
     ]
     assert bridge.history[0][2].startswith("task-1" + svc._SUBMITTED_AT_SEP)
     assert result["successful_count"] == 1
+    assert result["errors"] == []
+
+
+@pytest.mark.parametrize("batch_mode", [True, False])
+def test_task_finished_within_the_run_is_finalized_at_once(bridge, batch_mode):
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    result = bridge(batch_mode)
+
+    assert FakeQB.last.deleted == [([HASH], True)]
+    assert [(h, s) for h, s, _ in bridge.history] == [
+        (HASH, svc.PIKPAK_STATUS_SUBMITTED), (HASH, "success"),
+    ]
+    assert bridge.offloaded == [HASH]
+    assert result["successful_count"] == 1
+    assert result["errors"] == []
+
+
+@pytest.mark.parametrize("phase", [svc.PIKPAK_PHASE_ERROR, "list unreadable"])
+def test_unconfirmed_new_task_waits_for_the_next_run(bridge, monkeypatch, phase):
+    if phase == svc.PIKPAK_PHASE_ERROR:
+        FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": phase}]}]
+    else:
+        async def broken(*a):
+            raise RuntimeError("PikPak down")
+        monkeypatch.setattr(svc, "fetch_pikpak_task_phases", broken)
+
+    result = bridge()
+
+    qb = FakeQB.last
+    assert (qb.deleted, qb.started, qb.stopped) == ([], [], [[HASH]])
+    assert [s for _, s, _ in bridge.history] == [svc.PIKPAK_STATUS_SUBMITTED]
     assert result["errors"] == []
 
 
@@ -319,7 +353,7 @@ def test_load_expired_reads_csv_history_in_csv_mode(monkeypatch, tmp_path):
     assert svc.load_expired_pikpak_hashes() == {"h1"}
 
 
-def test_load_expired_fails_open_on_read_error(monkeypatch):
+def test_load_expired_reports_unreadable_history(monkeypatch):
     class BrokenRepo:
         def load_pikpak_history(self):
             raise RuntimeError("d1 down")
@@ -329,8 +363,112 @@ def test_load_expired_fails_open_on_read_error(monkeypatch):
     monkeypatch.setattr(config, "use_sqlite", lambda: True)
     monkeypatch.setattr(ops_repo, "OperationsRepo", BrokenRepo)
 
-    assert svc.load_expired_pikpak_hashes() == set()
+    assert svc.load_expired_pikpak_hashes() is None  # not "nothing is blocked"
     assert svc.load_submitted_pikpak_tasks() == {}
+
+
+# Without the history the bridge cannot tell which torrents must not go to
+# PikPak again, so it submits nothing new and reports the run as failed.
+@pytest.mark.parametrize("batch_mode", [True, False])
+def test_unreadable_history_submits_nothing(bridge, monkeypatch, batch_mode):
+    monkeypatch.setattr(svc, "load_expired_pikpak_hashes", lambda: None)
+
+    result = bridge(batch_mode)
+
+    assert FakePikPak.instances_downloads == []
+    qb = FakeQB.last
+    assert (qb.deleted, qb.stopped, qb.started) == ([], [], [])
+    assert bridge.history == []
+    assert len(result["errors"]) == 1
+
+
+# A file removed on PikPak would only fill the drive a second time, and PikPak
+# cannot reach a timed-out torrent (ADR-068; CSV mode keeps resubmitting it).
+@pytest.mark.parametrize("message, db_mode, skipped", [
+    ("File deleted", True, True),
+    ("Task connection timeout, unable to be added", True, True),
+    ("Task connection timeout, unable to be added", False, False),
+    (None, True, False),
+])
+def test_final_pikpak_failures_block_resubmission(bridge, monkeypatch, message, db_mode, skipped):
+    monkeypatch.setattr("javdb.infra.config.use_sqlite", lambda: db_mode)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", datetime.now())})
+    FakePikPak.list_pages = [
+        {"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_ERROR, "message": message}]},
+    ]
+
+    bridge()
+
+    # Handed back to qB and recorded, never deleted.
+    qb = FakeQB.last
+    assert (qb.deleted, qb.started) == ([], [[HASH]])
+    [(_, status, error_msg)] = bridge.history
+    assert status == "failed"
+
+    # The next run reads that row back.
+    monkeypatch.setattr(svc, "_latest_pikpak_history_rows", lambda: {
+        HASH: {"TorrentHash": HASH, "TransferStatus": status, "ErrorMessage": error_msg},
+    })
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {})
+    monkeypatch.setattr(svc, "load_expired_pikpak_hashes", _REAL_LOAD_EXPIRED)
+
+    bridge()
+
+    assert FakePikPak.instances_downloads == ([] if skipped else [TORRENT["magnet_uri"]])
+
+
+# ADR-068 D7: the dead torrent goes only once a later torrent is on PikPak.
+@pytest.mark.parametrize("case, deleted", [
+    ("partial data", [([HASH], True)]),
+    ("no data", [([HASH], False)]),
+    ("not replaced", []),
+    ("added after the replacement", []),
+    ("younger copy on this instance", []),
+    ("finished itself", []),
+    ("only finished or in library", []),
+    ("dry run", []),
+    ("finished after the scan", []),
+    ("added again after the scan", []),
+])
+def test_replaced_dead_torrent_is_deleted(bridge, monkeypatch, case, deleted):
+    copy = dict(TORRENT, progress=0.4, completed=1000)
+    finished = {"ABC-001": (datetime.now() - timedelta(days=2)).isoformat() + "Z"}
+    if case == "no data":
+        copy["completed"] = 0
+    elif case == "not replaced":
+        finished = {}
+    elif case == "added after the replacement":
+        copy["added_on"] = datetime.now().timestamp()
+    elif case == "younger copy on this instance":
+        # The hash is dead because of an older copy on the other qB instance.
+        copy["added_on"] = (datetime.now() - timedelta(days=7)).timestamp()
+    elif case == "finished itself":
+        copy["progress"] = 1
+    elif case == "only finished or in library":
+        finished = {"ABC-001": ""}
+    repo = SimpleNamespace(list_dead_torrents=lambda: {HASH: "ABC-001"},
+                           obtained_by_video_code=lambda codes: finished)
+    monkeypatch.setattr(svc, "open_outcome_repo", lambda: contextlib.nullcontext(repo))
+    monkeypatch.setattr("javdb.infra.config.use_sqlite", lambda: True)
+
+    # qB is asked again right before the delete: the scan may be stale.
+    current = dict(copy)
+    if case == "finished after the scan":
+        current["progress"] = 1
+    elif case == "added again after the scan":
+        current["added_on"] = datetime.now().timestamp()
+    client = FakeQB()
+    client.get_torrents_by_hashes = lambda hashes: [current]
+    svc._delete_replaced_dead_torrents([(client, copy)], dry_run=case == "dry run")
+    assert client.deleted == deleted
+
+
+def test_bridge_cleans_up_before_it_submits(bridge, monkeypatch):
+    seen = []
+    monkeypatch.setattr(svc, "_delete_replaced_dead_torrents",
+                        lambda copies, dry_run: seen.append((len(copies), dry_run)))
+    bridge()
+    assert seen == [(1, False)]
 
 
 # A hash whose PikPak task expired is handed back to qB for good: re-submitting
@@ -480,6 +618,24 @@ def test_submitted_past_deadline_when_phase_query_fails(bridge, monkeypatch):
     assert [(h, s) for h, s, _ in bridge.history] == [(HASH, "failed")]
     # An unreadable PikPak task list is a systemic failure.
     assert any("task list unreadable" in e for e in result["errors"])
+
+
+# The copy was added again, or qB stopped answering, while the bridge waited for
+# the task it had just submitted: the next run decides.
+@pytest.mark.parametrize("lookup", ["added again", "fails"])
+def test_new_task_is_not_finalized_on_an_unconfirmed_copy(bridge, monkeypatch, lookup):
+    def by_hash(self, hashes):
+        if lookup == "fails":
+            raise RuntimeError("qB down")
+        return [dict(TORRENT, added_on=(datetime.now() + timedelta(seconds=1)).timestamp())]
+
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", by_hash)
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    assert FakeQB.last.deleted == []
+    assert [s for _, s, _ in bridge.history] == ["submitted"]
 
 
 @pytest.mark.parametrize("batch_mode", [True, False])
@@ -787,3 +943,241 @@ def test_csv_only_mode_skips_offloaded_mark(bridge, monkeypatch):
     assert FakeQB.last.deleted == [([HASH], True)]
     assert result["successful_count"] == 1
     assert not result["errors"]
+
+
+# The run was interrupted between the qB delete and the 'success' row, then the
+# same hash was added again: the old PikPak task must not delete the new copy.
+@pytest.mark.parametrize("in_scan", [True, False])
+def test_old_submission_does_not_own_a_re_added_torrent(bridge, monkeypatch, in_scan):
+    re_added = dict(TORRENT, added_on=datetime.now().timestamp())
+    monkeypatch.setattr(
+        FakeQB, "get_torrents_multiple_categories",
+        lambda self, c, torrent_filter="downloading": [dict(re_added)] if in_scan else [],
+    )
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", lambda self, hashes: [dict(re_added)])
+    submitted_at = datetime.now() - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", submitted_at)})
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    qb = FakeQB.last
+    assert (qb.deleted, qb.stopped, qb.started) == ([], [], [])
+    assert bridge.history == []
+    assert FakePikPak.instances_downloads == []  # younger than the --days cutoff
+
+
+# The paused copy on one instance is still finalized; the newer copy that was
+# added to the other instance after the submission is left alone.
+def test_old_submission_finalizes_only_its_own_copy(bridge, monkeypatch):
+    clients = {}
+
+    class TwoQB(FakeQB):
+        def __init__(self, candidates, *a, **k):
+            super().__init__()
+            clients[candidates[0]] = self
+            self.torrent = dict(TORRENT)
+            if candidates == ["http://adhoc"]:
+                self.torrent["added_on"] = datetime.now().timestamp()
+
+        def get_torrents_multiple_categories(self, categories, torrent_filter="downloading"):
+            return [dict(self.torrent)]
+
+        def get_torrents_by_hashes(self, hashes):
+            return [dict(self.torrent)]
+
+    monkeypatch.setattr(svc, "QBittorrentClient", TwoQB)
+    monkeypatch.setattr(svc, "QB_URL_ADHOC", "http://adhoc")
+    monkeypatch.setattr(svc, "qb_base_url_candidates", lambda url=None, **k: [url or "http://qb"])
+    submitted_at = datetime.now() - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", submitted_at)})
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    assert clients["http://qb"].deleted == [([HASH], True)]
+    assert clients["http://adhoc"].deleted == []
+    assert bridge.history == [(HASH, "success", None)]
+    assert bridge.offloaded == []  # the outcome row now tracks the newer copy
+
+
+# The unchecked instance may still hold the paused copy: neither drop the old
+# task nor let it act on the newer copy.
+def test_re_added_torrent_waits_while_another_instance_is_unchecked(bridge, monkeypatch):
+    clients = {}
+
+    class TwoQB(FakeQB):
+        def __init__(self, candidates, *a, **k):
+            super().__init__()
+            clients[candidates[0]] = self
+            self.adhoc = candidates == ["http://adhoc"]
+
+        def get_torrents_multiple_categories(self, categories, torrent_filter="downloading"):
+            return [] if self.adhoc else [dict(TORRENT)]
+
+        def get_torrents_by_hashes(self, hashes):
+            if self.adhoc:
+                raise RuntimeError("qB lookup down")
+            return [dict(TORRENT)]
+
+    monkeypatch.setattr(svc, "QBittorrentClient", TwoQB)
+    monkeypatch.setattr(svc, "QB_URL_ADHOC", "http://adhoc")
+    monkeypatch.setattr(svc, "qb_base_url_candidates", lambda url=None, **k: [url or "http://qb"])
+    submitted_at = datetime.fromtimestamp(TORRENT["added_on"]) - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", submitted_at)})
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    qb = clients["http://qb"]
+    assert (qb.deleted, qb.stopped, qb.started) == ([], [], [])
+    assert FakePikPak.instances_downloads == []
+    assert bridge.history == []
+
+
+# Once the old task is dropped, the newer copy follows the ordinary path: its
+# own finished transfer marks the outcome offloaded.
+def test_re_added_torrent_is_offloaded_by_its_own_task(bridge, monkeypatch):
+    submitted_at = datetime.fromtimestamp(TORRENT["added_on"]) - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-0", submitted_at)})
+    FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
+
+    bridge()
+
+    assert FakeQB.last.deleted == [([HASH], True)]
+    assert bridge.offloaded == [HASH]
+
+
+# The paused copy was replaced between the category scan and the hash lookup.
+# qB reports whole seconds, so an equal timestamp also counts as newer.
+@pytest.mark.parametrize("added_after", [timedelta(0), timedelta(hours=1)])
+def test_copy_replaced_after_the_scan_is_left_alone(bridge, monkeypatch, added_after):
+    submitted_at = (datetime.now() - timedelta(days=1)).replace(microsecond=0)
+    replaced = dict(TORRENT, added_on=(submitted_at + added_after).timestamp())
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", lambda self, hashes: [dict(replaced)])
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-1", submitted_at)})
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-1", "phase": svc.PIKPAK_PHASE_COMPLETE}]}]
+
+    bridge()
+
+    qb = FakeQB.last
+    assert (qb.deleted, qb.stopped, qb.started) == ([], [], [])
+    assert FakePikPak.instances_downloads == []
+    assert bridge.history == []
+
+
+# A newer copy the category scan does not cover survives the transfer, so the
+# outcome row stays with it.
+def test_re_added_copy_outside_the_scan_keeps_its_outcome(bridge, monkeypatch):
+    clients = {}
+
+    class TwoQB(FakeQB):
+        def __init__(self, candidates, *a, **k):
+            super().__init__()
+            clients[candidates[0]] = self
+            self.adhoc = candidates == ["http://adhoc"]
+
+        def get_torrents_multiple_categories(self, categories, torrent_filter="downloading"):
+            return [] if self.adhoc else [dict(TORRENT)]
+
+        def get_torrents_by_hashes(self, hashes):
+            return [dict(TORRENT)]
+
+    monkeypatch.setattr(svc, "QBittorrentClient", TwoQB)
+    monkeypatch.setattr(svc, "QB_URL_ADHOC", "http://adhoc")
+    monkeypatch.setattr(svc, "qb_base_url_candidates", lambda url=None, **k: [url or "http://qb"])
+    submitted_at = datetime.fromtimestamp(TORRENT["added_on"]) - timedelta(days=1)
+    monkeypatch.setattr(svc, "load_submitted_pikpak_tasks", lambda: {HASH: ("task-0", submitted_at)})
+    FakePikPak.submit_phase = svc.PIKPAK_PHASE_COMPLETE
+
+    bridge()
+
+    assert clients["http://qb"].deleted == [([HASH], True)]
+    assert clients["http://adhoc"].deleted == []
+    assert bridge.offloaded == []
+
+
+# Regression: while the hash lookup failed (HTTP 414), completed tasks lost
+# their qB copy but stayed 'submitted', and no later run looked at them again.
+GONE = "b" * 40
+GONE_AT = datetime(2026, 11, 24, 20, 30)
+GONE_ROW = (GONE, "task-gone submitted_at=2026-11-24 20:30:00")
+
+
+@pytest.fixture
+def closed(bridge, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        svc, "_close_submitted_history",
+        lambda submissions, session_id: calls.append(list(submissions)) or len(submissions),
+    )
+    monkeypatch.setattr(
+        svc, "load_submitted_pikpak_tasks", lambda: {GONE: ("task-gone", GONE_AT)},
+    )
+    return calls
+
+
+def _gone_task(phase):
+    FakePikPak.list_pages = [{"tasks": [{"id": "task-gone", "phase": phase}]}]
+
+
+def test_completed_task_without_a_qb_copy_is_closed(bridge, closed):
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    result = bridge()
+
+    assert closed == [[GONE_ROW]]
+    assert FakeQB.last.deleted == []
+    assert result["errors"] == []
+
+
+def test_completed_task_is_closed_when_qb_has_nothing_to_process(bridge, closed, monkeypatch):
+    monkeypatch.setattr(FakeQB, "get_torrents_multiple_categories", lambda self, c, torrent_filter="downloading": [])
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    result = bridge()
+
+    assert closed == [[GONE_ROW]]
+    assert result["errors"] == []
+
+
+@pytest.mark.parametrize("phase", ["PHASE_TYPE_RUNNING", svc.PIKPAK_PHASE_ERROR, None])
+def test_unconfirmed_task_without_a_qb_copy_stays_submitted(bridge, closed, phase):
+    if phase:
+        _gone_task(phase)
+
+    bridge()
+
+    assert closed == []
+
+
+def test_missing_qb_copy_is_not_trusted_after_a_failed_lookup(bridge, closed, monkeypatch):
+    def boom(self, hashes):
+        raise RuntimeError("qB lookup down")
+
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", boom)
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    bridge()
+
+    assert closed == []
+
+
+def test_task_with_a_newer_qb_copy_is_not_closed(bridge, closed, monkeypatch):
+    newer = {**TORRENT, "hash": GONE, "added_on": (datetime.now() + timedelta(hours=1)).timestamp()}
+    monkeypatch.setattr(FakeQB, "get_torrents_by_hashes", lambda self, hashes: [newer])
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    bridge()
+
+    assert closed == []
+
+
+def test_failed_close_is_reported(bridge, closed, monkeypatch):
+    def boom(submissions, session_id):
+        raise RuntimeError("D1 down")
+
+    monkeypatch.setattr(svc, "_close_submitted_history", boom)
+    _gone_task(svc.PIKPAK_PHASE_COMPLETE)
+
+    assert len(bridge()["errors"]) == 1

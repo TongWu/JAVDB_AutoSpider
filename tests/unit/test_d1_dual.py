@@ -1194,6 +1194,37 @@ def test_400_network_connection_lost_treated_as_transient(monkeypatch, d1_conn, 
     assert len(no_sleep) == 1
 
 
+def test_401_authentication_error_treated_as_transient(monkeypatch, d1_conn, no_sleep):
+    """CF intermittently returns HTTP 401 + code 10000 "Authentication error"
+    for a valid token. On 2026-12-18 one such blip failed commit_session
+    (DailyIngestion run 50290939556) while calls seconds before and after
+    succeeded with the same token. It must be retried, not raised as
+    permanent; a genuinely bad token still fails after bounded retries.
+    """
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append(json)
+        if len(calls) == 1:
+            return _FakeResponse(
+                status_code=401,
+                json_body={
+                    "success": False,
+                    "errors": [{"code": 10000, "message": "Authentication error"}],
+                },
+            )
+        return _FakeResponse(
+            status_code=200,
+            json_body={"success": True, "result": [{"meta": {"changes": 1}, "results": []}]},
+        )
+
+    monkeypatch.setattr(d1_conn, "_post_request", fake_post)
+    cur = d1_conn.execute("INSERT INTO x VALUES (1)")
+    assert cur.rowcount == 1
+    assert len(calls) == 2
+    assert len(no_sleep) == 1
+
+
 def test_export_lock_backoff_capped_by_max_sleep(monkeypatch, d1_conn, no_sleep):
     """Even with the export floor, backoff is bounded by D1_RETRY_MAX_SLEEP_SEC."""
     monkeypatch.setattr(_d1_client_module, "_RETRY_MAX_SLEEP_SEC", 5.0)

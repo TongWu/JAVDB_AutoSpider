@@ -84,6 +84,20 @@ def _empty_index_result(
     }
 
 
+def detail_entry(href: str, video_code: str) -> dict:
+    """Index entry for a detail page that is not taken from an index page."""
+    return {
+        'href': href,
+        'video_code': video_code,
+        'page': 0,
+        'actor': '',
+        'rate': '',
+        'comment_number': '',
+        'is_today_release': False,
+        'is_yesterday_release': False,
+    }
+
+
 def load_href_file_entries(path: str) -> list[dict]:
     """Read detail-page entries for an ``--href-file`` (backfill) run.
 
@@ -112,16 +126,7 @@ def load_href_file_entries(path: str) -> list[dict]:
                 )
                 continue
             seen.add(href)
-            entries.append({
-                'href': href,
-                'video_code': video_code,
-                'page': 0,
-                'actor': '',
-                'rate': '',
-                'comment_number': '',
-                'is_today_release': False,
-                'is_yesterday_release': False,
-            })
+            entries.append(detail_entry(href, video_code))
     return entries
 
 
@@ -212,9 +217,6 @@ def fetch_all_index_pages(
         )
         return _empty_index_result(csv_path, use_proxy, use_cf_bypass, end_page)
 
-    from javdb.spider.runtime.config import PROXY_POOL
-    active_workers = len(PROXY_POOL) if (use_parallel and PROXY_POOL) else 1
-
     if use_parallel:
         from javdb.spider.fetch.index_parallel import (
             fetch_all_index_pages_parallel,
@@ -233,8 +235,6 @@ def fetch_all_index_pages(
         return _post_process_index_results(
             idx_result, custom_url,
             parsed_movies_history_phase1, parsed_movies_history_phase2,
-            num_workers=active_workers,
-            runtime=runtime,
         )
 
     return _fetch_all_index_pages_sequential(
@@ -248,7 +248,6 @@ def fetch_all_index_pages(
         csv_path=csv_path, user_specified_output=user_specified_output,
         parsed_movies_history_phase1=parsed_movies_history_phase1,
         parsed_movies_history_phase2=parsed_movies_history_phase2,
-        num_workers=active_workers,
         cancel_event=cancel_event,
     )
 
@@ -260,7 +259,6 @@ def _fetch_all_index_pages_sequential(
     output_csv: str, output_dated_dir: str, csv_path: str,
     user_specified_output: bool,
     parsed_movies_history_phase1: dict, parsed_movies_history_phase2: dict,
-    num_workers: int = 1,
     cancel_event: Event | None = None,
 ) -> dict:
     """Original sequential index fetch logic."""
@@ -476,8 +474,6 @@ def _fetch_all_index_pages_sequential(
         custom_url,
         parsed_movies_history_phase1,
         parsed_movies_history_phase2,
-        num_workers=num_workers,
-        runtime=runtime,
     )
 
 
@@ -486,11 +482,8 @@ def _post_process_index_results(
     custom_url: Optional[str],
     parsed_movies_history_phase1: dict,
     parsed_movies_history_phase2: dict,
-    *,
-    num_workers: int = 1,
-    runtime=None,
 ) -> dict:
-    """Estimate processing volume and apply the sleep volume multiplier."""
+    """Estimate and log the processing volume."""
     all_p1 = idx_result['all_index_results_phase1']
     all_p2 = idx_result['all_index_results_phase2']
 
@@ -517,8 +510,4 @@ def _post_process_index_results(
         "Estimated processing volume: N=%d (total=%d, pre-skip=%d)",
         _est_n, len(all_p1) + len(all_p2), _est_skip,
     )
-    _sleep_manager(runtime).apply_volume_multiplier(
-        _est_n, num_workers=max(1, num_workers),
-    )
-
     return idx_result

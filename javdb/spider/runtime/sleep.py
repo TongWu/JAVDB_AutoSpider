@@ -1,12 +1,11 @@
-"""Randomised movie sleep with adaptive throttling.
+"""Randomised movie sleep around one fixed pace (ADR-067).
 
 Provides human-like request pacing via three cooperating components:
 
-- ``MovieSleepManager`` — per-worker sleep with piecewise-linear volume
-  multiplier, log-normal distribution, penalty overflow, and micro-break
-  sampling for human-like pacing.
-- ``PenaltyTracker`` — shared across workers; tracks recent CF/failure events
-  and computes a dynamic penalty factor that decays over time.
+- ``MovieSleepManager`` — per-worker sleep with log-normal distribution and
+  micro-break sampling for human-like pacing.
+- ``PenaltyTracker`` — one per proxy (``proxy_record``); tracks recent push-back
+  from the site and computes a penalty factor that decays over time.
 - ``TripleWindowThrottle`` — per-worker rate limiter; enforces short-window
   burst, medium-window budget, and a long (30 min) rolling cap.  Each proxy
   worker owns an independent instance because proxy IPs are independent.
@@ -24,8 +23,8 @@ import math
 import random
 import threading
 import time
-from collections import deque
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from collections import Counter, deque
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from javdb.infra.logging import get_logger
 
@@ -37,12 +36,13 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 # ---------------------------------------------------------------------------
-# Tuned base sleep range (seconds).  These values are calibrated for the
-# adaptive two-factor system and should NOT be tweaked by users.
-# Override ONLY via env var ``VAR_MOVIE_SLEEP`` for CI/testing/emergency.
+# Base sleep range (seconds): 20.9 s per page and proxy on average, for every
+# job (ADR-067 D1).  This is the pace production has sustained; a faster one
+# needs a passed stage of the ADR's validation plan first.
+# Override ONLY via env var ``VAR_MOVIE_SLEEP`` for CI/testing/experiments.
 # ---------------------------------------------------------------------------
-_BASE_MIN = 6
-_BASE_MAX = 20
+_BASE_MIN = 8.4
+_BASE_MAX = 34.4
 
 # ---------------------------------------------------------------------------
 # Safety caps
@@ -51,7 +51,6 @@ COMPOSITE_MULTIPLIER_CAP = 10.0
 ABSOLUTE_MAX_SLEEP = 200.0  # seconds
 COOLDOWN_FRACTION = 0.5     # cooldown = eff_min * this fraction
 COOLDOWN_MAX = 45.0         # hard ceiling for cooldown durations
-PENALTY_OVERFLOW_WEIGHT = 2.0  # extra seconds per 1.0 overflow above cap
 
 # ---------------------------------------------------------------------------
 # Micro-break (human-like long pause) — relative to current eff_max
@@ -62,40 +61,6 @@ MICRO_BREAK_EXTRA_MAX = 120.0
 MICRO_BREAK_FLOOR = 60.0
 MICRO_BREAK_MIN_MOVIES = 5    # min movies before micro-break eligible
 MICRO_BREAK_MAX_MOVIES = 15   # max (gate randomised in this range each cycle)
-
-# ---------------------------------------------------------------------------
-# Volume anchors — piecewise-linear interpolation (per-worker count)
-# ---------------------------------------------------------------------------
-VOLUME_ANCHORS: list = [
-    (0,    1.00,  1.00),
-    (4,    1.00,  1.15),
-    (10,   1.15,  1.30),
-    (20,   1.35,  1.65),
-    (30,   1.60,  2.00),
-    (40,   1.80,  2.30),
-    (50,   2.00,  2.60),
-    (100,  3.00,  4.00),
-    (150,  4.00,  5.00),
-    (200,  6.00,  7.00),
-]
-
-
-def _interpolate_multiplier(n: int) -> Tuple[float, float]:
-    """Return (min_mult, max_mult) via piecewise-linear interpolation."""
-    if n <= VOLUME_ANCHORS[0][0]:
-        return VOLUME_ANCHORS[0][1], VOLUME_ANCHORS[0][2]
-    if n >= VOLUME_ANCHORS[-1][0]:
-        return VOLUME_ANCHORS[-1][1], VOLUME_ANCHORS[-1][2]
-    for i in range(len(VOLUME_ANCHORS) - 1):
-        lo_n, lo_min, lo_max = VOLUME_ANCHORS[i]
-        hi_n, hi_min, hi_max = VOLUME_ANCHORS[i + 1]
-        if lo_n <= n < hi_n:
-            t = (n - lo_n) / (hi_n - lo_n)
-            return (
-                round(lo_min + t * (hi_min - lo_min), 2),
-                round(lo_max + t * (hi_max - lo_max), 2),
-            )
-    return VOLUME_ANCHORS[-1][1], VOLUME_ANCHORS[-1][2]
 
 # ---------------------------------------------------------------------------
 # PenaltyTracker
@@ -120,6 +85,7 @@ class PenaltyTracker:
     def __init__(self, *, coordinator: Optional["ProxyCoordinatorClient"] = None,
                  proxy_id: Optional[str] = None):
         self._events: deque = deque()
+        self.last_event_at: Optional[float] = None  # time.monotonic()
         self._lock = threading.Lock()
         self._coordinator = coordinator
         self._proxy_id = proxy_id
@@ -141,7 +107,8 @@ class PenaltyTracker:
         comment.
         """
         with self._lock:
-            self._events.append(time.monotonic())
+            self.last_event_at = time.monotonic()
+            self._events.append(self.last_event_at)
         if publish_remote and self._coordinator and self._proxy_id:
             self._coordinator.report_async(self._proxy_id, "cf")
 
@@ -193,6 +160,57 @@ class PenaltyTracker:
             return len(self._events)
 
 
+class ProxyRecord:
+    """What this process knows about one proxy.
+
+    It outlives the fetch engine: a job that opens a new engine for every batch
+    must not forget a penalty, or its pace figures, at each batch boundary.
+    """
+
+    def __init__(self) -> None:
+        self.penalty = PenaltyTracker()
+        self.requests = 0
+        # Since the last pace line in the log:
+        self.pace_sec = 0.0  # spent on the pages below; idle time is left out
+        self.pace_pages = 0
+        self.lease_extra_sec = 0.0  # added by the coordinator to sampled sleeps
+        self.first_attempt_failures: Counter = Counter()
+
+
+_proxy_records: Dict[str, ProxyRecord] = {}
+
+
+def proxy_record(proxy_name: Optional[str]) -> ProxyRecord:
+    """Return the record of *proxy_name*, creating it on first use."""
+    return _proxy_records.setdefault(proxy_name or "default", ProxyRecord())
+
+
+def _current_proxy_record(runtime=None) -> ProxyRecord:
+    """Return the record of whichever proxy the pool is on."""
+    from javdb.spider.runtime import state
+
+    runtime = runtime or state.get_active_runtime()
+    pool = (
+        runtime.services.proxy_pool if runtime is not None
+        else state.get_legacy_proxy_pool()
+    )
+    return proxy_record(pool.get_current_proxy_name() if pool is not None else None)
+
+
+class CurrentProxyPenalty:
+    """The penalty of whichever proxy the pool is on, used like a PenaltyTracker.
+
+    The sequential path walks the whole pool with one handler, while an engine
+    worker keeps to one proxy; both must read and write the same record.
+    """
+
+    def __init__(self, runtime=None) -> None:
+        self._runtime = runtime
+
+    def __getattr__(self, name: str):
+        return getattr(_current_proxy_record(self._runtime).penalty, name)
+
+
 # ---------------------------------------------------------------------------
 # TripleWindowThrottle (DualWindowThrottle is an alias)
 # ---------------------------------------------------------------------------
@@ -204,8 +222,9 @@ _DEGRADE_THRESHOLD = 3  # consecutive coordinator failures before circuit opens
 class TripleWindowThrottle:
     """Enforce three rolling-window request limits (burst, medium, long).
 
-    Defaults: 30s/3, 300s/30, 1800s/200.  Tests may pass custom windows;
-    *extra* window should be >= *long* window >= *short* window for sane
+    Defaults: 30s/3, 300s/22, 1800s/110, the same ceiling as the coordinator
+    (ADR-067 D2): about 16 s per request even without any sleep.  Tests may
+    pass custom windows; *extra* window should be >= *long* window >= *short* window for sane
     purge behaviour.
     """
 
@@ -214,9 +233,9 @@ class TripleWindowThrottle:
         short_window_sec: float = 30.0,
         short_max: int = 3,
         long_window_sec: float = 300.0,
-        long_max: int = 30,
+        long_max: int = 22,
         extra_window_sec: float = 1800.0,
-        extra_max: int = 200,
+        extra_max: int = 110,
     ):
         # ``_timestamps`` holds monotonically-increasing ``time.monotonic()``
         # samples in append order. A list (rather than a ``deque``) is used
@@ -225,7 +244,7 @@ class TripleWindowThrottle:
         # list is O(log N), whereas iterating a deque to test each element
         # is O(N) (W4.2a). The trade-off is that ``_purge`` does an O(N)
         # ``del lst[:cutoff]`` instead of O(amortised 1) ``popleft``, but at
-        # production ``extra_max=200`` the purge fires only when the oldest
+        # production ``extra_max`` the purge fires only when the oldest
         # sample is older than ``extra_window`` (1800 s by default), so the
         # amortised cost is negligible.
         self._timestamps: List[float] = []
@@ -267,7 +286,7 @@ class TripleWindowThrottle:
         sorted-list ``bisect_left`` lookup yields the count of samples
         inside each window in O(log N) — no full deque scan. This was the
         top per-iter offender in the W4.1 baseline (947 µs → projected
-        ~20 µs at production ``extra_max=200``).
+        ~20 µs at production ``extra_max``).
         """
         waited = 0.0
         while waited < THROTTLE_MAX_WAIT:
@@ -357,14 +376,6 @@ class TripleWindowThrottle:
             if extra_window_sec is not None:
                 self.extra_window = max(1.0, float(extra_window_sec))
 
-    def tighten_short_window(self, per_worker_n: int) -> None:
-        """Adjust short-window burst limit from volume; restores toward constructor baseline."""
-        if per_worker_n >= 50:
-            # High-volume cap (legacy 2) but never raise above or below baseline inappropriately
-            self.short_max = min(self._base_short_max, 2)
-        else:
-            self.short_max = self._base_short_max
-
 
 # Backward compatibility: existing imports and tests use this name.
 DualWindowThrottle = TripleWindowThrottle
@@ -381,7 +392,7 @@ DualWindowThrottle = TripleWindowThrottle
 # carry the per-proxy identity (per-worker handlers via closure, the global
 # handler via the positional ``proxy_name`` arg).  This tracker still does
 # the *local* aggregation that drives single-instance penalty decay.
-penalty_tracker = PenaltyTracker()
+penalty_tracker = CurrentProxyPenalty()
 triple_window_throttle = TripleWindowThrottle()
 dual_window_throttle = triple_window_throttle
 
@@ -392,17 +403,14 @@ dual_window_throttle = triple_window_throttle
 
 
 class MovieSleepManager:
-    """Human-like movie sleep with two-factor adaptive throttling.
+    """Human-like movie sleep around one fixed pace.
 
-    ``effective_multiplier = volume_factor * penalty_factor``
-    capped at ``COMPOSITE_MULTIPLIER_CAP``.  When the raw product exceeds
-    the cap, the overflow is converted to a flat additive bonus
-    (``PENALTY_OVERFLOW_WEIGHT`` seconds per 1.0 overflow) so that CF
-    penalty feedback remains effective even at high volume tiers.
+    Only push-back from the site (the penalty) and the operator's
+    ``throttle_global`` change the range, and only upwards; their product is
+    capped at ``COMPOSITE_MULTIPLIER_CAP``.
 
     A 4 % micro-break probability injects occasional long pauses whose
-    range is *relative* to the current ``eff_max``, staying above normal
-    sleep regardless of volume tier.
+    range is *relative* to the current ``eff_max``.
     """
 
     def __init__(
@@ -421,11 +429,6 @@ class MovieSleepManager:
         drift = random.uniform(-0.5, 0.5)
         self.base_min = max(1.0, float(sleep_min) + drift)
         self.base_max = float(sleep_max) + drift
-        self.sleep_min = self.base_min
-        self.sleep_max = self.base_max
-
-        self._volume_min_mult = 1.0
-        self._volume_max_mult = 1.0
 
         # W6.A.2 — operator-pushed multiplier from `throttle_global` signal
         # (W5.4). Reconciled on every heartbeat by ``state._apply_active_signals``;
@@ -457,8 +460,6 @@ class MovieSleepManager:
         self._lock = threading.Lock()
         self._rng = random.Random()
         self._force_high = False
-        self._last_per_worker_n = 0
-        self._last_volume_total = 0
         self._parsed_since_micro_break = 0
         self._micro_break_gate = random.randint(MICRO_BREAK_MIN_MOVIES, MICRO_BREAK_MAX_MOVIES)
 
@@ -470,6 +471,14 @@ class MovieSleepManager:
         self._coord_failures = 0
         self._degraded = False
 
+    @property
+    def _record(self) -> ProxyRecord:
+        """This manager's proxy, or the pool's current one for the sequential path."""
+        return (
+            proxy_record(self._proxy_id) if self._proxy_id
+            else _current_proxy_record(self._runtime)
+        )
+
     def has_coordinator(self) -> bool:
         """Return whether a coordinator has been injected."""
         return self._coordinator is not None
@@ -479,13 +488,28 @@ class MovieSleepManager:
         if self._throttle is not None:
             self._throttle.set_runner_scale(count)
 
+    @property
+    def _operator(self) -> "MovieSleepManager":
+        """The manager that receives ``throttle_global`` and ``pause_all``.
+
+        Signals land on the runtime's manager (else the module singleton), while
+        every engine worker paces with its own; reading them here is what makes
+        the brakes reach a worker.
+        """
+        shared = getattr(getattr(self._runtime, "sleep", None), "movie_sleep_mgr", None)
+        return shared or movie_sleep_mgr
+
+    def pause_remaining(self) -> float:
+        """Seconds until the active pause ends; 0 when there is none."""
+        until_ms = max(self._pause_until_ms, self._operator._pause_until_ms)
+        return max(0.0, until_ms / 1000.0 - time.time())
+
     def set_global_factor(self, factor: float) -> None:
         """W6.A.2 — apply the W5.4 ``throttle_global`` signal's multiplier.
 
         ``factor=1.0`` (the default) means "no signal active". Larger
-        values multiply both ``sleep_min`` and ``sleep_max`` so workers
-        wait proportionally longer between requests. Clamped to
-        ``[1.0, COMPOSITE_MULTIPLIER_CAP]`` so a runaway operator value
+        values make workers wait proportionally longer between requests.
+        Clamped to ``[1.0, COMPOSITE_MULTIPLIER_CAP]`` so a runaway operator value
         can't blow the per-request sleep past ABSOLUTE_MAX_SLEEP.
         """
         try:
@@ -495,7 +519,6 @@ class MovieSleepManager:
         f = max(1.0, min(f, COMPOSITE_MULTIPLIER_CAP))
         with self._lock:
             self._global_factor = f
-            self._recalc_range()
 
     def set_pause_until_ms(self, expires_at_ms: int) -> None:
         """W6.A.2 — apply the W5.4 ``pause_all`` signal's expiry.
@@ -518,91 +541,14 @@ class MovieSleepManager:
         with self._lock:
             self._parsed_since_micro_break += 1
 
-    @property
-    def last_volume_total(self) -> int:
-        """Total count last passed to :meth:`apply_volume_multiplier` (for rescaling workers)."""
-        with self._lock:
-            return self._last_volume_total
-
-    def apply_volume_multiplier(self, total: int, num_workers: int = 1, *, quiet: bool = False) -> None:
-        """Set volume factor based on per-worker processing volume.
-
-        When *quiet* is ``True`` the per-instance INFO log is suppressed.
-        Callers that update many workers in a loop should pass
-        ``quiet=True`` and emit a single summary log themselves.
-        """
-        n = max(1, -(-total // max(1, num_workers)))
-        min_mult, max_mult = _interpolate_multiplier(n)
-
-        with self._lock:
-            self._volume_min_mult = min_mult
-            self._volume_max_mult = max_mult
-            self._last_per_worker_n = n
-            self._last_volume_total = int(total)
-            self._recalc_range()
-
-        if self._throttle and hasattr(self._throttle, 'tighten_short_window'):
-            self._throttle.tighten_short_window(n)
-
-        if not quiet and (min_mult > 1.0 or max_mult > 1.0):
-            logger.info(
-                "Volume-based sleep adjustment: total=%d, workers=%d, "
-                "per_worker=%d → volume_factor %.2fx/%.2fx, "
-                "sleep range [%.2f, %.2f] (base [%.2f, %.2f])",
-                total, num_workers, n, min_mult, max_mult,
-                self.sleep_min, self.sleep_max,
-                self.base_min, self.base_max,
-            )
-
-    def _recalc_range(self) -> None:
-        """Recompute effective sleep_min/max from base + static factors.
-
-        The dynamic ``penalty_factor`` is applied at sampling time so that
-        it tracks real-time CF events.
-
-        W6.A.2 — the operator-pushed ``_global_factor`` (from a W5.4
-        ``throttle_global`` signal) is composed with the volume multiplier
-        before the COMPOSITE_MULTIPLIER_CAP. Both multipliers can pile up
-        but never push the effective range past the cap.
-        """
-        eff_min_mult = min(
-            self._volume_min_mult * self._global_factor,
-            COMPOSITE_MULTIPLIER_CAP,
-        )
-        eff_max_mult = min(
-            self._volume_max_mult * self._global_factor,
-            COMPOSITE_MULTIPLIER_CAP,
-        )
-        self.sleep_min = round(self.base_min * eff_min_mult, 2)
-        self.sleep_max = round(self.base_max * eff_max_mult, 2)
-
     # -- sampling ----------------------------------------------------------
 
     def _effective_range(self) -> Tuple[float, float]:
-        """Return (eff_min, eff_max) after applying the dynamic penalty.
-
-        When ``volume * penalty`` exceeds ``COMPOSITE_MULTIPLIER_CAP``,
-        the overflow is converted to an additive bonus so that CF penalty
-        feedback is never fully absorbed by the cap.
-        """
-        pf = self._penalty_tracker.get_penalty_factor() if self._penalty_tracker else 1.0
-
-        with self._lock:
-            vol_min = self._volume_min_mult
-            vol_max = self._volume_max_mult
-
-        raw_min_mult = vol_min * pf
-        raw_max_mult = vol_max * pf
-
-        eff_min_mult = min(raw_min_mult, COMPOSITE_MULTIPLIER_CAP)
-        eff_max_mult = min(raw_max_mult, COMPOSITE_MULTIPLIER_CAP)
-
-        overflow_min = max(0.0, raw_min_mult - COMPOSITE_MULTIPLIER_CAP)
-        overflow_max = max(0.0, raw_max_mult - COMPOSITE_MULTIPLIER_CAP)
-
-        eff_min = round(self.base_min * eff_min_mult + overflow_min * PENALTY_OVERFLOW_WEIGHT, 2)
-        eff_max = round(self.base_max * eff_max_mult + overflow_max * PENALTY_OVERFLOW_WEIGHT, 2)
-        return eff_min, eff_max
+        """Return (eff_min, eff_max): the base range times penalty and operator factor."""
+        factor = self._penalty_tracker.get_penalty_factor() if self._penalty_tracker else 1.0
+        factor *= max(self._global_factor, self._operator._global_factor)
+        factor = min(factor, COMPOSITE_MULTIPLIER_CAP)
+        return round(self.base_min * factor, 2), round(self.base_max * factor, 2)
 
     def _human_like_delay(self, lo: float, hi: float) -> float:
         """Sample from a truncated log-normal distribution in [lo, hi]."""
@@ -669,7 +615,7 @@ class MovieSleepManager:
         """Return an adaptive cooldown duration (seconds).
 
         Derived from the lower bound of the effective sleep range so that
-        cooldowns scale with penalty factor (CF events) and volume.
+        cooldowns scale with the penalty factor.
         Used for CF/fallback/login retry delays instead of fixed config
         values.
         """
@@ -759,8 +705,10 @@ class MovieSleepManager:
                 proxy_id, exc_info=True,
             )
 
-    def plan_sleep(self) -> Tuple[float, bool]:
+    def plan_sleep(self, intended: Optional[float] = None) -> Tuple[float, bool]:
         """Decide how long the caller should sleep, **without** sleeping.
+
+        *intended* replaces the sampled sleep, e.g. an engine's startup jitter.
 
         This is the non-blocking equivalent of :meth:`sleep` for callers
         that need to perform the actual wait themselves (e.g. an
@@ -783,7 +731,8 @@ class MovieSleepManager:
           the caller SHOULD invoke ``throttle.wait_if_needed()`` after
           sleeping to preserve the original local-only behaviour.
         """
-        t = self.get_sleep_time()
+        t = self.get_sleep_time() if intended is None else intended
+        self._record.requests += 1
         pf = self._penalty_tracker.get_penalty_factor() if self._penalty_tracker else 1.0
         logger.debug(
             "Movie sleep: %.2fs (penalty=%.2f, force_high_next=%s)",
@@ -803,6 +752,7 @@ class MovieSleepManager:
             try:
                 lease = self._coordinator.lease(self._proxy_id, int(t * 1000))
                 wait_seconds = max(0.0, lease.wait_ms / 1000.0)
+                self._record.lease_extra_sec += max(0.0, wait_seconds - t)
                 logger.debug(
                     "Coordinator lease: wait=%.2fs (local=%.2fs, reason=%s, "
                     "remote_penalty=%.2f, proxy=%s)",
@@ -900,24 +850,16 @@ class MovieSleepManager:
         return pause_wait + wait_seconds + throttle_wait
 
     def _wait_for_pause(self) -> float:
-        """Block while a ``pause_all`` signal is active. Returns ms slept."""
-        with self._lock:
-            target = self._pause_until_ms
-        if target <= 0:
-            return 0.0
-        now_ms = time.time() * 1000.0
-        remaining_ms = target - now_ms
-        if remaining_ms <= 0:
-            return 0.0
-        # Cap each iteration at ABSOLUTE_MAX_SLEEP to remain interruptible
-        # by signal updates that shorten the pause.
-        wait_s = min(remaining_ms / 1000.0, ABSOLUTE_MAX_SLEEP)
-        logger.info(
-            "W5.4 pause_all signal active; waiting %.1fs until %d",
-            wait_s, target,
-        )
-        time.sleep(wait_s)
-        return wait_s
+        """Block while a pause is active. Returns the seconds slept."""
+        waited = 0.0
+        while (remaining := self.pause_remaining()) > 0:
+            if not waited:
+                logger.warning("Paused by the operator for up to %.0fs", remaining)
+            # Short steps, so that `resume` takes effect at once.
+            step = min(remaining, 5.0)
+            time.sleep(step)
+            waited += step
+        return waited
 
 
 def _resolve_base_range():
@@ -938,7 +880,7 @@ _resolved_min, _resolved_max = _resolve_base_range()
 def ensure_sleep_runtime(runtime):
     """Populate runtime-owned sleep services without touching module singletons."""
     if runtime.sleep.penalty_tracker is None:
-        runtime.sleep.penalty_tracker = PenaltyTracker()
+        runtime.sleep.penalty_tracker = CurrentProxyPenalty(runtime)
     if runtime.sleep.triple_window_throttle is None:
         runtime.sleep.triple_window_throttle = TripleWindowThrottle()
     runtime.sleep.dual_window_throttle = runtime.sleep.triple_window_throttle

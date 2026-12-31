@@ -1,0 +1,190 @@
+name: Restore Run Reports
+
+# Commit the reports of a past ingestion run whose "Commit Results" job did
+# not run (it is gated on a successful run-pipeline). Downloads that run's
+# pipeline-reports-encrypted artifact, decrypts it with ARTIFACT_KEY and
+# stages the same file set commit-results stages, minus the reports/*.db
+# SQLite mirrors (D1 is the source of truth).
+#
+# Artifacts hold a snapshot of cumulative files (pikpak_bridge_history.csv,
+# d1_port_summary.json, ...). A file changed on the branch since the run's
+# head commit is skipped, so a late restore never overwrites newer data. The
+# D1 recovery-outbox and drift logs are never restored: they are replay and
+# reconciliation state that only the D1 tooling may reconcile.
+#
+# Limitation: the skip check is bounded by the run's trigger commit, but the
+# run pulls the branch first. Content it pulled from a commit later removed
+# from the branch (reset) is not detected; check the run's log if the branch
+# history was rewritten since the run.
+
+permissions:
+  contents: write
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'GitHub run id of the ingestion run whose reports to restore.'
+        required: true
+        type: string
+
+concurrency:
+  group: restore-run-reports
+  cancel-in-progress: false
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    environment: Production
+    env:
+      TZ: Asia/Singapore
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.run_id }}
+      REPORTS_DIR: ${{ vars.REPORTS_DIR || 'reports' }}
+      DAILY_REPORT_DIR: ${{ vars.DAILY_REPORT_DIR || 'reports/DailyReport' }}
+      AD_HOC_DIR: ${{ vars.AD_HOC_DIR || 'reports/AdHoc' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+          lfs: ${{ vars.STORAGE_BACKEND != 'd1' }}
+
+      - name: Resolve run
+        run: |
+          set -euo pipefail
+          if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::run_id must be numeric, got: $RUN_ID"
+            exit 1
+          fi
+          read -r WORKFLOW_PATH HEAD_BRANCH HEAD_SHA RUN_STATUS < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '"\(.path) \(.head_branch) \(.head_sha) \(.status)"')
+          # Only production ingestion reports may land on the branch (not TestIngestion's).
+          case "$WORKFLOW_PATH" in
+            .github/workflows/DailyIngestion.yml|.github/workflows/AdHocIngestion.yml) ;;
+            *) echo "::error::Run $RUN_ID is from $WORKFLOW_PATH, not DailyIngestion/AdHocIngestion."; exit 1 ;;
+          esac
+          # Commit Results publishes to the run's own branch; so does the restore.
+          if [ "$HEAD_BRANCH" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Run $RUN_ID ran on $HEAD_BRANCH; dispatch this workflow on that branch, not $GITHUB_REF_NAME."
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" != branch ]; then
+            echo "::error::Dispatch this workflow on a branch, not a $GITHUB_REF_TYPE."
+            exit 1
+          fi
+          if [ "$RUN_STATUS" != completed ]; then
+            echo "::error::Run $RUN_ID is still $RUN_STATUS; wait for it to finish."
+            exit 1
+          fi
+          if ! [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Unexpected head_sha for run $RUN_ID: $HEAD_SHA"
+            exit 1
+          fi
+          echo "Run $RUN_ID ($WORKFLOW_PATH on $HEAD_BRANCH) checked out $HEAD_SHA"
+          echo "RUN_HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
+
+      - name: Download encrypted reports
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: pipeline-reports-encrypted
+          path: encrypted_artifacts
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Decrypt reports
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          RESTORE_DIR: ${{ runner.temp }}/restore
+        run: |
+          set -euo pipefail
+          if [ -z "$ARTIFACT_KEY" ]; then
+            echo "::error::ARTIFACT_KEY secret is not configured."
+            exit 1
+          fi
+          mkdir -p "$RESTORE_DIR"
+          openssl enc -aes-256-cbc -d -pbkdf2 -iter 100000 \
+            -in encrypted_artifacts/reports.tar.gz.enc \
+            -pass env:ARTIFACT_KEY | tar -xzf - -C "$RESTORE_DIR"
+          rm -rf encrypted_artifacts
+
+      - name: Stage restored reports
+        env:
+          RESTORE_DIR: ${{ runner.temp }}/restore
+        run: |
+          set -euo pipefail
+          # The skip check below needs real history: in a shallow clone git
+          # blames every file on the boundary commit and would skip them all.
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --quiet --unshallow origin
+          fi
+          if ! git merge-base --is-ancestor "$RUN_HEAD_SHA" HEAD; then
+            echo "::error::Run $RUN_ID's commit $RUN_HEAD_SHA is not on this branch's history; refusing to restore."
+            exit 1
+          fi
+          candidates=()
+          for f in \
+            "$REPORTS_DIR/parsed_movies_history.csv" \
+            "$REPORTS_DIR/pikpak_bridge_history.csv" \
+            "$REPORTS_DIR/rclone_inventory.csv" \
+            "$REPORTS_DIR/dedup_history.csv" \
+            "$REPORTS_DIR/D1/d1_port_summary.json"
+          do
+            [ -f "$RESTORE_DIR/$f" ] && candidates+=("$f")
+          done
+          while IFS= read -r f; do
+            candidates+=("$f")
+          done < <(cd "$RESTORE_DIR" && find "$REPORTS_DIR/Dedup" "$DAILY_REPORT_DIR" "$AD_HOC_DIR" -name '*.csv' 2>/dev/null | sort)
+
+          for f in "${candidates[@]}"; do
+            # Bounded by the run's commit, not by time: a commit dated before
+            # the run can still land later (fast-forward or merge). With
+            # --first-parent a merge counts as changing what it brought in.
+            # The diff catches a merge that reached the run's commit only via
+            # a second parent (e.g. `merge -s ours`) yet kept other content.
+            if [ -n "$(git log --first-parent --format=%h "$RUN_HEAD_SHA..HEAD" -- "$f")" ] \
+              || ! git diff --quiet "$RUN_HEAD_SHA" HEAD -- "$f"; then
+              echo "::warning::Skipping $f: changed on the branch since run $RUN_ID's commit; restoring would overwrite newer data."
+              continue
+            fi
+            mkdir -p "$(dirname "$f")"
+            cp "$RESTORE_DIR/$f" "$f"
+            git add -- "$f"
+          done
+
+          echo "Staged files:"
+          git diff --cached --name-only
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          if git diff --cached --quiet; then
+            echo "Nothing to restore: every file is already on the branch or was skipped."
+            exit 0
+          fi
+          # Ingestion's Commit Results may `-X theirs` over a restored non-union
+          # file, so do not race a run that has yet to publish on this branch.
+          # Checked right before the push to keep the unguarded window to seconds.
+          for wf in DailyIngestion.yml AdHocIngestion.yml; do
+            for st in requested pending queued waiting in_progress; do
+              n=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs" -f "branch=$GITHUB_REF_NAME" -f "status=$st" -f per_page=1 --jq .total_count)
+              if [ "$n" != 0 ]; then
+                echo "::error::$wf has a $st run on $GITHUB_REF_NAME; start a new restore after it finishes."
+                exit 1
+              fi
+            done
+          done
+          base_sha=$(git rev-parse HEAD)
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "Auto-commit: pipeline results restored from run $RUN_ID"
+          # No rebase-and-retry: the skip check ran against this checkout, and
+          # merge=union files would silently absorb a concurrent edit. A fresh
+          # dispatch is needed: "Re-run jobs" keeps the old GITHUB_SHA checkout.
+          # The lease also refuses a branch reset to an ancestor of the checkout,
+          # which a plain push would fast-forward, republishing removed commits.
+          if ! git push --force-with-lease="refs/heads/$GITHUB_REF_NAME:$base_sha" origin "HEAD:refs/heads/$GITHUB_REF_NAME"; then
+            echo "::error::$GITHUB_REF_NAME moved during the restore. Start a new run via \"Run workflow\" with the same run_id (not \"Re-run jobs\", which reuses the old checkout)."
+            exit 1
+          fi

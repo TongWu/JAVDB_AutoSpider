@@ -116,3 +116,16 @@ class TestReportIndexGuard:
 
         assert 'Index guard warning' not in caplog.text
         assert not summary.exists()
+
+
+def test_adhoc_run_fails_only_when_no_index_page_was_read():
+    """BFR-055: a dead listing URL bans no proxy, so the guard must fail the run."""
+    def reason(**idx):
+        return _index_failure_reason(idx, parse_all=False, adhoc=True)
+
+    assert reason(unread_pages=3, last_valid_page=0) == 'index_pages_unread'
+    assert reason(unread_pages=2, last_valid_page=1, page1_fresh=0) is None
+    assert reason(unread_pages=0, last_valid_page=0) is None
+    # Page 1 unread, page 2 the listing's valid empty end: the site did answer.
+    assert reason(unread_pages=1, last_valid_page=0,
+                  page_scan_stop_reason='end-of-content') is None

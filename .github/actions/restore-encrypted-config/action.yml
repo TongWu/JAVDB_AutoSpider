@@ -36,3 +36,6 @@ runs:
           -pass pass:"$ARTIFACT_KEY"
         rm -f config.py.enc
         echo "✓ Config decrypted successfully"
+        # Log masks apply to one job only, so every job that loads config.py
+        # has to register them again (ADR-065).
+        python3 -m apps.cli.ops.config_generator --emit-masks

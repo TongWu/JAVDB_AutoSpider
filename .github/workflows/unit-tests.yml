@@ -114,6 +114,14 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
 
+    - name: Use a per-runner rustup home
+      # Runners on one host share $HOME, so a new stable release made them
+      # upgrade one ~/.rustup at once and corrupt it. A lock around the install
+      # would not protect a build already using rustc; a home per runner does.
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: echo "RUSTUP_HOME=${RUNNER_TOOL_CACHE}/rustup" >> "$GITHUB_ENV"
+
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
 

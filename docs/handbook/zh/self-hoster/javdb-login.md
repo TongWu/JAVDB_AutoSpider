@@ -189,6 +189,22 @@ PROXY_COORDINATOR_TOKEN = 'your_shared_secret'
   配置。干跑不会发，登录预算已用完的运行也不会发。
 - 必须先部署 Worker；对着旧版 Worker，爬虫仍能运行，但看不到封锁信息。
 
+### 在多个代理间共享会话
+
+`SHARE_LOGIN_SESSION = True`（默认）时，所有并行详情页 worker 都会发送当前登录会话的
+cookie，因此都能拿到已登录的详情页。
+
+- 只有详情页的直连请求会带上它。索引页和 CF 绕过服务不变。
+- 登录方式不变：只有登录代理会登录。其他 worker 遇到登录墙时，仍交给持有登录的
+  worker 处理，也只有它能判定会话失效。
+- 重新登录后，其他 worker 从下一个请求开始使用新 cookie。
+- 2026-12-24 按每日节奏在 14 个代理上测试过同一个会话，402 个请求全部返回已登录页面。
+  连续多天共享的效果尚未验证。
+
+如果会话明显更快失效，或者封禁和挑战增多，就关掉它：把仓库变量
+`SHARE_LOGIN_SESSION` 设为 `False`（GitHub Actions），或在 `config.py` 中设置
+`SHARE_LOGIN_SESSION = False`。下一次运行生效。
+
 ## 手动提取 Cookie
 
 如果自动登录失败，可以手动提取 cookie：

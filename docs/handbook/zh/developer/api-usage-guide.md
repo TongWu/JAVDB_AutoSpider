@@ -187,6 +187,7 @@ magnets_list = detail.get_magnets_as_legacy()     # List[dict] 格式
 | `lead_actor` | `Optional[dict]` | `to_dict()` 中主角 `{name, href, gender}` |
 | `supporting_actors` | `List[dict]` | `to_dict()` 中其余演员 |
 | `magnets` | `List[MagnetInfo]` | 磁力链接列表 |
+| `ed2k_links` | `List[MagnetInfo]` | 同一列表中的 `ed2k://` 行；未登录抓取的页面为空 |
 | `review_count` | `int` | 短评数量 |
 | `want_count` | `int` | 想看人数 |
 | `watched_count` | `int` | 看过人数 |

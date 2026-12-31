@@ -307,6 +307,11 @@ def get_legacy_proxy_pool():
     return global_proxy_pool
 
 
+def get_legacy_request_handler():
+    """Compatibility boundary for legacy request-handler reads."""
+    return global_request_handler
+
+
 def get_legacy_proxy_coordinator():
     """Compatibility boundary for legacy proxy-coordinator reads."""
     return global_proxy_coordinator
@@ -613,7 +618,8 @@ def clear_active_runtime(runtime: SpiderRuntime | None = None) -> None:
 
 
 def get_page(url, session=None, use_cookie=False, use_proxy=False,
-             module_name='unknown', max_retries=3, use_cf_bypass=False):
+             module_name='unknown', max_retries=3, use_cf_bypass=False,
+             keep_proxy=False):
     """Fetch a webpage via the global request handler."""
     runtime = get_active_runtime()
     request_handler = (
@@ -627,6 +633,7 @@ def get_page(url, session=None, use_cookie=False, use_proxy=False,
         url=url, session=session, use_cookie=use_cookie,
         use_proxy=use_proxy, module_name=module_name,
         max_retries=max_retries, use_cf_bypass=use_cf_bypass,
+        keep_proxy=keep_proxy,
     )
 
 
@@ -1782,7 +1789,8 @@ def _warn_on_proxy_pool_drift(
         )
         logger.warning(
             "proxy_pool_hash drift detected: this runner has %s but cohort is {%s} — "
-            "check PROXY_POOL_JSON across workflows",
+            "check PROXY_POOL_JSON across workflows, or whether the proxy roster "
+            "changed between run starts",
             self_hash, rendered,
         )
 

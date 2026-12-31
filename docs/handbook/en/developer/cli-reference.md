@@ -19,6 +19,8 @@ python3 -m apps.cli.<command> [options]
 - [Purge Missing Files](#purge-missing-files) (`apps.cli.qb.purge_missing_files`)
 - [Torrent Quality Evidence](#torrent-quality-evidence) (`apps.cli.qb.quality_evidence`)
 - [PikPak Bridge](#pikpak-bridge) (`apps.cli.pikpak.bridge`)
+- [LTX ed2k Links](#ltx-ed2k-links) (`apps.cli.pikpak.ltx_ed2k`)
+- [aMule](#amule) (`apps.cli.amule.submit`, `apps.cli.amule.status`)
 - [Migration CLI](#migration-cli) (`apps.cli.db.migration`)
 - [Login CLI](#login-cli) (`apps.cli.login`)
 - [Rollback CLI](#rollback-cli) (`apps.cli.db.rollback`)
@@ -28,6 +30,7 @@ python3 -m apps.cli.<command> [options]
 - [Event Spine Consumer CLI](#event-spine-consumer-cli) (`apps.cli.ops.events`)
 - [Site-Contract Sentinel CLI](#site-contract-sentinel-cli) (`apps.cli.ops.sentinel`)
 - [Proxy Login Probe CLI](#proxy-login-probe-cli) (`apps.cli.ops.login_probe`)
+- [Session Share Probe CLI](#session-share-probe-cli) (`apps.cli.ops.session_share_probe`)
 - [CF Bypass Probe CLI](#cf-bypass-probe-cli) (`apps.cli.ops.cf_bypass_probe`)
 - [Config Generator CLI](#config-generator-cli) (`apps.cli.ops.config_generator`)
 - [Complete Spider Argument Reference](#complete-spider-argument-reference)
@@ -167,7 +170,7 @@ python3 -m apps.cli.spider --href-file hrefs.tsv --output-file Javdb_Backfill.cs
 
 In GitHub Actions, dispatch `DailyIngestion.yml` with `backfill_after_id` set instead (see the GitHub Actions setup guide).
 
-`apps.cli.ops.backfill_torrent_quality` is a different one-off: it re-fetches detail pages only to fill TorrentHistory `ResolutionType` / `FileCount` (and `HiResIndicator`) left empty before BFR-052, and writes nothing else. Flags: `--apply` (default is a dry run), `--after-id`, `--movie-ids` (exact MovieHistory Ids > 0, comma-separated or repeated; an empty value is rejected; not with `--after-id`; raises `--limit` to fit every id), `--limit` (default 500), `--batch-size` (default 50), `--since`, `--use-proxy` / `--no-proxy`, `--github-output`, `--recompute-hires` (recovery mode: recompute `HiResIndicator` from stored rows, no fetch). Exits 1 when a write fails (`write_failed_ids=`). See [Migration Scripts](../ops/migration-scripts.md#backfill_torrent_quality-bfr-052) for the procedure.
+`apps.cli.ops.backfill_torrent_quality` is a different one-off: it re-fetches detail pages only to fill TorrentHistory `ResolutionType` / `FileCount` (and `HiResIndicator`) left empty before BFR-052, and writes nothing else. Flags: `--apply` (default is a dry run), `--after-id`, `--movie-ids` (exact MovieHistory Ids > 0, comma-separated or repeated; an empty value is rejected; not with `--after-id`; raises `--limit` to fit every id), `--limit` (default 500), `--batch-size` (default 50), `--since`, `--use-proxy` / `--no-proxy`, `--github-output`, `--recompute-hires` (recovery mode: recompute `HiResIndicator` from stored rows, no fetch), `--requests-so-far` (requests per proxy that earlier runs of the same job used, from their `requests_per_proxy=` output). It follows the [bulk job rules](../self-hoster/configuration.md#bulk-jobs); a stop prints `stop_reason=` and exits 0. Exits 1 when a write fails (`write_failed_ids=`). See [Migration Scripts](../ops/migration-scripts.md#backfill_torrent_quality-bfr-052) for the procedure.
 
 ### Complete Examples
 
@@ -331,6 +334,7 @@ Filters out small files from recently added torrents in qBittorrent. Sets unwant
 
 Behaviour notes:
 
+- External subtitle files (`.srt`, `.ass`, `.ssa`, `.sub`, `.idx`, `.vtt`, `.smi`) are always kept, whatever their size: never deselected and never deleted by `--delete-local-files`. Subtitles inside archives (e.g. `.zip`, `.rar`) are not recognised.
 - A torrent whose wanted files are all below the threshold is left untouched (a WARNING is logged), so it still downloads.
 - With categories set, the run also removes completed torrents of those categories (files kept) and records their hashes as `completed` in AcquisitionOutcome, like the PikPak bridge.
 - Exit code `1` when qBittorrent is unreachable, login fails, or the torrent list cannot be read. An empty list (nothing recent) exits `0`.
@@ -432,6 +436,10 @@ python3 -m apps.cli.qb.quality_evidence --force --categories '["Daily Ingestion"
 
 Transfers old torrents from qBittorrent to PikPak cloud storage.
 
+Scans `TORRENT_CATEGORY`, `TORRENT_CATEGORY_ADHOC` and `顶级` on the primary qB, and `TORRENT_CATEGORY_ADHOC` and `顶级` on the adhoc qB when `QB_URL_ADHOC` is configured.
+
+Completed torrents in these categories are removed from qBittorrent regardless of `--days`, including ones added outside this project. Their files are kept and are not transferred to PikPak, but they stop seeding.
+
 ### Arguments
 
 | Argument | Description | Default |
@@ -473,7 +481,79 @@ python3 -m apps.cli.pikpak.bridge --days 5 --dry-run --use-proxy
 ### Exit code
 
 - `0`: normal runs, including a run with nothing to process, a dry run, tasks still running on PikPak, and single magnets that PikPak rejected (counted as failed; the torrent stays in qBittorrent and is retried next run). After 3 consecutive `Storage space is not enough` rejections the batch stops: the rest of the torrents are not attempted (no history row, left in qBittorrent for the next run), and the log shows a warning with the PikPak quota.
-- `1`: a systemic failure — PikPak login or token refresh failed, the PikPak offline-task list could not be read, the batch upload hit an unexpected error, a `PikpakHistory` row could not be written, or the bridge crashed (e.g. the primary qBittorrent login failed). The log ends with `PikPak bridge failed: N error(s)` (or `PikPak bridge failed: unexpected error: ...` for a crash), which marks the pipeline email as FAILED. In `DailyIngestion.yml` / `AdHocIngestion.yml` the step is `continue-on-error`, so the session is still committed. The local `apps.cli.pipeline` also commits the session and logs `PikPak Bridge failed (non-fatal): <reason>` for any bridge failure (non-zero exit, timeout, launch error); that line also marks the email as FAILED.
+- `1`: a systemic failure — PikPak login or token refresh failed, the PikPak offline-task list could not be read, the batch upload hit an unexpected error, `PikpakHistory` could not be read (nothing new is submitted that run), a `PikpakHistory` row could not be written, or the bridge crashed (e.g. the primary qBittorrent login failed). The log ends with `PikPak bridge failed: N error(s)` (or `PikPak bridge failed: unexpected error: ...` for a crash), which marks the pipeline email as FAILED. In `DailyIngestion.yml` / `AdHocIngestion.yml` the step is `continue-on-error`, so the session is still committed. The local `apps.cli.pipeline` also commits the session and logs `PikPak Bridge failed (non-fatal): <reason>` for any bridge failure (non-zero exit, timeout, launch error); that line also marks the email as FAILED.
+
+---
+
+## LTX ed2k Links
+
+**Module:** `apps.cli.pikpak.ltx_ed2k`
+
+Submits LTX releases that JavDB lists only as `ed2k://` links to [aMule](#amule), and to PikPak offline download as a fallback. qBittorrent is not involved.
+
+With `LTX_ED2K_ENABLED` on, the spider queues the link of each movie that has no LTX magnet. JavDB shows ed2k links only to logged-in visitors, so a page fetched without the login session queues nothing. `DailyIngestion.yml` runs this command after the PikPak Bridge when the repository variable `LTX_ED2K_ENABLED` is `true`.
+
+Each run first records how earlier downloads ended, then submits up to 20 links, oldest first. aMule gets each link first. PikPak (`{root}/LTX ed2k`) takes it when aMule rejects it, or has received no data for it for 14 days. If aMule is not configured, PikPak gets every link. Links that were only sent by hand with `apps.cli.amule.submit`, and never queued by the spider, do not go to PikPak.
+
+- While aMule cannot be reached, the links stay queued for the next run.
+- A link that failed on PikPak is retried there after 7 days, 3 tries in all. A PikPak task that is still unfinished after 7 days counts as failed. Once another link of the same movie is queued, the failed one is not retried.
+- When PikPak is full, the links stay queued for the next run.
+- A link whose file was deleted on PikPak is not submitted again.
+
+State is kept in `PikpakHistory` (statuses `queued`, `submitted`, `success`, `failed`; category `LTX ed2k`). aMule downloads use the `amule_*` statuses and category `aMule`.
+
+### Arguments
+
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--dry-run` | List what would be submitted; send and write nothing | `False` |
+| `--session-id` | Report session ID recorded on the `PikpakHistory` rows | `None` |
+| `--root-folder` | PikPak root folder; files go under `{root}/LTX ed2k` | `PIKPAK_ROOT_FOLDER` from config |
+
+Exit code `1` means the history, aMule, the PikPak login or the PikPak task list failed. A single rejected link is only recorded. The log is `logs/ltx_ed2k.log`.
+
+---
+
+## aMule
+
+**Modules:** `apps.cli.amule.submit`, `apps.cli.amule.status`
+
+Sends `ed2k://` links to aMule and reads their state back. Needs `AMULE_API_URL`
+and `AMULE_API_PASSWORD` ([configuration](../self-hoster/configuration.md#amule)).
+The daily run submits through [LTX ed2k Links](#ltx-ed2k-links). For a single link in
+GitHub Actions, use the manual workflow `AmuleLink.yml`.
+
+```bash
+# Read-only: connection state, free space, downloads
+python3 -m apps.cli.amule.status
+
+# Also record finished downloads as amule_success
+python3 -m apps.cli.amule.status --save
+
+# Send one link; quote it, it contains '|'
+python3 -m apps.cli.amule.submit --video-code SNIS-170 --link 'ed2k://|file|...|/'
+```
+
+| Command | Argument | Description |
+|---------|----------|-------------|
+| `submit` | `--link` | ed2k file link (required) |
+| `submit` | `--video-code` | Video code recorded with the link (required) |
+| `status` | `--save` | Append an `amule_success` row for each submitted file aMule reports as complete |
+| `status` | `--all` | Also list downloads this project did not add; by default only their number is shown |
+
+`submit` prints one result:
+
+| Result | Meaning | Exit code |
+|--------|---------|-----------|
+| `submitted` | aMule accepted the link | `0`, or `1` if its history row was not saved (run it again) |
+| `duplicate` | aMule or PikPak already has it; nothing was sent | `0`, or `1` if its history row was not saved (run it again) |
+| `rejected` | aMule refused the link, or it is not an ed2k file link | `1` |
+| `failed` | Not sent, or the outcome is unknown; safe to run again | `1` |
+
+- `status` shows a submitted file as `missing` when aMule no longer lists it (finished and moved away, or cancelled). It is not sent again.
+- A file already recorded as `amule_success` stays listed as `completed`, even after aMule drops it.
+- `STALLED` marks a submitted file that has received no data for 14 days. It is not set when aMule reports no timestamp. Nothing is paused or deleted.
+- `status` exits `1` when aMule is not configured or cannot be read, or when `--save` is used without database storage.
 
 ---
 
@@ -1047,6 +1127,24 @@ python3 -m apps.cli.ops.login_probe --only Milan-ARM1,USEast-VA-Node5
 
 ---
 
+## Session Share Probe CLI
+
+**Module:** `apps.cli.ops.session_share_probe`
+
+Sends the session cookie the coordinator already holds through the `PROXY_POOL` proxies and reports, per proxy, whether JavDB served a logged-in page. It answers whether one session works from several proxies.
+
+- Never logs in, publishes or invalidates login state, or reports proxy health. Requests are direct only, since the bypass service cannot carry the cookie.
+- Each proxy sends at most one request every 28–32 s. An `--stage concurrent` run takes about 20 minutes.
+- Starts only when the runner registry lists no live runner, and stops when one appears. `SubscriptionMonitor.yml` and `BackfillTorrentQuality.yml` do not register, so check for those yourself.
+- Also stops when the session is lost (confirmed once through the proxy that owns the login), on a ban page, when 3 proxies are blocked, or when the login-state version changes.
+- In GitHub Actions, run `ProxyLoginProbe.yml` with `mode` set to `session-sequential` or `session-concurrent`.
+
+| Argument | Description | Default |
+|---|---|---|
+| `--stage` | `sequential`: one request per proxy. `concurrent`: 2, then 5, then all proxies at once, the last step for 25 detail pages each | required |
+
+---
+
 ## Subscription Monitor CLI
 
 **Module:** `apps.cli.ops.subscription_monitor`
@@ -1190,6 +1288,15 @@ Generates `config.py` from environment variables. Used by GitHub Actions workflo
 python3 -m apps.cli.ops.config_generator --github-actions
 ```
 
+| Flag | Description |
+|---|---|
+| `--output`, `-o` | Output path (default `config.py`) |
+| `--github-actions` | GitHub Actions mode (empty `GIT_PASSWORD`) |
+| `--dry-run` | Print the config without writing it |
+| `--quiet`, `-q` | Do not print the masked config |
+| `--proxy-pool required\|optional` | When `PROXY_POOL_JSON` is not set, load the pool from the [coordinator roster](../self-hoster/proxy-coordinator.md#22-proxy-roster-adr-065). On failure, `required` stops and `optional` continues without proxies |
+| `--emit-masks` | Only register GitHub log masks for the proxies in the existing `--output` file; writes nothing |
+
 ### Behavior
 
 - Reads every `VAR_*` env var (e.g. `VAR_QB_URL`, `VAR_QB_USERNAME`)
@@ -1225,6 +1332,7 @@ All arguments accepted by `apps.cli.spider`:
 | `--max-movies-phase2` | int | Limit phase 2 movies (testing) | `None` | `--max-movies-phase2 5` |
 | `--no-rclone-filter` | flag | Disable rclone inventory filter (do not skip entries already in rclone inventory) | `False` | `--no-rclone-filter` |
 | `--href-file` | path | Backfill: process the detail pages listed in the file instead of index pages (daily rules; not with `--url`) | `None` | `--href-file hrefs.tsv` |
+| `--replace-dead-torrents` | flag | Also fetch up to 20 movies whose torrent PikPak could not reach and [pick another torrent](history-system.md#dead-torrent-replacement) (scheduled daily runs). Not with `--phase 2` | `False` | `--replace-dead-torrents` |
 | `--disable-all-filters` | flag | Disable all filters (history, rclone inventory, release date) -- process every entry from index | `False` | `--disable-all-filters` |
 | `--enable-dedup` | flag | Enable rclone dedup detection (compare against rclone inventory) | `False` | `--enable-dedup` |
 | `--enable-redownload` | flag | Enable torrent re-download when a same-category torrent is significantly larger | `ENABLE_REDOWNLOAD` config | `--enable-redownload` |

@@ -282,14 +282,14 @@ class TestOperationsRepoPikpak:
         result = repo.append_pikpak_history(record, session_id="s1")
         assert result == 10
         mock_fn.assert_called_once_with(
-            record, session_id="s1", db_path="/tmp/o.db",
+            record, session_id="s1", db_path="/tmp/o.db", if_latest=None,
         )
 
     @patch("javdb.storage.db._db_operations.db_append_pikpak_history")
     def test_append_pikpak_history_keeps_payload_alias(self, mock_fn):
         repo = OperationsRepo(db_path="/tmp/o.db")
         payload = {"magnet": "..."}
-        repo.append_pikpak_history(session_id="s1", payload=payload)
+        repo.append_pikpak_history(session_id="s1", payload=payload, if_latest="submitted")
         mock_fn.assert_called_once_with(
-            payload, session_id="s1", db_path="/tmp/o.db",
+            payload, session_id="s1", db_path="/tmp/o.db", if_latest="submitted",
         )

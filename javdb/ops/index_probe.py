@@ -53,6 +53,7 @@ from javdb.pipeline.index_family_blacklist import (  # noqa: E402
 )
 from javdb.pipeline.index_selection import (  # noqa: E402
     IGNORE_RELEASE_DATE_FILTER,
+    _has_subtitle,
     _is_today_release,
     _is_yesterday_release,
     select_index_entries,
@@ -104,12 +105,10 @@ class PageProbe:
         return self.status == 'ok'
 
 
-_SUBTITLE_TAGS = frozenset(['含中字磁鏈', '含中字磁链', 'CnSub DL'])
-
 _HTML_MARKERS = (
     '今日新種', '今日新种', '昨日新種', '昨日新种', 'Today', 'Yesterday',
     '今日首種', '今日首种', '昨日首種', '昨日首种', '1st Today', '1st Yest.',
-    '含磁鏈', '含中字磁鏈', 'tags has-addons', 'movie-list',
+    '含磁鏈', '含中字磁鏈', '含LTX磁鏈', 'tags has-addons', 'movie-list',
     # Login state: the badges may only render for a signed-in session.
     '/users/logout', '/login',
 )
@@ -165,7 +164,7 @@ def probe_page(gateway, page_num: int, save_html_to: Optional[Path] = None) -> P
         if is_today or is_yesterday:
             probe.fresh += 1
             probe.fresh_positions.append(position)
-            if _SUBTITLE_TAGS.intersection(entry.tags):
+            if _has_subtitle(entry.tags):
                 probe.fresh_with_subtitle += 1
 
     # Production filters the daily blacklists out before selecting, so counting

@@ -468,3 +468,21 @@ def test_rust_extract_magnets_emits_file_count_and_resolution():
             assert result[f'resolution_{cat}'] == infer_resolution(picked['name'], picked['tags'])
     assert result['file_count_subtitle'] == 3
     assert result['resolution_subtitle'] == 3840
+
+
+@pytest.mark.parametrize('impl', ['_python_categorize', '_rust_extract_magnets'])
+def test_english_hd_tag_reads_as_1080(impl):
+    """JavDB's English pages tag 高清 magnets "HD"."""
+    from javdb.parsing import magnet_categorize as mc
+    if impl == '_rust_extract_magnets' and not mc.RUST_MAGNET_AVAILABLE:
+        pytest.skip("javdb.rust_core wheel not installed")
+
+    result = getattr(mc, impl)([
+        {'href': 'big', 'name': 'ABC-123-a.torrent', 'tags': [],
+         'size': '8GB', 'timestamp': '2024-01-15'},
+        {'href': 'hd', 'name': 'ABC-123-b.torrent', 'tags': ['HD'],
+         'size': '5GB', 'timestamp': '2024-01-15'},
+    ])
+
+    assert result['no_subtitle'] == 'hd'
+    assert result['resolution_no_subtitle'] == 1080

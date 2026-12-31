@@ -265,8 +265,12 @@ def db_append_pikpak_history(
     db_path: Optional[str] = None,
     *,
     session_id: Any,
+    if_latest: Optional[str] = None,
 ) -> int:
     """Append a PikPak transfer record.
+
+    *if_latest*: write only while the hash's newest row still has this
+    TransferStatus, checked in the same statement.
 
     *session_id*: tags the row for X3 rollback. Required — callers must
     thread the active session id (or ``None`` when intentionally
@@ -276,16 +280,23 @@ def db_append_pikpak_history(
     write, so the caller does not report a row D1 never stored as saved.
     """
     _ensure_imports()
+    torrent_hash = record.get('TorrentHash', record.get('torrent_hash'))
+    condition, condition_params = "", ()
+    if if_latest is not None:
+        condition = """
+               WHERE (SELECT TransferStatus FROM PikpakHistory
+                      WHERE TorrentHash IN (?, ?) ORDER BY Id DESC LIMIT 1) = ?"""
+        condition_params = (torrent_hash.lower(), torrent_hash.upper(), if_latest)
     with _get_db(db_path or _OPERATIONS_DB_PATH) as conn:
         failures_before = getattr(conn, "d1_failure_count", 0)
         cur = conn.execute(
-            """INSERT INTO PikpakHistory
+            f"""INSERT INTO PikpakHistory
                (TorrentHash, TorrentName, Category, MagnetUri,
                 DateTimeAddedToQb, DateTimeDeletedFromQb,
                 DateTimeUploadedToPikpak, TransferStatus, ErrorMessage,
                 SessionId)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (record.get('TorrentHash', record.get('torrent_hash')),
+               SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{condition}""",
+            (torrent_hash,
              record.get('TorrentName', record.get('torrent_name')),
              record.get('Category', record.get('category')),
              record.get('MagnetUri', record.get('magnet_uri')),
@@ -294,11 +305,54 @@ def db_append_pikpak_history(
              record.get('DateTimeUploadedToPikpak', record.get('uploaded_to_pikpak_date')),
              record.get('TransferStatus', record.get('transfer_status')),
              record.get('ErrorMessage', record.get('error_message')),
-             session_id),
+             session_id, *condition_params),
         )
         if getattr(conn, "d1_failure_count", 0) > failures_before:
             raise RuntimeError("D1 PikpakHistory write failed")
         return cur.lastrowid
+
+
+def db_close_submitted_pikpak_history(
+    submissions: List[Tuple[str, str]],
+    db_path: Optional[str] = None,
+    *,
+    session_id: Any,
+) -> int:
+    """Append a ``success`` row for each ``submitted`` row still newest for its hash.
+
+    *submissions* are ``(TorrentHash, ErrorMessage)`` pairs, with ErrorMessage
+    ``"<task_id> submitted_at=<time>"``: a task submitted later for the same
+    hash is not closed. The new row copies the submitted one; its upload date is
+    that submission time, and the qB deletion date is unknown and stays empty.
+    Returns the number of rows added; raises when D1 did not store them.
+    """
+    _ensure_imports()
+    added = 0
+    CHUNK = 45  # two parameters each; D1 allows 100 per statement
+    with _get_db(db_path or _OPERATIONS_DB_PATH) as conn:
+        failures_before = getattr(conn, "d1_failure_count", 0)
+        for i in range(0, len(submissions), CHUNK):
+            chunk = submissions[i:i + CHUNK]
+            added += conn.execute(
+                f"""INSERT INTO PikpakHistory
+                   (TorrentHash, TorrentName, Category, MagnetUri,
+                    DateTimeAddedToQb, DateTimeDeletedFromQb,
+                    DateTimeUploadedToPikpak, TransferStatus, ErrorMessage,
+                    SessionId)
+                   SELECT TorrentHash, TorrentName, Category, MagnetUri,
+                          DateTimeAddedToQb, '',
+                          substr(ErrorMessage, instr(ErrorMessage, ' submitted_at=') + 14),
+                          'success', '', ?
+                   FROM PikpakHistory AS p
+                   WHERE (TorrentHash, ErrorMessage) IN (VALUES {','.join(['(?, ?)'] * len(chunk))})
+                     AND TransferStatus = 'submitted'
+                     AND NOT EXISTS (SELECT 1 FROM PikpakHistory AS n
+                                     WHERE n.TorrentHash = p.TorrentHash AND n.Id > p.Id)""",
+                (session_id, *(value for pair in chunk for value in pair)),
+            ).rowcount
+        if getattr(conn, "d1_failure_count", 0) > failures_before:
+            raise RuntimeError("D1 PikpakHistory write failed")
+    return added
 
 
 # ── Rollback interface ───────────────────────────────────────────────────

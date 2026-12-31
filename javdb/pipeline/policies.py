@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Dict, List
+from urllib.parse import unquote
 
 from javdb.spider.contracts import category_to_indicators, is_uncensored_category
 from javdb.infra.logging import get_logger
-from javdb.spider.magnet_extractor import _parse_size
+from javdb.spider.magnet_extractor import _parse_size, is_ltx_name
 
 logger = get_logger(__name__)
 
@@ -151,8 +153,21 @@ def should_process_movie(href: str, history_data: dict, phase: int, magnet_links
     return False, history_torrent_types
 
 
+def is_ltx_magnet(magnet: str) -> bool:
+    """True when the magnet's display name (``dn=``) marks an LTX release.
+
+    Only ``dn`` is read: a base32 info-hash can contain "LTX" by chance.
+    """
+    match = re.search(r'[?&]dn=([^&]*)', magnet or '')
+    return bool(match and is_ltx_name(unquote(match.group(1))))
+
+
 def check_redownload_upgrade(href: str, history_data: dict, magnet_links: dict, threshold: float = 0.30) -> List[str]:
-    """Check if any same-category torrent qualifies for re-download."""
+    """Check if any same-category torrent qualifies for re-download.
+
+    Within the 无码破解 categories LTX outranks size: an ordinary hack is
+    upgraded to LTX whatever the sizes, and never the other way round.
+    """
     if not history_data or href not in history_data:
         return []
 
@@ -172,6 +187,15 @@ def check_redownload_upgrade(href: str, history_data: dict, magnet_links: dict, 
 
         key = category_to_indicators(cat)
         old_torrent = torrents.get(key, {})
+        if cat in ALIGNMENT_PARSED_FAMILY_CANDIDATES[ALIGNMENT_UNCENSORED_FAMILY] and old_torrent:
+            old_is_ltx = is_ltx_magnet(old_torrent.get('MagnetUri', ''))
+            new_is_ltx = is_ltx_magnet(new_magnet)
+            if new_is_ltx and not old_is_ltx and _parse_size(new_size_str) > 0:
+                logger.info(f"Re-download upgrade for {display_id} [{cat}]: ordinary hack -> LTX")
+                upgrade_categories.append(cat)
+                continue
+            if old_is_ltx and not new_is_ltx:
+                continue
         old_size_str = old_torrent.get('Size', '') or entry.get(f'size_{cat}', '')
         if not old_size_str:
             continue

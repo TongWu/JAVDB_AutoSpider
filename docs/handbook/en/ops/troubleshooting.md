@@ -28,6 +28,18 @@ Common issues and their solutions for JAVDB AutoSpider.
 - Check if javdb.com is experiencing downtime.
 - If behind a corporate firewall, ensure outbound HTTPS traffic is allowed.
 
+**"The installed curl_cffi cannot impersonate ..."**
+- The spider refuses to start because the installed `curl_cffi` is too old to imitate the browser it is configured for. Without this check every page would fail once inside the client and wait twice, at more than twice the normal time per page.
+- Update it in the environment that runs the spider: `pip install -r requirements.txt`.
+
+**The crawl is slower than expected**
+- Every proxy logs a `Pace:` line after every 10 minutes of work and at the end of a phase, once it has 10 pages: pages, seconds per page (without the time it waited for work), current penalty, seconds added by the coordinator, and first attempts that failed, by HTTP status or error type.
+- A penalty above 1.00 means JavDB answered that proxy with a Cloudflare challenge, 403, 429 or 503 within the last 5 minutes, and only that proxy slows down (look for `HTTP ... from the site; slowing down`). A missing page (404) or a connection error does not slow it down.
+- Many failed first attempts of one error type point to a local fault, not to JavDB.
+
+**"Page not found (404)" in the log**
+- JavDB has no page at that URL. The spider stops at the first 404: it does not try the bypass or another proxy, and no proxy is charged. Check the URL, not the proxies.
+
 **CSV not generated**
 - Check that the `reports/DailyReport/` directory exists (it is created automatically, but verify if running in an unusual environment).
 - In `--dry-run` mode, CSV files are intentionally not written.
@@ -47,11 +59,11 @@ Common issues and their solutions for JAVDB AutoSpider.
 - Compare the tag and actor markup of one detail page with the parsers. A strict rule that drops movies on real data never triggers this.
 
 **Daily spider fails with "Index guard: ..."**
-- A daily run checks its index scan before it fetches any detail page or opens a session, so a failure here stages nothing and a rerun starts clean (BFR-052). Ad-hoc runs (`--url`) and `--href-file` runs are not checked and never get the warning below.
+- A daily run checks its index scan before it fetches any detail page or opens a session, so a failure here stages nothing and a rerun starts clean (BFR-052). Ad-hoc runs (`--url`) and `--href-file` runs fail here only when no index page at all could be read (`index_pages_unread`), for example because the listing URL does not exist (BFR-055). The other checks and the warning below do not apply to them.
 - `index_pages_unread`: an index page in the daily range could not be read after the full proxy / CF-bypass fallback (or the pool died). Under `--all`, only an unread page followed by a readable one fails the run; unread pages at the end of the sweep still end it. Re-run DailyIngestion the same day, before yesterday-badged movies age out.
 - `index_end_of_content`: a daily page looked like the end of the listing (empty `movie-list`, `empty-message` or "No result"). The homepage never ends inside the scan, so this is markup drift or a block page.
 - `index_page1_not_fresh`: page 1 had no cards, or none carried a today/yesterday badge (`今日新種` / `Today` ...). Page 1 lists the newest magnets, so this is badge, tag or card markup drift, not a quiet day.
-- `index_page1_magnet_labels_missing`: at least 3 fresh page-1 cards, and at least a quarter of them, carry no known magnet label (`含磁鏈` / `DL` / `含中字磁鏈` / `CnSub DL`), most likely a renamed subtitle label.
+- `index_page1_magnet_labels_missing`: at least 3 fresh page-1 cards, and at least a quarter of them, carry no known magnet label (`含磁鏈` / `DL` / `含中字磁鏈` / `CnSub DL` / `含LTX磁鏈` / `LTX DL`), most likely a renamed or newly added label.
 - For the last two, run `IndexProbe.yml` and read its `tag_histogram` for the new labels, then update the sets in `javdb/pipeline/index_selection.py`.
 - A page 1 where fewer than half of the cards are fresh only logs `Index guard warning: ...` (also in the step summary and the email); the run stays green.
 

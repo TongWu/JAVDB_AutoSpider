@@ -10,7 +10,7 @@ from typing import List, Optional, Set, Tuple
 from urllib.parse import urljoin
 
 from javdb.infra.logging import get_logger
-from javdb.infra.config import cfg, use_sqlite
+from javdb.infra.config import cfg, use_db_storage, use_sqlite
 from javdb.storage import db as _db
 from javdb.storage.db import get_db
 from javdb.storage.history_manager import (
@@ -21,6 +21,7 @@ from javdb.storage.repos.content_filter_repo import ContentFilterRepo
 from javdb.storage.repos.history_repo import HistoryRepo
 from javdb.storage.repos.metadata_repo import MetadataRepo
 from javdb.infra.csv_writer import write_csv
+from javdb.integrations.pikpak.ltx_ed2k import queue_ltx_ed2k
 from javdb.proxy.coordinator.movie_claim_client import (
     DEFAULT_CLAIM_TTL_MS,
     MovieClaimUnavailable,
@@ -35,6 +36,7 @@ from javdb.pipeline.policies import (
     should_skip_recent_yesterday_release,
 )
 from javdb.spider.services.content_filter import Rule, evaluate
+from javdb.spider.services.dead_torrents import drop_dead_magnets
 from javdb.spider.services.dedup_query import should_skip_from_rclone
 from javdb.spider.services.dedup_store import append_dedup_record
 from javdb.spider.services.dedup_types import DedupRecord
@@ -505,6 +507,7 @@ def process_detail_entries(
     cancel_event: Event | None = None,
     content_filter_rules: Optional[list[Rule]] = None,
     session_id: Optional[str] = None,
+    dead_torrents: Optional[dict] = None,
 ) -> dict:
     """Run the shared detail pipeline against a concrete fetch backend.
 
@@ -532,6 +535,8 @@ def process_detail_entries(
                 "disabling runner-up capture for this run"
             )
             _capture_enabled = False
+
+    _queue_ltx_ed2k = bool(cfg("LTX_ED2K_ENABLED", False)) and not dry_run and use_db_storage()
 
     total_entries = len(entries)
     if cancel_event is not None and cancel_event.is_set():
@@ -934,7 +939,9 @@ def process_detail_entries(
                     previous_runtime_state = current_runtime_state
                     continue
 
-            magnet_links = data['magnet_links']
+            magnet_links = drop_dead_magnets(
+                data['magnet_links'], movie_detail, dead_torrents, idx_str,
+            )
             outcome = persist_parsed_detail_result(
                 entry=entry,
                 phase=phase,
@@ -970,6 +977,10 @@ def process_detail_entries(
                 actor_updates.append(outcome.actor_update)
             if outcome.row is not None:
                 phase_rows.append(outcome.row)
+
+            # ADR-066: independent of the magnet outcome above; never raises.
+            if _queue_ltx_ed2k and movie_detail is not None:
+                queue_ltx_ed2k(movie_detail, entry.get('video_code') or '', session_id)
 
             # ADR-024 IMP-10: additive runner-up capture (gated; never raises into ingestion path).
             # global_cap is a RUN-WIDE budget: pass the remaining headroom each movie

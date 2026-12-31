@@ -196,6 +196,9 @@ class LoginCoordinator:
         self._login_proxy_name = login_proxy_name
         self._runtime = runtime or state.get_active_runtime()
         self.logged_in_worker_id: int | None = None
+        # Cookies other workers must not borrow: rejected by a login wall, or
+        # from a login that is not verified yet.
+        self.unshared_cookies: set[str | None] = set()
         # Tasks parked while another runner holds the DO re-login lease.
         # Each entry is ``(worker_proxy_name, task, login_queue)`` so the
         # poller knows where to re-dispatch once the winning runner
@@ -874,6 +877,8 @@ class LoginCoordinator:
         if not (success and new_cookie):
             return False, None
 
+        if LOGIN_VERIFICATION_URLS:
+            self.unshared_cookies.add(new_cookie)
         worker._handler.config.javdb_session_cookie = new_cookie
 
         if not LOGIN_VERIFICATION_URLS:
@@ -898,6 +903,7 @@ class LoginCoordinator:
             urls=LOGIN_VERIFICATION_URLS,
         )
         if verified:
+            self.unshared_cookies.discard(new_cookie)
             new_cookie = self._persist_accepted_cookie(new_cookie)
             worker._handler.config.javdb_session_cookie = new_cookie
             if not _sync_refreshed_cookie_to_explicit_api_store(new_cookie):
@@ -1560,6 +1566,7 @@ class LoginCoordinator:
                     requeue_front(task_queue, task)
                     return
 
+                self.unshared_cookies.add(worker._handler.config.javdb_session_cookie)
                 # Inform the cross-runtime DO that the published cookie is
                 # bad before we attempt to publish a replacement; the
                 # optimistic version lock prevents us from clobbering a

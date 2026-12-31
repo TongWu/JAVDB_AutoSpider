@@ -34,6 +34,7 @@ class SpiderRunOptions:
     no_rclone_filter: bool = False
     disable_all_filters: bool = False
     href_file: str | None = None
+    replace_dead_torrents: bool = False
     cancel_event: Event | None = None
 
 
@@ -67,4 +68,5 @@ def spider_options_from_args(args) -> SpiderRunOptions:
         no_rclone_filter=bool(getattr(args, "no_rclone_filter", False)),
         disable_all_filters=bool(getattr(args, "disable_all_filters", False)),
         href_file=getattr(args, "href_file", None),
+        replace_dead_torrents=bool(getattr(args, "replace_dead_torrents", False)),
     )

@@ -20,6 +20,13 @@ from javdb.migrations.tools.align_inventory_with_moviehistory import (
     parse_args,
     run_alignment,
 )
+from javdb.spider.runtime.sleep import MovieSleepManager
+
+
+@pytest.fixture(autouse=True)
+def _no_page_sleep(monkeypatch):
+    """The sequential path sleeps between pages; don't really wait."""
+    monkeypatch.setattr(MovieSleepManager, "sleep", lambda _self: 0.0)
 
 
 def test_compute_missing_codes_inventory_minus_history():

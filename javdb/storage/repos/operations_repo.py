@@ -381,20 +381,56 @@ class OperationsRepo:
         from javdb.storage.db._db_operations import db_load_pikpak_history
         return db_load_pikpak_history(db_path=self._db_path)
 
+    def load_ed2k_history(self) -> List[dict]:
+        """PikpakHistory rows of ed2k links (PikPak and aMule), oldest first."""
+        from javdb.storage.db import get_db, OPERATIONS_DB_PATH
+
+        with get_db(self._db_path or OPERATIONS_DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT * FROM PikpakHistory WHERE MagnetUri LIKE 'ed2k://%' ORDER BY Id"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def latest_pikpak_status(self, torrent_hash: str) -> Optional[str]:
+        """TransferStatus of the newest PikpakHistory row for a hash, any case."""
+        from javdb.storage.db import get_db, OPERATIONS_DB_PATH
+
+        # IN on both spellings keeps idx_pikpak_history_hash usable.
+        with get_db(self._db_path or OPERATIONS_DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT TransferStatus FROM PikpakHistory "
+                "WHERE TorrentHash IN (?, ?) ORDER BY Id DESC LIMIT 1",
+                (torrent_hash.lower(), torrent_hash.upper()),
+            ).fetchone()
+        return row["TransferStatus"] if row else None
+
     def append_pikpak_history(
         self,
         record: Optional[dict] = None,
         *,
         session_id: Any = None,
         payload: Optional[dict] = None,
+        if_latest: Optional[str] = None,
     ) -> int:
-        """Append one PikpakHistory row tagged with ``session_id``."""
+        """Append one PikpakHistory row tagged with ``session_id``.
+
+        With ``if_latest``, only while the hash's newest row has that status.
+        """
         from javdb.storage.db._db_operations import db_append_pikpak_history
         row = record if record is not None else payload
         if row is None:
             raise TypeError("append_pikpak_history requires record or payload")
         return db_append_pikpak_history(
             row, session_id=self._resolve_session(session_id), db_path=self._db_path,
+            if_latest=if_latest,
+        )
+
+    def close_submitted_pikpak_history(self, submissions: List[tuple]) -> int:
+        """Append a ``success`` row for each ``(TorrentHash, ErrorMessage)`` still
+        the newest, ``submitted`` row of its hash."""
+        from javdb.storage.db._db_operations import db_close_submitted_pikpak_history
+        return db_close_submitted_pikpak_history(
+            submissions, session_id=self._resolve_session(None), db_path=self._db_path,
         )
 
     def list_pikpak_history(

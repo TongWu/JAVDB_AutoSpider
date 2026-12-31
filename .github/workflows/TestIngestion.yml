@@ -137,6 +137,7 @@ jobs:
           VAR_PROXY_QBITTORRENT_ENABLED: 'false'
           VAR_PROXY_PIKPAK_ENABLED: 'false'
           VAR_LOGIN_PROXY_NAME: ${{ vars.LOGIN_PROXY_NAME || '' }}
+          VAR_SHARE_LOGIN_SESSION: ${{ vars.SHARE_LOGIN_SESSION || 'True' }}
           # ADR-063 D9: the all-blocked alert email needs SMTP in this run.
           VAR_SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
           VAR_SMTP_PORT: ${{ vars.SMTP_PORT }}
@@ -158,7 +159,6 @@ jobs:
           VAR_PHASE2_MIN_RATE: '4.0'
           VAR_PHASE2_MIN_COMMENTS: '85'
           VAR_DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST_JSON: ${{ vars.DAILY_INDEX_VIDEO_CODE_FAMILY_BLACKLIST_JSON || '["western_studio_date"]' }}
-          VAR_MOVIE_SLEEP: '5,15'
           VAR_LOG_LEVEL: 'INFO'
           VAR_SPIDER_LOG_FILE: 'logs/spider.log'
           VAR_REPORTS_DIR: 'reports'
@@ -208,7 +208,7 @@ jobs:
           # drift detection and cohort summaries see this run.  Default
           # 'false' preserves single-runner behaviour.
           VAR_RUNNER_REGISTRY_ENABLED: ${{ vars.RUNNER_REGISTRY_ENABLED || 'false' }}
-        run: python3 -m apps.cli.ops.config_generator --github-actions
+        run: python3 -m apps.cli.ops.config_generator --github-actions --proxy-pool required
 
       - name: Display Test Parameters
         run: |

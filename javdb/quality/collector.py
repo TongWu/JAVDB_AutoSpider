@@ -10,6 +10,7 @@ from javdb.infra.logging import log_summary_block
 from javdb.quality.features import PROBE_SCHEMA_VERSION, extract_file_features
 from javdb.quality.models import EvaluationRecord, EvidenceRecord
 from javdb.quality.scoring import SCORING_VERSION, score_torrent
+from javdb.spider.contracts import LTX_CATEGORY_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +135,8 @@ def _build_context(torrent: dict, outcome: Any) -> dict:
         return {
             "movie_href": getattr(outcome, "href", "") or "",
             "video_code": getattr(outcome, "video_code", None),
-            "javdb_category": getattr(outcome, "category", None),
+            "javdb_category": (getattr(outcome, "category", None) or "").removesuffix(
+                LTX_CATEGORY_SUFFIX) or None,
             "magnet_name": magnet_name,
             "javdb_tags": [],
             "javdb_size_text": None,

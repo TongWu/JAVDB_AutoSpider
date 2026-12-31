@@ -46,6 +46,7 @@ SENSITIVE_CONFIG_KEYS = frozenset({
     "JAVDB_SESSION_COOKIE",
     "GPT_API_KEY",
     "PIKPAK_PASSWORD",
+    "AMULE_API_PASSWORD",
     "QUALITY_PROBE_QB_PASSWORD",
     "RCLONE_CONFIG_BASE64",
     # Service credentials and signing material.

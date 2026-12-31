@@ -18,9 +18,6 @@ class _NoopSleepManager:
     def sleep(self) -> None:
         pass
 
-    def apply_volume_multiplier(self, *__args: object, **__kwargs: object) -> None:
-        pass
-
 
 def _entry(code: str):
     from javdb.parsing.models import MovieIndexEntry
